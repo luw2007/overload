@@ -111,14 +111,16 @@ test("channel resolve uses the authenticated owner, not a fixed system identity"
    evidence: {},
   });
   const item = getAttention(h.db, "manual-decision")!;
+  const materialFingerprint = getAttentionMaterial(h.db, item.item_id)!.fingerprint;
   // Decisions are only accepted from the card they were projected to.
-  h.db.run("INSERT INTO channel_card_bindings(item_id,conversation_id,message_id) VALUES(?,?,?)", ["manual-decision", c.id, "card-1"]);
+  h.db.run("INSERT INTO channel_card_bindings(item_id,conversation_id,message_id,last_revision,material_fingerprint) VALUES(?,?,?,?,?)", ["manual-decision", c.id, "card-1", item.revision, materialFingerprint]);
   await h.service.accept({
    ...h.event("answer"),
    messageId: "card-1",
    kind: "decision",
    itemId: "manual-decision",
    revision: item.revision,
+   materialFingerprint,
    answer: "continue",
   });
   const after = getAttention(h.db, "manual-decision")!;
@@ -183,13 +185,15 @@ test("channel resolve with a material projection consumes via the strict CAS pat
   });
   expect(getAttentionMaterial(h.db, "material-decision")).not.toBeNull();
   const item = getAttention(h.db, "material-decision")!;
-  h.db.run("INSERT INTO channel_card_bindings(item_id,conversation_id,message_id) VALUES(?,?,?)", ["material-decision", c.id, "card-1"]);
+  const materialFingerprint = getAttentionMaterial(h.db, item.item_id)!.fingerprint;
+  h.db.run("INSERT INTO channel_card_bindings(item_id,conversation_id,message_id,last_revision,material_fingerprint) VALUES(?,?,?,?,?)", ["material-decision", c.id, "card-1", item.revision, materialFingerprint]);
   await h.service.accept({
    ...h.event("answer"),
    messageId: "card-1",
    kind: "decision",
    itemId: "material-decision",
    revision: item.revision,
+   materialFingerprint,
    answer: "continue",
   });
   const after = getAttention(h.db, "material-decision")!;

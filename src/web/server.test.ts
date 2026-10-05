@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { queryArchive } from "../shared/queries";
-import { createWork, getWork, getAttention, openControl, upsertAttention } from "../control/store";
+import { createWork, getWork, getAttention, getAttentionMaterial, openControl, upsertAttention } from "../control/store";
 import { startWebServer } from "./server";
 
 const roots: string[] = [];
@@ -56,7 +56,7 @@ function seedLedger(): string {
 async function runningServer(path: string, jumpOrOptions?: ((target: { source: "host" | "attachment"; platform: string | null; binding: string | null; tty: string | null; host: string | null }) => Promise<{ opened: boolean }>) | { controlPath: string; policyPath?: string; actor?: string }) {
   const options = typeof jumpOrOptions === "function" ? { jump: jumpOrOptions } : jumpOrOptions ?? {};
   const root = join(path, ".."); writeFileSync(join(root, "host"), "local\n");
-  const server = startWebServer({ ledgerPath: path, orchestratorPath: join(root, "web-orchestrator.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0, ...options });
+  const server = startWebServer({ ledgerPath: path, controlPath: process.env.OVERLOAD_ANSWERS_PATH ?? join(root, "control.db"), orchestratorPath: join(root, "web-orchestrator.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0, ...options });
   servers.push(server);
   return { server, base: `http://127.0.0.1:${server.port}` };
 }
@@ -168,14 +168,14 @@ describe("web API", () => {
     const response = await fetch(`${base}/api/q1`);
     expect((await response.json())[0].binding).toBe("terminal-7");
   });
-  test("omits a jump binding when the host lacks a precise session id", async () => {
+  test("keeps a tty jump binding when the host lacks a session id", async () => {
     const path = seedLedger();
     const db = new Database(path);
     db.run("UPDATE session_hosts SET session_id=NULL, tty='/dev/ttys007' WHERE stable_id='remote:pi:alpha'");
     db.run("DELETE FROM attachments WHERE stable_id='remote:pi:alpha'");
     db.close();
     const { base } = await runningServer(path);
-    expect((await (await fetch(`${base}/api/q1`)).json())[0].binding).toBeNull();
+    expect((await (await fetch(`${base}/api/q1`)).json())[0].binding).toBe("/dev/ttys007");
   });
   test("ack moves a pending request to the acked terminal and is idempotent", async () => {
     const path = seedLedger();
@@ -242,7 +242,7 @@ describe("web API", () => {
     db.run("INSERT INTO sessions VALUES ('local:pi:crashed', 'local', 'pi', 'crashed-session', 'agent', '/repo/crashed', 'main', ?, ?)", [Date.now() - 3_600_000, Date.now() - 3_600_000]);
     db.run("INSERT INTO session_incarnations VALUES ('local:pi:crashed', 'writer-crashed', 'process', 6161, 'boot', ?, ?)", [Date.now() - 3_600_000, Date.now() - 3_600_000]);
     db.close();
-    const server = startWebServer({ ledgerPath, orchestratorPath: join(root, "resume-orchestrator.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0, processAlive: (pid) => pid === 4242, resume: async (command, args) => {
+    const server = startWebServer({ ledgerPath, controlPath: join(root, "control.db"), orchestratorPath: join(root, "resume-orchestrator.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0, processAlive: (pid) => pid === 4242, resume: async (command, args) => {
       calls.push({ command, args });
       return { ok: true };
     } });
@@ -516,7 +516,18 @@ test("generic narrow without replacement contract stays open", async () => {
 });
 
 test("approval-linked option writes human answer and leaves attention open", async () => {
-  const root=mkdtempSync(join(tmpdir(),"overload-approval-web-"));roots.push(root);const controlPath=join(root,"control.db"),control=openMailbox(controlPath);const work=createWork(control,{title:"approve",source:"test"});upsertAttention(control,{item_id:"approval-item",work_id:work.work_id,state:"open",effect_state:"not_started",urgency:"inbox",conclusion:"approve",trigger:"gate",impact:"wait",recommendation:"continue",options:["continue","stop"],owner:"operator",expires_at:Date.now()+60000,source_link:null,approval_id:"approval-1",consumer_owner:"extension",contract_revision:work.revision,decision_mode:"human_only",evidence:{}});registerTarget(control,{consumerOwner:"extension",approvalId:"approval-1",question:"continue?",options:["continue","stop"],effect:"write",scope:{gate:"action"},evidence:{},expiresAt:Date.now()+60000,decisionMode:"human_only"});control.close();const {base}=await runningServer(seedLedger(),{controlPath});const answer=await fetch(`${base}/api/orchestrator/answer/approval-1`,{method:"POST",headers:{origin:base,"sec-fetch-site":"same-origin","content-type":"application/json"},body:JSON.stringify({answer:"continue",consumer_owner:"extension"})});expect(answer.status).toBe(200);const inspect=openMailbox(controlPath);expect(inspect.query("SELECT answer FROM answers WHERE approval_id=?").get("approval-1")).toEqual({answer:"continue"});expect(getAttention(inspect,"approval-item")?.state).toBe("open");inspect.close();
+  const root = mkdtempSync(join(tmpdir(), "overload-approval-web-")); roots.push(root);
+  const controlPath = join(root, "control.db"), control = openMailbox(controlPath);
+  const work = createWork(control, { title: "approve", source: "test" });
+  const target = registerTarget(control, { consumerOwner: "extension", approvalId: "approval-1", question: "continue?", options: ["continue", "stop"], effect: "write", scope: { gate: "action" }, evidence: {}, expiresAt: Date.now() + 60000, decisionMode: "human_only" });
+  const item = upsertAttention(control, { item_id: "approval-item", work_id: work.work_id, state: "open", effect_state: "not_started", urgency: "inbox", conclusion: "approve", trigger: "gate", impact: "wait", recommendation: "continue", options: ["continue", "stop"], owner: "operator", expires_at: Date.now() + 60000, source_link: null, approval_id: "approval-1", consumer_owner: "extension", contract_revision: work.revision, decision_mode: "human_only", evidence: { target_version: target.targetVersion } });
+  const fingerprint = getAttentionMaterial(control, item.item_id)!.fingerprint;
+  control.close();
+  const { base } = await runningServer(seedLedger(), { controlPath, actor: "operator" });
+  const answer = await fetch(`${base}/api/orchestrator/answer/approval-1`, { method: "POST", headers: { origin: base, "sec-fetch-site": "same-origin", "content-type": "application/json" }, body: JSON.stringify({ answer: "continue", consumer_owner: "extension", attention_revision: item.revision, material_fingerprint: fingerprint }) });
+  expect(answer.status).toBe(200);
+  const inspect = openMailbox(controlPath);
+  try { expect(inspect.query("SELECT answer,actor FROM answers WHERE approval_id=?").get("approval-1")).toEqual({ answer: "continue", actor: "operator" }); expect(getAttention(inspect, "approval-item")?.state).toBe("open"); } finally { inspect.close(); }
 });
 
 

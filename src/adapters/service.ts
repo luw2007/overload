@@ -253,9 +253,9 @@ export class AdapterService {
     // callback came from that card's chat (and thread, when the platform reports one).
     const conversation = this.db
      .query(
-      "SELECT c.* FROM channel_card_bindings b JOIN conversations c ON c.id=b.conversation_id WHERE b.item_id=? AND b.message_id=?",
+      "SELECT c.*,b.last_revision delivered_revision,b.material_fingerprint delivered_material_fingerprint FROM channel_card_bindings b JOIN conversations c ON c.id=b.conversation_id WHERE b.item_id=? AND b.message_id=?",
      )
-     .get(event.itemId, event.messageId) as Conversation | null;
+     .get(event.itemId, event.messageId) as (Conversation & { delivered_revision: number; delivered_material_fingerprint: string | null }) | null;
     if (!conversation) throw new Error("decision_card_mismatch");
     const address = JSON.parse(conversation.address) as ChannelAddress;
     if (
@@ -268,30 +268,40 @@ export class AdapterService {
      conversation.work_id !== item.work_id
     )
      throw new Error("decision_conversation_mismatch");
+    const material = getAttentionMaterial(this.db, item.item_id);
+    if (!material) throw new Error("decision_material_unavailable");
+    if (
+     typeof event.materialFingerprint !== "string" || !event.materialFingerprint.trim() ||
+     conversation.delivered_revision !== event.revision ||
+     conversation.delivered_material_fingerprint !== event.materialFingerprint ||
+     material.fingerprint !== event.materialFingerprint
+    ) throw new Error("stale_decision");
     if (this.config.coordinatorDecision?.(item, event.answer, owner)) {
      // The coordinator consumed the decision against its own contract.
     } else if (item.approval_id && item.consumer_owner) {
+     const targetVersion = item.evidence.target_version;
+     // A historical card without its projected version cannot authorize the current target.
+     // Require a refreshed decision basis instead of borrowing the mailbox's latest version.
+     if (typeof targetVersion !== "string" || !targetVersion.trim()) throw new Error("stale_decision");
      const answer = writeHumanAnswer(
       this.db,
       item.consumer_owner,
       item.approval_id,
       event.answer,
       owner,
+      Date.now(),
+      targetVersion,
      );
      if (!answer.ok) throw new Error(answer.reason);
     } else {
      if (event.answer === "narrow") throw new Error("contract_review_required");
-     // owner is the authenticated channel identity resolved from
-     // config.authorize(event.identity, event.address) and already verified to
-     // equal item.owner. Revision and material fingerprint are trusted
-     // server-side tokens; channel payloads never supply either value.
-     const material = getAttentionMaterial(this.db, item.item_id);
-     if (!material) throw new Error("decision_material_unavailable");
+     // Apply exactly the material basis the delivered card carried and the operator returned.
+     // The transaction above compared it with both delivery truth and current control truth.
      resolveAttention(this.db, item.item_id, {
       selected_option: event.answer,
       reason: "channel operator decision",
       attention_revision: item.revision,
-      material_fingerprint: material.fingerprint,
+      material_fingerprint: event.materialFingerprint,
      }, owner);
     }
     if (
@@ -735,7 +745,7 @@ export class AdapterService {
      }
      const itemId = "runtime:" + event.sessionId + ":" + event.requestId;
      const expiresAt = event.expiresAt ?? Date.now() + 86400000;
-     registerTarget(this.db, {
+     const target = registerTarget(this.db, {
       consumerOwner: "extension",
       approvalId: itemId,
       question: event.text ?? "Runtime requires a decision",
@@ -776,6 +786,7 @@ export class AdapterService {
        session_id: event.sessionId,
        turn_id: turn.id,
        request_id: event.requestId,
+       target_version: target.targetVersion,
       },
      });
      this.db.run(
@@ -1001,6 +1012,30 @@ export class AdapterService {
       "UPDATE approval_channel_bindings SET state='closed' WHERE turn_id=? AND state='active'",
       [turn.id],
      );
+     const decisions = this.db.query(
+      "SELECT item_id,receipt_id,request_id FROM runtime_decisions WHERE turn_id=? AND receipt_id IS NOT NULL",
+     ).all(turn.id) as { item_id: string; receipt_id: string; request_id: string }[];
+     for (const decision of decisions) {
+      const item = getAttention(this.db, decision.item_id);
+      if (!item || item.effect_state === "succeeded" || item.effect_state === "failed") continue;
+      // Losing the stream is an observation about our ability to confirm the effect. Keep its own
+      // step so a later real terminal event can still report the original request's outcome.
+      if (!observeAndProjectReceiptEffect(this.db, {
+       receiptId: decision.receipt_id,
+       toolCallId: decision.request_id + ":runtime-stream",
+       attemptId: turn.id,
+       state: "unknown",
+       evidence: { reason: finalReason, session_id: expectedSessionId, turn_id: turn.id },
+       observedAt: now,
+      })) throw new Error(`runtime loss observation rejected: ${decision.request_id}`);
+      const updated = getAttention(this.db, item.item_id)!;
+      const { revision, created_at, updated_at, defer_until, acknowledged_at, ...values } = updated;
+      upsertAttention(this.db, {
+       ...values,
+       expected_revision: revision,
+       recommendation: "先返回原会话核实结果；不要重复提交或执行原决定。",
+      }, now);
+     }
     }
    })
    .immediate();
@@ -1355,28 +1390,10 @@ export class AdapterService {
     .get(sessionId, turnId) as Conversation | null;
    if (!conversation) continue;
    const existing = getAttention(this.db, row.approval_id);
-   if (existing) {
-    if (
-     existing.evidence.target_version !== row.target_version &&
-     existing.state === "open"
-    ) {
-     const {
-      revision,
-      created_at,
-      updated_at,
-      defer_until,
-      acknowledged_at,
-      ...values
-     } = existing;
-     upsertAttention(this.db, {
-      ...values,
-      expected_revision: revision,
-      state: "superseded",
-      effect_state: "not_started",
-     });
-    }
-    continue;
-   }
+   if (existing?.evidence.target_version === row.target_version) continue;
+   // A refreshed, unconsumed gate updates the same work item and card. Never erase an effect that is
+   // applying or whose outcome still needs confirmation just to offer another approval.
+   if (existing && existing.effect_state !== "not_started") continue;
    let work = conversation.work_id ? getWork(this.db, conversation.work_id) : null;
    if (!work) {
     work = createWork(this.db, {
@@ -1409,6 +1426,7 @@ export class AdapterService {
    }
    upsertAttention(this.db, {
     item_id: row.approval_id,
+    ...(existing ? { expected_revision: existing.revision } : {}),
     work_id: work.work_id,
     state: "open",
     effect_state: "not_started",
@@ -1441,7 +1459,7 @@ export class AdapterService {
    if (evidence.gate_outcome === "cancelled" && evidence.superseded_reason === "gate_cancelled" && effectState === "not_started") return "Cancelled";
   }
   if (state === "applying" || effectState === "applying") return "Applying";
-  if (effectState === "unknown") return "Decision received; outcome unknown";
+  if (effectState === "unknown") return "执行结果未知，请返回原现场核实结果；不要重复执行原决定。";
   if (effectState === "succeeded") return "Applied";
   if (effectState === "failed") return "Failed";
   return state === "open" ? "Awaiting decision" : state;
@@ -1457,14 +1475,17 @@ export class AdapterService {
    message_id: string | null;
    last_revision: number;
    last_state: string | null;
+   material_fingerprint: string | null;
    address: string;
   }[];
   for (const row of rows) {
    const item = getAttention(this.db, row.item_id);
    if (!item) continue;
+   const material = getAttentionMaterial(this.db, item.item_id);
+   if (!material) continue;
    // last_state stores what the card last showed, so compare in the same display vocabulary.
    const state = this.decisionState(item.state, item.effect_state, item.evidence);
-   if (row.last_revision === item.revision && row.last_state === state)
+   if (row.last_revision === item.revision && row.last_state === state && row.material_fingerprint === material.fingerprint)
     continue;
    const id = randomUUID();
    const message: ChannelMessage = {
@@ -1477,6 +1498,7 @@ export class AdapterService {
     decision: {
      itemId: item.item_id,
      revision: item.revision,
+     materialFingerprint: material.fingerprint,
      title: item.conclusion,
      owner: item.owner,
      options:
@@ -1492,7 +1514,7 @@ export class AdapterService {
     [
      id,
      row.conversation_id,
-     "card:" + row.item_id + ":" + item.revision + ":" + state,
+     "card:" + row.item_id + ":" + item.revision + ":" + state + ":" + material.fingerprint,
      JSON.stringify(message),
     ],
    );
@@ -1552,17 +1574,21 @@ export class AdapterService {
         state,
         receipt.state === "sent" ? receipt.messageId : null,
         receipt.state === "sent" ? null : receipt.reason,
-        Date.now() + Math.min(60000, 1000 * 2 ** row.attempts),
+        Date.now() + Math.max(
+         Math.min(60000, 1000 * 2 ** row.attempts),
+         receipt.state === "retryable" && Number.isFinite(receipt.retryAfterMs) ? receipt.retryAfterMs! : 0,
+        ),
         row.id,
        ],
       );
       if (receipt.state === "sent" && message.decision)
        this.db.run(
-        "UPDATE channel_card_bindings SET message_id=?,last_revision=?,last_state=? WHERE item_id=?",
+        "UPDATE channel_card_bindings SET message_id=?,last_revision=?,last_state=?,material_fingerprint=? WHERE item_id=?",
         [
          receipt.messageId,
          message.decision.revision,
          message.decision.state,
+         message.decision.materialFingerprint ?? null,
          message.decision.itemId,
         ],
        );

@@ -18,6 +18,16 @@ describe("redaction and management export boundary", () => {
     expect(classifyContent("a.dat", Uint8Array.from([65, 0, 66])).sensitivity).toBe("suspect")
   })
 
+  test("withholds environment files at any directory depth", () => {
+    const bytes = new TextEncoder().encode("DATABASE_PASSWORD=short-private-value")
+    for (const path of [".env", ".env.local", "/repo/.env", "/repo/config/.env.production", "config/.ENV.test"]) {
+      expect(classifyContent(path, bytes)).toMatchObject({ sensitivity: "withheld", reasons: ["path-denylist"] })
+    }
+    for (const path of ["/repo/environment.ts", "/repo/.envoy/config", "/repo/config.env"]) {
+      expect(classifyContent(path, new TextEncoder().encode("plain text")).sensitivity).toBe("none")
+    }
+  })
+
   test("share package contains references only", () => {
     const output = buildSharePackage([
       { path: "a.txt", size: 1, sha256: "abc", sensitivity: "none", shareable: 1, excerpt: "secret content" },

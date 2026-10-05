@@ -13,6 +13,19 @@ function scripted(results: ScriptedResult[]) {
 }
 
 describe("performJump", () => {
+  test("focuses a tty-only host binding by tty instead of terminal id", async () => {
+    const fake = scripted([{ ok: true, stdout: "focused" }]);
+    expect(await performJump({ source: "host", platform: "ghostty", binding: "/dev/ttys007", tty: "/dev/ttys007", host: "local" }, fake.exec))
+      .toEqual({ opened: true });
+    expect(fake.calls[0]?.args[1]).toContain('(tty of aTerminal as text) is "/dev/ttys007"');
+  });
+
+  test("preserves a platform's failure to focus by tty as a failed jump", async () => {
+    const fake = scripted([{ ok: false, error: "terminal does not expose tty" }]);
+    expect(await performJump({ source: "host", platform: "ghostty", binding: "/dev/ttys007", tty: "/dev/ttys007", host: "local" }, fake.exec))
+      .toEqual({ opened: false, error: "terminal does not expose tty" });
+  });
+
   test("focuses a Ghostty terminal by its session id", async () => {
     const fake = scripted([{ ok: true, stdout: "focused" }]);
 

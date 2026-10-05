@@ -4,7 +4,7 @@ export type Sensitivity = "none" | "suspect" | "withheld"
 export type ClassifiedContent = { sensitivity: Sensitivity; reasons: string[]; scanner_version: string }
 
 const PATH_DENYLIST = [
-  /^\.env(?:\.|$)/i, /\.pem$/i, /\.key$/i, /(?:^|\/)id_rsa[^/]*$/i,
+  /(?:^|\/)\.env(?:\.|$)/i, /\.pem$/i, /\.key$/i, /(?:^|\/)id_rsa[^/]*$/i,
   /credentials?/i, /\.p12$/i, /(?:^|\/)tokens?(?:\.|$)/i,
 ]
 const SECRET_PATTERNS = [

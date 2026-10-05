@@ -43,12 +43,13 @@
     managerTurns: [],
     managerDraft: "",
     managerPosting: false,
+    attentionItem: null,
   };
   // Refresh slices: each page section loads, applies and renders on its own as its fetch resolves, so one slow
   // endpoint delays only its own section. A slice result is dropped only when a newer refresh already applied that
   // slice or the view it was fetched for (page, range, session) is gone — never merely because a newer refresh started.
   // Polls reuse a slice's still-pending request instead of stacking another one behind a slow endpoint.
-  let refreshSeq = 0, renderFrame = 0, routeGeneration = 0;
+  let refreshSeq = 0, renderFrame = 0, routeGeneration = 0, routeRequest = 0;
   const applied = new Map(), failures = new Map(), inflight = new Map(), packages = new Map();
   let packageLoadTail=Promise.resolve();
   const PAGE_SLICES = {ledger:['ledger'],works:['works'],candidates:['works'],conversations:['conversations'],manager:['managerContext','managerTurns']};
@@ -108,7 +109,10 @@
     const waitsLoading=!waitsSettled(),nowIds=new Set(state.attention.now.map(x=>x.item_id));
     const items=[...state.attention.now,...state.attention.inbox].filter(x=>nowIds.has(x.item_id)||revealed.has(x.item_id)||!watchingWait(x.item_id));
     const followUps=state.attention.followUps,asks=agentAsks(),automatic=state.attention.automaticToday;
-    return `<h1>Decide</h1><div class="summary">${waitsLoading?'Loading decisions owed…':decideTopLine(items,asks,automatic)}</div>${askSection(asks)}${waitsLoading?`<div class="section-heading"><h2>Owed to the system</h2></div>${empty('Loading…')}`:items.length||receipts.size?`<div class="section-heading"><h2>Owed to the system</h2><small>Now · ${items.length} decisions · expand for evidence</small></div><div class="list">${items.map(x=>receipts.get(x.item_id)||decisionRow(x)).join('')}${[...receipts].filter(([id])=>!items.some(x=>x.item_id===id)&&!followUps.some(x=>x.item.item_id===id)).map(([,html])=>html).join('')}</div>`:asks.length?'':empty(`Nothing owed. Agents self-resolved ${automatic} decisions today.`)}${state.attention.followUpsError?`<div class="section-heading"><h2>Work</h2></div>${empty(`Follow-ups unavailable: ${state.attention.followUpsError}`)}`:followUps.length?`<div class="section-heading"><h2>Work</h2><small>Answers recorded · effects still applying or awaiting verification</small></div><div class="list">${followUps.map(followUpRow).join('')}</div>`:''}${waitSection()}<div class="section-heading"><h2>Within contract</h2><small>Automatic · no decision required</small></div><div class="list auto">${dot('blue')}<span><strong class="mono">${automatic}</strong> handled without you</span><button class="text-button" data-done="automatic">Inspect Done ↗</button></div><div class="section-heading"><h2>Done <span class="muted mono">${state.attention.doneTotal}</span></h2><button data-done="all">Show receipts</button></div>`;
+    const group=(title,rows,note)=>rows.length?`<section aria-label="${title}"><div class="section-heading"><h2>${title}</h2><small>${rows.length} decisions · ${note}</small></div><div class="list">${rows.map(x=>receipts.get(x.item_id)||decisionRow(x)).join('')}</div></section>`:'';
+    const owed=group('Now',items.filter(x=>nowIds.has(x.item_id)),'needs your attention now')+group('Inbox',items.filter(x=>!nowIds.has(x.item_id)),'can be handled later');
+    const recent=[...receipts].filter(([id])=>!items.some(x=>x.item_id===id)&&!followUps.some(x=>x.item.item_id===id)).map(([,html])=>html).join('');
+    return `<h1>Decide</h1><div class="summary">${waitsLoading?'Loading decisions owed…':decideTopLine(items,asks,automatic)}</div>${askSection(asks)}${waitsLoading?`<div class="section-heading"><h2>Now / Inbox</h2></div>${empty('Loading…')}`:owed+recent|| (asks.length?'':empty(`Nothing owed. Agents self-resolved ${automatic} decisions today.`))}${state.attention.followUpsError?`<div class="section-heading"><h2>Work</h2></div>${empty(`Follow-ups unavailable: ${state.attention.followUpsError}`)}`:followUps.length?`<div class="section-heading"><h2>Work</h2><small>Answers recorded · effects still applying or awaiting verification</small></div><div class="list">${followUps.map(followUpRow).join('')}</div>`:''}${waitSection()}<div class="section-heading"><h2>Within contract</h2><small>Automatic · no decision required</small></div><div class="list auto">${dot('blue')}<span><strong class="mono">${automatic}</strong> handled without you</span><button class="text-button" data-done="automatic">Inspect Done ↗</button></div><div class="section-heading"><h2>Done <span class="muted mono">${state.attention.doneTotal}</span></h2><button data-done="all">Show receipts</button></div>`;
   }
   // Condition waits (Phase B §10.2). Every state, fact and action comes from the server read model; the page
   // never infers Answer/Resume from runtime strings. Watching is quiet: one row per wait, updated in place.
@@ -316,7 +320,7 @@
     const approvalId = row.detail?.approval_id ?? (isOrchestratorGate ? row.detail.request_id : undefined);
     const consumerOwner = row.detail?.consumer_owner ?? (isOrchestratorGate ? (row.detail.gate === "action" ? "extension" : "orchestrator") : undefined);
     const age = Date.now() - row.created_at;
-    const options = Array.isArray(row.options) && row.options.length ? `<div class="option-chips">${row.options.map((option) => approvalId && consumerOwner ? `<button class="btn primary answer" data-approval-id="${escapeHtml(approvalId)}" data-consumer-owner="${escapeHtml(consumerOwner)}" data-answer="${escapeHtml(option)}">${escapeHtml(option)}</button>` : `<span class="option-chip">${escapeHtml(option)}</span>`).join("")}</div>` : "";
+    const options = row.decision_item_id ? `<a href="/decide?item=${encodeURIComponent(row.decision_item_id)}">Review original decision</a>` : Array.isArray(row.options) && row.options.length ? `<div class="option-chips">${row.options.map((option) => approvalId && consumerOwner ? `<button class="btn primary answer" data-approval-id="${escapeHtml(approvalId)}" data-consumer-owner="${escapeHtml(consumerOwner)}" data-answer="${escapeHtml(option)}">${escapeHtml(option)}</button>` : `<span class="option-chip">${escapeHtml(option)}</span>`).join("")}</div>` : "";
     const gate = isOrchestratorGate ? `<div class="meta">门禁：${escapeHtml(row.detail.gate)}${row.detail.class ? ` · 类别：${escapeHtml(row.detail.class)}` : ""}${row.detail.rule ? ` · 规则：${escapeHtml(row.detail.rule)}` : ""}${row.detail.command ? ` · 命令：${escapeHtml(row.detail.command)}` : ""}${row.detail.bot_status ? ` · 决策机器人：${escapeHtml(row.detail.bot_status)}${row.detail.bot_outcome ? ` (${escapeHtml(row.detail.bot_outcome)})` : ""}` : ""}</div>` : "";
     return `<article class="card decision-card">${rowCheckbox(row.request_uid)}<div class="card-main"><div class="headline"><span class="dot red"></span>${escapeHtml(row.summary || row.detail?.question || row.detail?.prompt || `${row.kind} 需要决策`)}</div><div class="meta">${sessionLink(row.stable_id)} · ${escapeHtml(row.host || "未知主机")} · <span class="age-chip${age >= AGE_WARN_MS ? " age-warn" : ""}" title="${escapeHtml(formatTime(row.created_at))}">等待 ${ageText(age)}</span></div>${gate}<div class="impact-line">${ASK_IMPACT}</div>${options}</div><div class="actions"><button class="btn danger ack" data-id="${escapeHtml(row.request_uid)}">确认并归档</button>${jumpActions(row, "request_uid", "jump")}</div></article>`;
   }
@@ -600,6 +604,7 @@
     finally { state.conversationPosting=false;render(); }
   }
   async function restoreRoute() {
+    const request = ++routeRequest;
     const parts = location.pathname.split("/").filter(Boolean),
       original = parts[0],
       query = new URLSearchParams(location.search);
@@ -607,8 +612,8 @@
     state.taskTrack = query.get("track") || "tracking";
     if (original === "tasks") {
       try {
-        if (parts[1])
-          [state.taskDetail, state.taskManifests] = await Promise.all([
+        if (parts[1]) {
+          const [detail, manifests] = await Promise.all([
             fetchJson(
               `/api/mgmt/works/${encodeURIComponent(decodeURIComponent(parts[1]))}`,
             ),
@@ -616,18 +621,26 @@
               `/api/mgmt/works/${encodeURIComponent(decodeURIComponent(parts[1]))}/manifests`,
             ),
           ]);
-        else
-          state.mgmtWorks = await fetchJson(
+          if (request !== routeRequest) return;
+          state.taskDetail = detail; state.taskManifests = manifests;
+        } else {
+          const works = await fetchJson(
             `/api/mgmt/works?track=${encodeURIComponent(state.taskTrack)}`,
           );
+          if (request !== routeRequest) return;
+          state.mgmtWorks = works;
+        }
         state.mgmtHtml = renderTasks();
       } catch (error) {
+        if (request !== routeRequest) return;
         showError(error);
         state.mgmtHtml = empty(error.message);
       }
     }
     state.page = LEGACY_ZONE[original] || original || "decide";
     if (!pages.includes(state.page)) state.page = "decide";
+    state.attentionItem = state.page === "decide" ? query.get("item") : null;
+    if (state.attentionItem) { expanded.add(state.attentionItem); revealed.add(state.attentionItem); }
     state.session =
       state.page === "agents" &&
       (original === "sessions" || original === "agents") &&
@@ -646,11 +659,17 @@
       history.replaceState(
         null,
         "",
-        `/${state.page}${state.page === "conversations" && state.conversationId ? "/" + encodeURIComponent(state.conversationId) : state.session ? "/" + encodeURIComponent(state.session) : ""}`,
+        `/${state.page}${state.page === "conversations" && state.conversationId ? "/" + encodeURIComponent(state.conversationId) : state.session ? "/" + encodeURIComponent(state.session) : ""}${state.attentionItem ? '?item=' + encodeURIComponent(state.attentionItem) : ''}`,
       );
     resetSlices();
     $("main").innerHTML = empty("Loading…");
     await refresh();
+    if (request !== routeRequest) return;
+    if (state.attentionItem) {
+      const row = [...document.querySelectorAll('[data-item-id]')].find(el => el.dataset.itemId === state.attentionItem);
+      if (row) { row.setAttribute('tabindex','-1'); row.scrollIntoView({block:'center'}); row.focus({preventScroll:true}); }
+      else showError(new Error('The linked item is not in the current view. It may be deferred or recorded in Done; review current decisions or open Done.'));
+    }
     if (original === "done") showDone();
     if (original === "tasks" && query.get("demo") === "confirm")
       showHandoffConfirm(
@@ -749,9 +768,32 @@
   async function applyEditor(){
     if(!editor?.preview||editor.busy||!$('approve-contract')?.checked)return;
     editor.busy=true;document.querySelector('[data-action="apply-editor"]').disabled=true;const active=editor;
-    try{const result=await post(`/api/attention/${encodeURIComponent(editor.item.item_id)}/resolve`,{expected_revision:editor.item.revision,expected_contract_revision:editor.revision,affected_cards:editor.preview.result.affected_cards.map(({item_id,revision})=>({item_id,revision})),selected_option:'narrow',replacement_contract:editor.preview.replacement,reason:editor.reason.trim()});if(editor!==active)return;editor.result=result;editor.stage='complete';renderEditor();window.scrollTo(0,0);}finally{active.busy=false;}
+    try{const pkg=editor.item.decision_package;const result=await post(`/api/attention/${encodeURIComponent(editor.item.item_id)}/resolve`,{attention_revision:pkg.attention_revision,material_fingerprint:pkg.material_fingerprint,expected_contract_revision:editor.revision,affected_cards:editor.preview.result.affected_cards.map(({item_id,revision})=>({item_id,revision})),selected_option:'narrow',replacement_contract:editor.preview.replacement,reason:editor.reason.trim()});if(editor!==active)return;editor.result=result;editor.stage='complete';renderEditor();window.scrollTo(0,0);}finally{active.busy=false;}
   }
-  async function resolveItem(id,option) {const item=findAttention(id),pkg=item.decision_package;decisionDrafts.set(id,option);if(option==='narrow')return openNarrow(item);try{if(option==='defer'){const result=await post(`/api/attention/${encodeURIComponent(id)}/defer`,{expected_revision:pkg.attention_revision,material_fingerprint:pkg.material_fingerprint,defer_until:Date.now()+3600000});decisionDrafts.delete(id);receipts.set(id,`<div class="row receipt">defer · you · ${stamp(Date.now())}</div>`);render();setTimeout(()=>{receipts.delete(id);refresh();},3000);return;}const result=await post(item.approval_id?`/api/orchestrator/answer/${encodeURIComponent(item.approval_id)}`:`/api/attention/${encodeURIComponent(id)}/resolve`,item.approval_id?{answer:option,consumer_owner:item.consumer_owner}:{attention_revision:pkg.attention_revision,expected_contract_revision:pkg.contract_revision,material_fingerprint:pkg.material_fingerprint,selected_option:option});decisionDrafts.delete(id);receipts.set(id,receipt({...item,...result}));render();setTimeout(()=>{receipts.delete(id);refresh();},3000);}catch(error){if(error.status===409){const packageUrl=error.data?.decision_package_url||`/api/context/decision-package?item_id=${encodeURIComponent(item.item_id)}&work_id=${encodeURIComponent(item.work_id)}`;try{item.decision_package=await fetchJson(packageUrl);render();}catch{} }throw error;}}
+  async function resolveItem(id,option) {
+    const item=findAttention(id),pkg=item.decision_package;
+    decisionDrafts.set(id,option);
+    if(!item.approval_id&&pkg.options.find(x=>x.id===option)?.requires_contract)return openNarrow(item);
+    try {
+      if(option==='defer'&&!item.approval_id) {
+        await post(`/api/attention/${encodeURIComponent(id)}/defer`,{expected_revision:pkg.attention_revision,material_fingerprint:pkg.material_fingerprint,defer_until:Date.now()+3600000});
+        receipts.set(id,`<div class="row receipt">defer · you · ${stamp(Date.now())}</div>`);
+      } else {
+        const basis={attention_revision:pkg.attention_revision,material_fingerprint:pkg.material_fingerprint};
+        const result=item.approval_id
+          ? await post(`/api/orchestrator/answer/${encodeURIComponent(item.approval_id)}`,{...basis,item_id:id,expected_revision:pkg.attention_revision,answer:option,consumer_owner:item.consumer_owner})
+          : await post(`/api/attention/${encodeURIComponent(id)}/resolve`,{...basis,expected_contract_revision:pkg.contract_revision,selected_option:option});
+        receipts.set(id,receipt({...item,...result}));
+      }
+      decisionDrafts.delete(id);render();setTimeout(()=>{receipts.delete(id);refresh();},3000);
+    } catch(error) {
+      if(error.status===409) {
+        const packageUrl=error.data?.decision_package_url||`/api/context/decision-package?item_id=${encodeURIComponent(item.item_id)}&work_id=${encodeURIComponent(item.work_id)}`;
+        try{item.decision_package=await fetchJson(packageUrl);render();}catch{}
+      }
+      throw error;
+    }
+  }
   async function resume(button) {
     const stableId=button.dataset.id;
     if(button.dataset.adapter==='claude-code') { dialog('modal','Confirm resume',`<p>Claude Code resume creates a new tmux window. Confirm that you want to restart this terminated session.</p>`,`${buttonHtmlResume(stableId)}${windowCancel()}`); return; }
@@ -1051,6 +1093,7 @@
   function exportCsv() {const rows=[['Work','Asked','Decided','Waited','Chose','Effect'],...state.ledger.slowest.map(r=>[r.title,r.asked_at,r.decided_at??'—',r.waited_ms,r.chose??'—',r.effect_state??'—'])];const csv=rows.map(row=>row.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(',')).join('\r\n');const url=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));const a=document.createElement('a');a.href=url;a.download='overload-ledger.csv';a.click();URL.revokeObjectURL(url);}
   document.addEventListener('submit',event=>{if(event.target.id==='manager-ask'){event.preventDefault();void submitManagerQuestion(event.target);}if(event.target.id==='conversation-message'){event.preventDefault();void submitConversationMessage(event.target);}if(event.target.id==='task-handoff'){event.preventDefault();void submitTaskHandoff(event.target);}});
   document.addEventListener('input',event=>{if(event.target.id==='conversation-text'){state.conversationDraft=event.target.value;state.conversationDrafts[state.conversationId]=event.target.value;event.target.form.querySelector('button[type="submit"]').disabled=state.conversationPosting||!event.target.value.trim();}});
+  document.addEventListener('input',event=>{if(event.target.id==='manager-text')state.managerDraft=event.target.value;});
   document.addEventListener('submit',async event=>{const form=event.target;if(form.id!=='capture'&&!form.matches('form.promote'))return;event.preventDefault();const submit=form.querySelector('button');submit.disabled=true;try {if(form.id==='capture')await post('/api/works',{title:form.elements.idea.value.trim(),source:'operator',candidate:true});else {const work=state.works.find(w=>w.work_id===form.dataset.id);await post(`/api/works/${encodeURIComponent(work.work_id)}/promote`,{expected_revision:work.revision,reason:'promoted from candidates',contract:{objective:form.elements.objective.value.trim(),acceptance:[{id:'a1',kind:'human',description:form.elements.acceptance.value.trim()}],non_goals:[],scope:{cwd:'.'},budget:{},stop_conditions:[{id:'s1',kind:'judgment',description:'operator review'}],decision_owner:'operator'}});}await refresh();}catch(error){showError(error);}finally{submit.disabled=false;}});
   document.addEventListener('click',async event=>{const target=event.target.closest('button,a[data-nav],a.drill,[data-task-track]');if(!target)return;if(target.closest('form')&&target.dataset.action!=='task-preconditions')return;event.preventDefault();if(target.dataset.nav)return navigate(target.dataset.nav);if(target.dataset.taskTrack){history.pushState(null,'',`/tasks?track=${target.dataset.taskTrack}`);return restoreRoute();}if(target.dataset.taskId){history.pushState(null,'',`/tasks/${encodeURIComponent(target.dataset.taskId)}`);return restoreRoute();}target.disabled=true;try {await handleAction(target);}catch(error){showError(error);}finally{target.disabled=false;if(target.dataset.action==='apply-editor')validateEditor();}});
   document.addEventListener('input',event=>{if(['replacement','reason'].includes(event.target.id)&&editor)validateEditor();if(event.target.id==='approve-contract'){const b=document.querySelector('[data-action="apply-editor"]');b.disabled=!event.target.checked;}const form=event.target.closest('form.promote');if(form)form.querySelector('button').disabled=!(form.elements.objective.value.trim()&&form.elements.acceptance.value.trim());});

@@ -7,7 +7,7 @@ import {
   CONTROL_SCHEMA_VERSION, ControlError, cancelConditionWait, claimWaitDispatch, completeWork, createConditionWait,
   createWork, createWorkDependency, ensureControlSchema, expireConditionWait, getActiveDependencyEdge, getAttention,
   getConditionWait, getWork, listConditionWaits, listDueConditionWaits, listPendingWaitDispositions, observeConditionWait, promoteWork,
-  recordWaitDispatch, recordWaitEffect, recordWaitRedecision, reviseContract, revokeWorkDependency, upsertAttention,
+  recordAttentionResolution, recordWaitDispatch, recordWaitEffect, recordWaitRedecision, resolveAttentionDecision, reviseContract, revokeWorkDependency, upsertAttention,
 } from "./store";
 import { ControlEventVerificationError, canonicalJson, controlPayloadHash, publishControlEvents, verifyControlOutboxEvent } from "./outbox";
 import { applyControlEvent } from "./projection";
@@ -390,6 +390,39 @@ describe("observeConditionWait", () => {
 });
 
 describe("dispositions", () => {
+  test("a late condition result preserves verified human decisions while settling the wait", () => {
+    for (const decision of ["continue", "stop", "reject"] as const) {
+      const db = memory();
+      const { work, item, wait } = created(db);
+      const available = upsertAttention(db, { ...item, options: ["continue", "stop"], expected_revision: item.revision }, T + 1500);
+      const closed = decision === "reject"
+        ? recordAttentionResolution(db, item.item_id, available.revision, { verdict: "rejected", actor: "owner", evidence: {} }, T + 2000)
+        : resolveAttentionDecision(db, item.item_id, available.revision, { selected_option: decision }, T + 2000, "owner");
+      const ready = observeConditionWait(db, wait.wait_id, wait.version, obs("ready", "merged", T + 5000, T + 6000), { next_check_at: null }, T + 6000).wait;
+      const settled = recordWaitRedecision(db, ready.wait_id, ready.version, { attention_revision: closed.revision, reason: "late merge result", now: T + 7000 });
+      expect(settled.disposition_state).toBe("redecision_recorded");
+      const after = getAttention(db, item.item_id)!;
+      expect(after).toMatchObject({ state: closed.state, effect_state: "succeeded", contract_revision: closed.contract_revision });
+      expect(after.evidence.wait_redecision).toMatchObject({ wait_id: wait.wait_id, reason: "late merge result" });
+      expect(getWork(db, work.work_id)?.state).toBe(decision === "stop" ? "stopped" : "active");
+      expect(listPendingWaitDispositions(db, 10)).toHaveLength(0);
+      db.close();
+    }
+  });
+
+  test("contract handoff routes a returning responsibility to the current owner in storage and outbox", () => {
+    const db = memory();
+    const { work, item, wait } = readyWait(db);
+    const revised = reviseContract(db, work.work_id, work.revision, { ...contract, decision_owner: "new-owner" }, "handoff", T + 6500);
+    const old = getAttention(db, item.item_id)!;
+    expect(old.state).toBe("superseded");
+    recordWaitRedecision(db, wait.wait_id, wait.version, { attention_revision: old.revision, reason: "review under current ownership", now: T + 7000 });
+    expect(getAttention(db, item.item_id)).toMatchObject({ state: "open", owner: "new-owner", contract_revision: revised.revision });
+    const event = outbox(db, item.item_id).find((row) => row.kind === "attention.wait_redecision")!;
+    expect(JSON.parse(event.payload as string).attention).toMatchObject({ owner: "new-owner", contract_revision: revised.revision });
+    db.close();
+  });
+
   test("redecision lands the original Attention in the same transaction and frees the unique slot", () => {
     const db = memory();
     const { work, item, wait } = readyWait(db);

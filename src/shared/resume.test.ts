@@ -1,11 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { probeCheckpoint } from "./checkpoint";
 import { LAUNCH_LEASE_TTL_MS, type LaunchLeases } from "./launch-lease";
-import { inspectResume, resumeSession, type CheckpointProbe } from "./resume";
+import { defaultResumeExecutor, inspectResume, resumeSession, type CheckpointProbe } from "./resume";
 
 function ledger(): Database {
   const db = new Database(":memory:");
@@ -38,6 +38,40 @@ const dead = () => false;
 const alive = (pid: number) => pid === 4242;
 const terminated: Incarnation[] = [{ pid: 4242, ended: true }];
 const validCheckpoint: CheckpointProbe = (input) => ({ valid: true, checkpoint: { ...input, file: `/sessions/${input.session}.jsonl`, header_id: input.session, last_entry_id: "e1", byte_len: 10, mtime_ms: 1 } });
+
+describe("bounded resume client", () => {
+  test("a hung launch client times out and is reaped", async () => {
+    const started = performance.now();
+    expect(await defaultResumeExecutor("sleep", ["5"], { timeoutMs: 25 })).toEqual({ ok: false, error: "launch_timed_out" });
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  test("abort kills a client that ignores TERM before returning", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "overload-resume-abort-"));
+    const ready = join(dir, "client-pid");
+    const interrupted = new AbortController();
+    const result = defaultResumeExecutor("sh", ["-c", 'trap "" TERM; echo $$ > "$1"; while :; do :; done', "overload-resume", ready], { signal: interrupted.signal });
+    try {
+      const deadline = performance.now() + 1000;
+      while (!existsSync(ready) && performance.now() < deadline) await Bun.sleep(5);
+      expect(existsSync(ready)).toBe(true);
+      const pid = Number(readFileSync(ready, "utf8").trim());
+      interrupted.abort();
+      expect(await result).toEqual({ ok: false, error: "launch_aborted" });
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      interrupted.abort();
+      await result;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an already aborted request never spawns", async () => {
+    const interrupted = new AbortController();
+    interrupted.abort();
+    expect(await defaultResumeExecutor("no-such-command", [], { signal: interrupted.signal })).toEqual({ ok: false, error: "launch_aborted" });
+  });
+});
 
 const tempDirs: string[] = [];
 afterAll(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });

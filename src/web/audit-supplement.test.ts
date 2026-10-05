@@ -34,7 +34,7 @@ function seedLedger(): string {
 async function boot(path: string, controlPath?: string, policyPath?: string) {
   const root = join(path, "..");
   writeFileSync(join(root, "host"), "local\n");
-  const server = startWebServer({ ledgerPath: path, controlPath, policyPath, orchestratorPath: join(root, "orch.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0 });
+  const server = startWebServer({ ledgerPath: path, controlPath: controlPath ?? join(root, "control.db"), policyPath, orchestratorPath: join(root, "orch.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0 });
   servers.push(server);
   const base = `http://127.0.0.1:${server.port}`;
   return { server, base };
@@ -255,7 +255,7 @@ describe("WEB-28 jump-session", () => {
     const root = join(path, "..");
     writeFileSync(join(root, "host"), "local\n");
     const server = startWebServer({
-      ledgerPath: path, orchestratorPath: join(root, "orch.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0,
+      ledgerPath: path, controlPath: join(root, "control.db"), orchestratorPath: join(root, "orch.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0,
       jump: async (t) => { seen = t; return { opened: true }; },
     });
     servers.push(server);

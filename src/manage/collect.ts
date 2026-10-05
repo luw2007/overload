@@ -60,6 +60,14 @@ export async function collectExecution(db:Database,fs:SourceFs,workId:string,exe
     let insertedVersion=false;
     for(const row of rows){if(corrected(db,row.evidenceRef))continue;db.query("INSERT OR IGNORE INTO mgmt_artifacts(artifact_id,work_id,kind,canonical_key,display_path,created_at) VALUES(?,?,?,?,?,?)").run(row.artifactId,ownerWorkId,row.kind,row.key,row.path,now);const snapshotState=row.snapshot?"pending":row.sensitivity!=="none"?"withheld_sensitive":"reference_only",stale=now-row.evidenceAt>60_000?1:0;
       insertedVersion=!!db.query(`INSERT OR IGNORE INTO mgmt_artifact_versions(version_id,artifact_id,content_kind,content_sha256,snapshot_path,staging_name,snapshot_state,sensitivity,producer,stale_capture,observed_at,evidence_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(row.versionId,row.artifactId,row.contentKind,row.sha,row.snapshot,row.snapshot?staged.find(x=>x.final===row.snapshot)?.tmp:null,snapshotState,row.sensitivity,row.producer,stale,now,row.evidenceAt).changes||insertedVersion;
+      // A stronger classifier verdict must also protect an unchanged legacy blob.
+      // Preserve its identity/history, but revoke access and any prior acceptance of it.
+      if(row.sensitivity==="withheld"&&db.query(`UPDATE mgmt_artifact_versions
+        SET sensitivity='withheld',shareable=0,snapshot_state='withheld_sensitive',snapshot_path=NULL,staging_name=NULL
+        WHERE version_id=? AND (sensitivity!='withheld' OR shareable!=0 OR snapshot_state!='withheld_sensitive' OR snapshot_path IS NOT NULL OR staging_name IS NOT NULL)`)
+        .run(row.versionId).changes)db.query(`UPDATE mgmt_acceptances SET invalidated_at=?,invalidated_reason='artifact_sensitivity_changed'
+          WHERE verdict='accepted' AND invalidated_at IS NULL AND manifest_id IN
+          (SELECT manifest_id FROM mgmt_manifest_entries WHERE version_id=?)`).run(now,row.versionId);
       db.query("INSERT OR IGNORE INTO mgmt_observations(version_id,execution_id,observed_source,evidence_ref,observed_at) SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM mgmt_corrections WHERE evidence_ref=?)").run(row.versionId,row.relation==="present_in_workspace"?null:executionId,row.relation==="present_in_workspace"?"git_status":"tool_event",row.evidenceRef,now,row.evidenceRef);
       db.query("INSERT OR IGNORE INTO mgmt_links(link_id,work_id,subject,relation,object,confidence,evidence_ref,observed_at) SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM mgmt_corrections WHERE evidence_ref=?)").run(id(row.relation==="present_in_workspace"?ownerWorkId:executionId,row.relation,row.versionId,row.line),ownerWorkId,row.relation==="present_in_workspace"?ownerWorkId:executionId,row.relation,row.versionId,row.relation==="present_in_workspace"?"uncertain":"strong",row.evidenceRef,now,row.evidenceRef);
       if(row.relation!=="present_in_workspace")markContention(db,{executionId,path:row.path,evidenceAt:row.evidenceAt});artifacts++;

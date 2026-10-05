@@ -582,11 +582,17 @@ export function recordStopCondition(db:Database,workId:string,conditionId:string
 }
 
 export function upsertAttention(db:Database,input:Omit<AttentionItem,"revision"|"created_at"|"updated_at"|"defer_until"|"acknowledged_at"|"effect_detail">&{effect_detail?:string|null;expected_revision?:number},now=Date.now()):AttentionItem {
-  ensureControlSchema(db); const {expected_revision,...rest}=input;const values={...rest,effect_detail:rest.effect_detail??null};const work=getWork(db,values.work_id);if(!work)throw new ControlError("not_found","work not found");if(values.contract_revision!==work.revision)throw new ControlError("conflict","stale contract revision");
+  ensureControlSchema(db); const {expected_revision,...rest}=input;const values={...rest,effect_detail:rest.effect_detail??null};
   if(typeof values.item_id!=="string"||!values.item_id.trim()||typeof values.conclusion!=="string"||!values.conclusion.trim()||typeof values.trigger!=="string"||!values.trigger.trim()||typeof values.impact!=="string"||!values.impact.trim()||typeof values.owner!=="string"||!values.owner.trim()||!["open","applying","resolved","superseded"].includes(values.state)||!["not_started","applying","succeeded","failed","unknown"].includes(values.effect_state)||(values.effect_detail!==null&&(typeof values.effect_detail!=="string"||!values.effect_detail.trim()))||!["now","inbox"].includes(values.urgency)||!["human_only","scoped_auto"].includes(values.decision_mode)||!Array.isArray(values.options)||values.options.some(option=>typeof option!=="string"||!option.trim())||!values.evidence||typeof values.evidence!=="object"||Array.isArray(values.evidence)||values.recommendation!==null&&typeof values.recommendation!=="string"||values.expires_at!==null&&!Number.isSafeInteger(values.expires_at)||values.source_link!==null&&typeof values.source_link!=="string"||values.approval_id!==null&&typeof values.approval_id!=="string"||values.consumer_owner!==null&&!['extension','orchestrator'].includes(values.consumer_owner)||!Number.isSafeInteger(values.contract_revision)||values.contract_revision<1)throw new ControlError("invalid","invalid attention item");
-  const tx=db.transaction(()=>{const row=db.query("SELECT * FROM control_attention WHERE item_id=?").get(values.item_id) as Record<string,unknown>|null;let item:AttentionItem;
+  const tx=db.transaction(()=>{const work=getWork(db,values.work_id);if(!work)throw new ControlError("not_found","work not found");if(values.contract_revision!==work.revision)throw new ControlError("conflict","stale contract revision");const row=db.query("SELECT * FROM control_attention WHERE item_id=?").get(values.item_id) as Record<string,unknown>|null;let item:AttentionItem;
     if(row){const old=attentionFrom(row);if(expected_revision===undefined||old.revision!==expected_revision)throw new ControlError("conflict","stale attention revision");item={...values,revision:old.revision+1,defer_until:old.defer_until,acknowledged_at:old.acknowledged_at,created_at:old.created_at,updated_at:now};
-      const changed=db.query(`UPDATE control_attention SET work_id=?,revision=?,state=?,effect_state=?,effect_detail=?,urgency=?,conclusion=?,trigger=?,impact=?,recommendation=?,options=?,owner=?,expires_at=?,source_link=?,approval_id=?,consumer_owner=?,contract_revision=?,decision_mode=?,evidence=?,updated_at=? WHERE item_id=? AND revision=?`).run(item.work_id,item.revision,item.state,item.effect_state,item.effect_detail,item.urgency,item.conclusion,item.trigger,item.impact,item.recommendation,JSON.stringify(item.options),item.owner,item.expires_at,item.source_link,item.approval_id,item.consumer_owner,item.contract_revision,item.decision_mode,JSON.stringify(item.evidence),now,item.item_id,old.revision);if(!changed.changes)throw new ControlError("conflict","stale attention revision");
+      const previousFingerprint=getAttentionMaterial(db,old.item_id)?.fingerprint??computeMaterialFingerprint(deriveAttentionMaterialInputs(db,old,now)).fingerprint;
+      const materialChanged=previousFingerprint!==computeMaterialFingerprint(deriveAttentionMaterialInputs(db,item,now)).fingerprint;
+      // A deferral applies to the decision the owner saw, not a new risk or a newly urgent responsibility.
+      if(item.state==="open"&&(old.state!=="open"||old.owner!==item.owner||(old.urgency!=="now"&&item.urgency==="now")||materialChanged)){
+        item.defer_until=null;item.acknowledged_at=null;
+      }
+      const changed=db.query(`UPDATE control_attention SET work_id=?,revision=?,state=?,effect_state=?,effect_detail=?,urgency=?,conclusion=?,trigger=?,impact=?,recommendation=?,options=?,owner=?,expires_at=?,source_link=?,approval_id=?,consumer_owner=?,contract_revision=?,decision_mode=?,evidence=?,defer_until=?,acknowledged_at=?,updated_at=? WHERE item_id=? AND revision=?`).run(item.work_id,item.revision,item.state,item.effect_state,item.effect_detail,item.urgency,item.conclusion,item.trigger,item.impact,item.recommendation,JSON.stringify(item.options),item.owner,item.expires_at,item.source_link,item.approval_id,item.consumer_owner,item.contract_revision,item.decision_mode,JSON.stringify(item.evidence),item.defer_until,item.acknowledged_at,now,item.item_id,old.revision);if(!changed.changes)throw new ControlError("conflict","stale attention revision");
     }else{if(expected_revision!==undefined)throw new ControlError("conflict","attention item does not exist");item={...values,revision:1,defer_until:null,acknowledged_at:null,created_at:now,updated_at:now};db.query(`INSERT INTO control_attention(item_id,work_id,revision,state,effect_state,effect_detail,urgency,conclusion,trigger,impact,recommendation,options,owner,expires_at,defer_until,acknowledged_at,source_link,approval_id,consumer_owner,contract_revision,decision_mode,evidence,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(item.item_id,item.work_id,item.revision,item.state,item.effect_state,item.effect_detail,item.urgency,item.conclusion,item.trigger,item.impact,item.recommendation,JSON.stringify(item.options),item.owner,item.expires_at,item.defer_until,item.acknowledged_at,item.source_link,item.approval_id,item.consumer_owner,item.contract_revision,item.decision_mode,JSON.stringify(item.evidence),now,now);}
     db.query("INSERT INTO control_attention_events(item_id,revision,kind,detail,created_at) VALUES (?,?,?,?,?)").run(item.item_id,item.revision,"upsert",JSON.stringify(item.evidence),now);
     projectAttentionMaterialLocked(db,item,deriveAttentionMaterialInputs(db,item,now),now);
@@ -731,10 +737,12 @@ function attentionTargetEffect(db: Database, item: AttentionItem): string | null
 
 export function deriveAttentionDecisionOptions(db: Database, item: AttentionItem): DecisionOption[] | null {
   const targetEffect = attentionTargetEffect(db, item);
+  const approvalLinked = !!item.approval_id?.trim();
+  if (approvalLinked && !targetEffect) return null;
   const options: DecisionOption[] = [];
   for (const id of item.options) {
     const generic = GENERIC_DECISION_OPTIONS[id];
-    if (generic) {
+    if (!approvalLinked && generic) {
       options.push({ id, ...generic });
       continue;
     }
@@ -1021,7 +1029,7 @@ function verifyAffectedSnapshot(snapshot: AttentionCardSnapshot[] | undefined, s
 }
 
 function persistAttention(db: Database, old: AttentionItem, item: AttentionItem, kind: string, detail: Record<string, unknown>, now: number): void {
-  if (!db.query("UPDATE control_attention SET revision=?,state=?,effect_state=?,contract_revision=?,evidence=?,defer_until=?,acknowledged_at=?,updated_at=? WHERE item_id=? AND revision=?").run(item.revision, item.state, item.effect_state, item.contract_revision, JSON.stringify(item.evidence), item.defer_until, item.acknowledged_at, now, item.item_id, old.revision).changes) throw new ControlError("conflict", "stale attention revision");
+  if (!db.query("UPDATE control_attention SET revision=?,state=?,effect_state=?,contract_revision=?,owner=?,evidence=?,defer_until=?,acknowledged_at=?,updated_at=? WHERE item_id=? AND revision=?").run(item.revision, item.state, item.effect_state, item.contract_revision, item.owner, JSON.stringify(item.evidence), item.defer_until, item.acknowledged_at, now, item.item_id, old.revision).changes) throw new ControlError("conflict", "stale attention revision");
   db.query("INSERT INTO control_attention_events(item_id,revision,kind,detail,created_at) VALUES (?,?,?,?,?)").run(item.item_id, item.revision, kind, JSON.stringify(detail), now); emitAttention(db, item, `attention.${kind}`);
 }
 function staleAttentionError(item: AttentionItem, expectedRevision: number): ControlError {
@@ -1415,7 +1423,7 @@ export function actOnAttention(db: Database, itemId: string, expectedRevision: n
     const old = getAttention(db, itemId);
     if (!old) throw new ControlError("not_found", "attention item not found");
     if (old.revision !== expectedRevision) throw new ControlError("conflict", "stale attention revision");
-    if (action === "defer" && (!input.defer_until || input.defer_until <= now)) throw new ControlError("invalid", "defer_until must be in future");
+    if (action === "defer" && (!Number.isSafeInteger(input.defer_until) || input.defer_until! <= now)) throw new ControlError("invalid", "defer_until must be an integer timestamp in future");
     const item = { ...old, revision: old.revision + 1, updated_at: now };
     if (action === "ack") item.acknowledged_at = now;
     else if (action === "defer") item.defer_until = input.defer_until!;
@@ -1943,8 +1951,12 @@ function redecisionEffectState(item: AttentionItem, from: WaitDispositionState |
 /** Lands the wait outcome on the original Attention (the single responsibility chain, §8.2) in the caller's transaction. */
 function landWaitResponsibility(db: Database, wait: ConditionWait, item: AttentionItem, reason: string, now: number, effectState: AttentionItem["effect_state"]): void {
   const work = getWork(db, wait.work_id)!;
+  // A late condition outcome is history once a verified human decision closed the responsibility.
+  const settled = (item.state === "resolved" || item.state === "superseded") && item.effect_state === "succeeded"
+    && effectState !== "failed" && effectState !== "unknown" && effectState !== "applying";
   const landed: AttentionItem = {
-    ...item, revision: item.revision + 1, state: "open", effect_state: effectState, contract_revision: work.revision,
+    ...item, revision: item.revision + 1, state: settled ? item.state : "open", effect_state: settled ? item.effect_state : effectState,
+    contract_revision: settled ? item.contract_revision : work.revision, owner: settled ? item.owner : work.contract?.decision_owner ?? item.owner,
     defer_until: null, acknowledged_at: null, updated_at: now,
     evidence: { ...item.evidence, wait_redecision: {
       wait_id: wait.wait_id, wait_version: wait.version, condition_kind: wait.condition.kind, wait_state: wait.state,

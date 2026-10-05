@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { ControlError, ensureControlSchema, getAttention, getWork, upsertAttention } from "./store";
+import { createHash } from "node:crypto";
+import { ControlError, ensureControlSchema, getAttention, getWork, supersedeAttentionById, upsertAttention } from "./store";
 import { ensureRootProblem, getObject, objectId, linkProblemObject } from "./context-pool";
 import {
   externalObservationIdempotencyKey,
@@ -111,14 +112,14 @@ export function listExternalObservations(
   return rows.map(rowToObservation);
 }
 
-function attentionItemId(observationId: string): string {
-  return `external:${observationId}`;
+function attentionItemId(input: ExternalObservationInput): string {
+  return `external:${createHash("sha256").update(JSON.stringify([input.work_id, input.source_id, input.source_event_id])).digest("hex")}`;
 }
 
-function attentionForObservation(db: Database, input: ExternalObservationInput, observationId: string, now: number): string {
+function attentionForObservation(db: Database, input: ExternalObservationInput, observationId: string, evidenceObjectId: string, now: number, previousItemId?: string): string {
   const work = input.work_id ? getWork(db, input.work_id) : null;
   if (!work || !work.contract) throw new ControlError("not_found", "external observation work with contract not found");
-  const itemId = attentionItemId(observationId);
+  const itemId = previousItemId ?? attentionItemId(input);
   const existing = getAttention(db, itemId);
   const meta = input.kind === "recovery"
     ? { conclusion: "外部恢复证据需要核对", recommendation: "核对恢复证据后回到原现场确认当前状态。", impact: "恢复链路的当前状态必须由责任人确认。" }
@@ -142,6 +143,8 @@ function attentionForObservation(db: Database, input: ExternalObservationInput, 
     contract_revision: work.revision,
     decision_mode: "human_only",
     evidence: {
+      object_id: evidenceObjectId,
+      revision: 1,
       external_observation_id: observationId,
       source_id: input.source_id,
       source_event_id: input.source_event_id,
@@ -198,10 +201,26 @@ export function ingestExternalObservation(
         );
         linkProblemObject(db, { problem_id: root.problem_id, object_id: objectIdForObservation, revision: 1, role: "fact" }, now);
       }
-      if (input.kind === "historical") state = "historical";
+      const previous = db.query(`SELECT observation_revision,attention_item_id FROM control_external_observations
+        WHERE source_id=? AND source_event_id=? AND work_id=? AND attention_item_id IS NOT NULL
+        ORDER BY observation_revision DESC LIMIT 1`).get(input.source_id, input.source_event_id, work.work_id) as
+        { observation_revision: number; attention_item_id: string } | null;
+      const newer = db.query(`SELECT 1 FROM control_external_observations
+        WHERE source_id=? AND source_event_id=? AND work_id=? AND observation_revision>? LIMIT 1`)
+        .get(input.source_id, input.source_event_id, work.work_id, input.observation_revision);
+      if (input.kind === "historical" || newer) state = "historical";
       else {
-        itemId = attentionForObservation(db, input, observationId, now);
+        itemId = attentionForObservation(db, input, observationId, objectIdForObservation, now, previous?.attention_item_id);
         state = "attention_open";
+        // Existing databases may contain a card per revision. Retire only untouched duplicate decisions.
+        const duplicates = db.query(`SELECT DISTINCT a.item_id,a.revision FROM control_external_observations o
+          JOIN control_attention a ON a.item_id=o.attention_item_id
+          WHERE o.source_id=? AND o.source_event_id=? AND o.work_id=? AND a.item_id<>?
+            AND a.state='open' AND a.effect_state='not_started'`)
+          .all(input.source_id, input.source_event_id, work.work_id, itemId) as Array<{ item_id: string; revision: number }>;
+        for (const duplicate of duplicates) supersedeAttentionById(db, duplicate.item_id, duplicate.revision, {
+          actor: "external-observation-ingest", reason: "newer source observation replaces this decision basis", evidence: { replacement_item_id: itemId },
+        }, now);
       }
     }
     if (input.kind === "recovery") {

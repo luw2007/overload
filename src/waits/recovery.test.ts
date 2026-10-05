@@ -706,6 +706,53 @@ describe("B08 authorized resume: frozen grant binding, single dispatch, bound ef
     expect(s.calls).toHaveLength(1);
   });
 
+  test("an aborted launch never records a late success and its consumed grant is never re-dispatched", async () => {
+    const s = launched();
+    const aborted = new AbortController();
+    const release = Promise.withResolvers<{ ok: boolean }>();
+    const running = processWaitDisposition({ ...s.deps, signal: aborted.signal, executor: async (_command, args) => {
+      s.calls.push(args);
+      return release.promise;
+    } }, s.wait);
+    aborted.abort();
+    const outcome = await Promise.race([running, Bun.sleep(200).then(() => null)]);
+    release.resolve({ ok: true });
+    await running;
+    expect(outcome).toMatchObject({ kind: "skipped", reason: "aborted" });
+    const claimed = getConditionWait(s.control, s.wait.wait_id)!;
+    expect(claimed.disposition_state).toBe("dispatching");
+    expect(await processWaitDisposition(s.deps, claimed)).toMatchObject({ kind: "skipped", reason: "not_pending" });
+    expect(await processRecoveryEffect(effectDeps(s, NOW + RECOVERY_EFFECT_WINDOW_MS), claimed))
+      .toMatchObject({ kind: "dispatch_settled", dispatch: { state: "unknown" }, wait: { disposition_state: "effect_unknown" } });
+    expect(getAttention(s.control, "item-1")).toMatchObject({ state: "open", effect_state: "unknown" });
+    expect(s.calls).toHaveLength(1);
+  });
+
+  test("maintenance honors its deadline while the resume executor remains unresolved", async () => {
+    const s = launched();
+    const release = Promise.withResolvers<{ ok: boolean }>();
+    const started = performance.now();
+    let now = NOW;
+    const deps = { controlPath: s.mailboxPath, orchestratorPath: join(s.dir, "orchestrator.db"), ledgerPath: s.ledgerPath,
+      mailboxPath: s.mailboxPath, adapters: unusedAdapters(), now: () => now,
+      recovery: { processAlive: probe([]), checkpointProbe: s.checkpointProbe, executor: async (_command: string, args: string[]) => { s.calls.push(args); return release.promise; } } };
+    const round = observeDueWaits(deps, { runBudgetMs: 80, itemTimeoutMs: 20 });
+    const result = await Promise.race([round, Bun.sleep(250).then(() => null)]);
+    release.resolve({ ok: true });
+    await round;
+    expect(result).not.toBeNull();
+    expect(result?.timed_out).toBe(1);
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(getConditionWait(s.control, s.wait.wait_id)?.disposition_state).toBe("dispatching");
+    expect(s.calls).toHaveLength(1);
+    now += RECOVERY_EFFECT_WINDOW_MS;
+    await observeDueWaits(deps);
+    expect(getConditionWait(s.control, s.wait.wait_id)?.disposition_state).toBe("effect_unknown");
+    expect(getAttention(s.control, "item-1")).toMatchObject({ state: "open", effect_state: "unknown" });
+    await observeDueWaits(deps);
+    expect(s.calls).toHaveLength(1);
+  });
+
   test("a claim interrupted before its outcome settles only after the window, as unknown once the approval was consumed", async () => {
     const s = launched();
     // A round that died inside the executor: claimed and consumed, launch outcome never recorded.

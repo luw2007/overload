@@ -1,11 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   CONTROL_SCHEMA_VERSION,
   CONTROL_SCHEMA,
   ControlError,
   actOnAttention,
   createWork,
+  deriveAttentionDecisionOptions,
   deriveAttentionMaterialInputs,
   computeMaterialFingerprint,
   ensureControlSchema,
@@ -21,6 +25,7 @@ import {
   recordAttentionFeedback,
   recordAttentionResolution,
   redirectWork,
+  reviseContract,
   resolveAttention,
   upsertAttention,
 } from "./store";
@@ -108,6 +113,74 @@ test("A05 a successful defer moves presentation timing only and never the expiry
   expect(listAttention(d, "now", deferUntil + 1).map((x) => x.item_id)).toEqual(["deferred"]);
   expect(listAttention(d, "inbox", deferUntil + 1).map((x) => x.item_id)).toEqual([]);
   d.close();
+});
+
+test("a deferred card preserves ordinary refresh timing, but changed risk returns it to the owner", () => {
+  const d = db();
+  const work = createWork(d, { title: "w", source: "test", contract }, 1_000);
+  const item = upsertAttention(d, attentionTemplate({ item_id: "deferred-risk", work_id: work.work_id, urgency: "inbox" }), 1_000);
+  const acknowledged = actOnAttention(d, item.item_id, item.revision, "ack", {}, "owner", 1_500);
+  const deferred = actOnAttention(d, item.item_id, acknowledged.revision, "defer", { defer_until: 10_000 }, "owner", 2_000);
+  const refresh = upsertAttention(d, { ...deferred, expected_revision: deferred.revision, evidence: { heartbeat: 3 } }, 3_000);
+  expect(getAttention(d, item.item_id)).toMatchObject({ defer_until: 10_000, acknowledged_at: 1_500 });
+  expect(listAttention(d, "inbox", 3_001)).toHaveLength(0);
+
+  const changed = upsertAttention(d, { ...refresh, expected_revision: refresh.revision, impact: "continuing may lose data" }, 4_000);
+  expect(changed).toMatchObject({ defer_until: null, acknowledged_at: null });
+  expect(getAttention(d, item.item_id)).toMatchObject({ defer_until: null, acknowledged_at: null });
+  expect(listAttention(d, "inbox", 4_001).map((row) => row.item_id)).toEqual([item.item_id]);
+  d.close();
+});
+
+test("promoting a deferred Inbox responsibility to Now clears its prior deferral", () => {
+  const d = db();
+  const work = createWork(d, { title: "w", source: "test", contract }, 1_000);
+  const item = upsertAttention(d, attentionTemplate({ item_id: "urgent-after-defer", work_id: work.work_id, urgency: "inbox" }), 1_000);
+  const baseline = getAttentionMaterial(d, item.item_id)!;
+  const deferred = actOnAttention(d, item.item_id, item.revision, "defer", { defer_until: 10_000 }, "owner", 2_000);
+  const urgent = upsertAttention(d, { ...deferred, expected_revision: deferred.revision, urgency: "now" }, 3_000);
+  expect(urgent.defer_until).toBeNull();
+  expect(getAttentionMaterial(d, item.item_id)?.fingerprint).toBe(baseline.fingerprint);
+  expect(listAttention(d, "now", 3_001).map((row) => row.item_id)).toEqual([item.item_id]);
+  expect(listAttentionPage(d, "now", {}, 3_001).items.map((row) => row.item_id)).toEqual([item.item_id]);
+  d.close();
+});
+
+test.each([Infinity, NaN, 4_000.5, Number.MAX_SAFE_INTEGER + 1])("invalid deferral timestamp %s cannot hide a card", (deferUntil) => {
+  const d = db();
+  const work = createWork(d, { title: "w", source: "test", contract }, 1_000);
+  const item = upsertAttention(d, attentionTemplate({ item_id: "invalid-defer", work_id: work.work_id, urgency: "now" }), 1_000);
+  expect(() => actOnAttention(d, item.item_id, item.revision, "defer", { defer_until: deferUntil }, "owner", 2_000)).toThrow(ControlError);
+  expect(getAttention(d, item.item_id)).toEqual(item);
+  expect(listAttention(d, "now", 2_001).map((row) => row.item_id)).toEqual([item.item_id]);
+  d.close();
+});
+
+test("a competing contract revision before the write transaction rejects an old-basis attention upsert", () => {
+  const root = mkdtempSync(join(tmpdir(), "attention-contract-race-"));
+  const path = join(root, "control.db");
+  const writer = new Database(path);
+  const competitor = new Database(path);
+  try {
+    const work = createWork(writer, { title: "w", source: "test", contract }, 1_000);
+    const transaction = writer.transaction.bind(writer);
+    let interleaved = false;
+    Object.defineProperty(writer, "transaction", { value: (fn: () => unknown) => {
+      if (!interleaved) {
+        interleaved = true;
+        reviseContract(competitor, work.work_id, work.revision, { ...contract, objective: "changed scope" }, "scope changed", 2_000);
+      }
+      return transaction(fn);
+    } });
+    expect(() => upsertAttention(writer, attentionTemplate({ item_id: "old-basis", work_id: work.work_id }), 3_000)).toThrow(ControlError);
+    expect(getWork(writer, work.work_id)?.revision).toBe(2);
+    expect(getAttention(writer, "old-basis")).toBeNull();
+    expect(writer.query("SELECT COUNT(*) AS n FROM control_outbox WHERE item_id='old-basis'").get()).toEqual({ n: 0 });
+  } finally {
+    competitor.close();
+    writer.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("redirectWork stops a work and records a redirect row", () => {
@@ -239,6 +312,27 @@ describe("T19 attention resolution CAS（反例）", () => {
 });
 
 describe("Phase A control foundation", () => {
+  test("approval-bound option names retain their registered answer semantics", () => {
+    const d = db();
+    d.exec("CREATE TABLE approval_targets(consumer_owner TEXT,approval_id TEXT,effect TEXT,state TEXT)");
+    d.query("INSERT INTO approval_targets VALUES (?,?,?,?)").run("orchestrator", "native", "answer_blocked_request", "active");
+    const work = createWork(d, { title: "w", source: "test", contract }, 1);
+    const item = upsertAttention(d, attentionTemplate({ item_id: "native-options", work_id: work.work_id,
+      approval_id: "native", consumer_owner: "orchestrator", options: ["stop", "continue", "narrow"] }), 2);
+    const options = deriveAttentionDecisionOptions(d, item)!;
+    expect(options.map(({ id }) => id)).toEqual(["stop", "continue", "narrow"]);
+    for (const option of options) {
+      expect(option).toMatchObject({ effect: "records answer; execution pending: answer_blocked_request", requires_contract: false, requires_reason: false });
+    }
+    expect(getAttentionMaterial(d, item.item_id)!.inputs.option_effects).toEqual(options.map(({ id, effect }) => ({ option: id, effect })));
+    d.query("UPDATE approval_targets SET state='closed' WHERE approval_id='native'").run();
+    expect(deriveAttentionDecisionOptions(d, item)).toBeNull();
+    const review = upsertAttention(d, attentionTemplate({ item_id: "context-review", work_id: work.work_id,
+      approval_id: null, consumer_owner: "orchestrator", options: [], evidence: { kind: "context.recovery_reconcile", task_id: "task-1" } }), 3);
+    expect(deriveAttentionDecisionOptions(d, review)).toEqual([]);
+    d.close();
+  });
+
   test("v6 migration creates exactly the additive material and notification objects", () => {
     const d = new Database(":memory:");
     ensureControlSchema(d);

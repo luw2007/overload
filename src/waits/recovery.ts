@@ -423,11 +423,14 @@ async function dispatchResume(
     try {
       result = await dispatchAuthorizedRecovery({ wait: claimed, disposition, result_deadline_at: now + RECOVERY_EFFECT_WINDOW_MS }, {
         ledger: deps.ledger, control: deps.control, executor: deps.executor, processProbe: deps.processAlive ?? defaultProcessProbe,
-        checkpointProbe: deps.checkpointProbe, now: deps.now,
+        checkpointProbe: deps.checkpointProbe, now: deps.now, signal: deps.signal,
       });
     } catch (error) {
       result = { state: "unknown", reason: `launch outcome unknown: ${String((error as Error)?.message ?? error)}`.slice(0, REASON_MAX), dispatch_id: dispatchId };
     }
+    // A launch may have reached cmux before the deadline. Keep the consumed
+    // claim for the effect coordinator; never persist a late launch success or retry.
+    if (deps.signal.aborted) return { kind: "skipped", wait: claimed, reason: "aborted" };
     if (result.state !== "accepted") {
       // The executor runs only after consumption, so a rejection here launched nothing; an unknown launch may have.
       observeGrantReceipt(deps.mailbox, grant, receipt.receiptId, dispatchId, result.state === "rejected" ? "failed" : "unknown",
@@ -448,7 +451,7 @@ async function dispatchResume(
  */
 export async function dispatchAuthorizedRecovery(
   input: { wait: ConditionWait; disposition: ResumeDisposition; result_deadline_at: number },
-  deps: { ledger: Database; control: Database; executor?: ResumeExecutor; processProbe: ProcessProbe; checkpointProbe?: CheckpointProbe; now?: () => number },
+  deps: { ledger: Database; control: Database; executor?: ResumeExecutor; processProbe: ProcessProbe; checkpointProbe?: CheckpointProbe; now?: () => number; signal?: AbortSignal },
 ): Promise<RecoveryDispatchResult> {
   const { wait, disposition } = input;
   const dispatchId = wait.dispatch_id;
@@ -468,7 +471,7 @@ export async function dispatchAuthorizedRecovery(
   }
   let launched: { ok: boolean; error?: string };
   try {
-    launched = await launchCheckpoint(session.checkpoint, deps.executor, false);
+    launched = await launchCheckpoint(session.checkpoint, deps.executor, false, { signal: deps.signal });
   } catch (error) {
     return { state: "unknown", reason: `launch outcome unknown: ${String((error as Error)?.message ?? error)}`.slice(0, REASON_MAX), dispatch_id: dispatchId };
   }

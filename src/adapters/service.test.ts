@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { openMailbox } from "../decision-bot/mailbox";
-import { createWork, getAttention, projectAttentionMaterial, upsertAttention } from "../control/store";
+import { createWork, getAttention, getAttentionMaterial, projectAttentionMaterial, upsertAttention } from "../control/store";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -310,6 +310,7 @@ test("requester authorization may submit text but cannot decide cards", async ()
     receivedAt: Date.now(),
     itemId: "missing",
     revision: 1,
+    materialFingerprint: "unauthorized-material",
     answer: "approve",
    }),
   ).rejects.toThrow("decision_owner_mismatch");
@@ -465,9 +466,10 @@ test("generic channel decisions resolve with trusted revision and material token
    validity: { expires_at: null, expired: false },
    consequence: item.impact,
   });
-  h.db.run("INSERT INTO channel_card_bindings(item_id,conversation_id,message_id) VALUES(?,?,?)", [item.item_id, conversation.id, "card-generic"]);
+  const materialFingerprint = getAttentionMaterial(h.db, item.item_id)!.fingerprint;
+  h.db.run("INSERT INTO channel_card_bindings(item_id,conversation_id,message_id,last_revision,material_fingerprint) VALUES(?,?,?,?,?)", [item.item_id, conversation.id, "card-generic", item.revision, materialFingerprint]);
   const input = h.event("choose");
-  await h.service.accept({ ...input, messageId: "card-generic", kind: "decision", itemId: item.item_id, revision: item.revision, answer: "continue" });
+  await h.service.accept({ ...input, messageId: "card-generic", kind: "decision", itemId: item.item_id, revision: item.revision, materialFingerprint, answer: "continue" });
   expect(getAttention(h.db, item.item_id)).toMatchObject({ state: "resolved", effect_state: "succeeded" });
   expect(h.db.query("SELECT COUNT(*) n FROM channel_inbound WHERE event_id='choose'").get()).toEqual({ n: 1 });
  } finally {
@@ -545,6 +547,7 @@ test("native approval projects success but keeps independent human acceptance vi
    kind: "decision",
    itemId: card!.decision!.itemId,
    revision: card!.decision!.revision,
+   materialFingerprint: card!.decision!.materialFingerprint,
    answer: "yes",
   });
   await f.service.tick();
@@ -562,13 +565,14 @@ test("native approval projects success but keeps independent human acceptance vi
   expect(
    f.db
     .query(
-     "SELECT message_id,last_revision,last_state FROM channel_card_bindings WHERE item_id=?",
+     "SELECT message_id,last_revision,last_state,material_fingerprint FROM channel_card_bindings WHERE item_id=?",
     )
     .get(card!.decision!.itemId),
   ).toEqual({
    message_id: updates.at(-1)?.replaceMessageId,
    last_revision: updates.at(-1)?.decision?.revision,
    last_state: "Applying",
+   material_fingerprint: updates.at(-1)?.decision?.materialFingerprint,
   });
   expect(f.db.query("SELECT COUNT(*) n FROM decision_receipts").get()).toEqual({
    n: 1,
@@ -644,6 +648,7 @@ test("native failed and unknown effects reopen the same attention", async () => 
     kind: "decision",
     itemId: card.decision.itemId,
     revision: card.decision.revision,
+    materialFingerprint: card.decision.materialFingerprint,
     answer: "yes",
    });
    await f.service.tick();
@@ -809,10 +814,10 @@ test("channel cancellation never becomes an LLM prompt and fences queued work", 
  }
 });
 test('runtime config is selected per conversation for every new topic while ordinary chat remains unchanged',async()=>{const f=harness();const starts:any[]=[];f.runtime.start=async request=>{starts.push(request);throw new Error('capture')};const service=new AdapterService(f.db,{runtime:f.runtime,channels:[f.channel],cwd:f.root,authorize:()=>({ownerId:'operator',workId:null}),runtimeConfig:c=>(JSON.parse(c.address) as {chatId:string}).chatId==='botmux'?{configPath:'/tmp/gate.json'}:undefined});try{await service.accept(f.event('one','botmux'));await service.tick();await service.accept(f.event('two','p2p'));await service.tick();expect(starts.map(x=>({ownerId:x.ownerId,configPath:x.configPath??null}))).toEqual([{ownerId:expect.any(String),configPath:'/tmp/gate.json'},{ownerId:expect.any(String),configPath:null}]);}finally{await service.stop();await f.close();}});
-test('decision callback restores a missing thread only from its exact persisted card',async()=>{const f=harness();try{await f.service.start();await f.service.accept(f.event('one','chat'));await f.service.tick();const c=f.db.query('SELECT id,address,session_reference FROM conversations').get() as {id:string;address:string;session_reference:string};const address=JSON.parse(c.address);address.threadId='topic-a';f.db.run('UPDATE conversations SET binding_key=?,address=? WHERE id=?',[JSON.stringify(['channel-one','tenant','chat','topic-a']),JSON.stringify(address),c.id]);const ref=JSON.parse(c.session_reference) as SessionReference;f.service.recordRuntimeEvent(c.id,{eventId:'blocked',sessionId:ref.sessionId,turnId:f.submitted[0],kind:'blocked',requestId:'q-thread',requestMethod:'confirm',options:['yes'],text:'Proceed?'});await f.service.tick();const card=f.sent.find(m=>m.decision)!;const cardMessage=(f.db.query('SELECT message_id FROM channel_card_bindings WHERE item_id=?').get(card.decision!.itemId) as {message_id:string}).message_id;const callback={...f.event('callback','chat'),kind:'decision' as const,messageId:cardMessage,itemId:card.decision!.itemId,revision:card.decision!.revision,answer:'yes'};await expect(f.service.accept({...callback,messageId:'other-card'})).rejects.toThrow('decision_card_mismatch');await expect(f.service.accept({...callback,address:{...callback.address,threadId:'topic-b'}})).rejects.toThrow('decision_conversation_mismatch');expect(f.db.query('SELECT COUNT(*) n FROM channel_inbound WHERE event_id=?').get('callback')).toEqual({n:0});await f.service.accept(callback);expect(f.db.query('SELECT COUNT(*) n FROM channel_inbound WHERE event_id=?').get('callback')).toEqual({n:1});}finally{await f.close();}});
+test('decision callback restores a missing thread only from its exact persisted card',async()=>{const f=harness();try{await f.service.start();await f.service.accept(f.event('one','chat'));await f.service.tick();const c=f.db.query('SELECT id,address,session_reference FROM conversations').get() as {id:string;address:string;session_reference:string};const address=JSON.parse(c.address);address.threadId='topic-a';f.db.run('UPDATE conversations SET binding_key=?,address=? WHERE id=?',[JSON.stringify(['channel-one','tenant','chat','topic-a']),JSON.stringify(address),c.id]);const ref=JSON.parse(c.session_reference) as SessionReference;f.service.recordRuntimeEvent(c.id,{eventId:'blocked',sessionId:ref.sessionId,turnId:f.submitted[0],kind:'blocked',requestId:'q-thread',requestMethod:'confirm',options:['yes'],text:'Proceed?'});await f.service.tick();const card=f.sent.find(m=>m.decision)!;const cardMessage=(f.db.query('SELECT message_id FROM channel_card_bindings WHERE item_id=?').get(card.decision!.itemId) as {message_id:string}).message_id;const callback={...f.event('callback','chat'),kind:'decision' as const,messageId:cardMessage,itemId:card.decision!.itemId,revision:card.decision!.revision,materialFingerprint:card.decision!.materialFingerprint,answer:'yes'};await expect(f.service.accept({...callback,messageId:'other-card'})).rejects.toThrow('decision_card_mismatch');await expect(f.service.accept({...callback,address:{...callback.address,threadId:'topic-b'}})).rejects.toThrow('decision_conversation_mismatch');expect(f.db.query('SELECT COUNT(*) n FROM channel_inbound WHERE event_id=?').get('callback')).toEqual({n:0});await f.service.accept(callback);expect(f.db.query('SELECT COUNT(*) n FROM channel_inbound WHERE event_id=?').get('callback')).toEqual({n:1});}finally{await f.close();}});
 test('routes work only to its explicitly authorized conversation',async()=>{const f=harness();const service=new AdapterService(f.db,{runtime:f.runtime,channels:[f.channel],cwd:f.root,authorize:(_identity,address)=>({ownerId:'operator',workId:address.chatId==='coordinator'?'work-1':null})});try{await service.accept(f.event('private','production'));await new Promise(resolve=>setTimeout(resolve,1));await service.accept(f.event('group','coordinator'));expect(f.db.query('SELECT binding_key,work_id,coordinator_work_id FROM conversations ORDER BY binding_key').all()).toEqual([{binding_key:'["channel-one","tenant","coordinator",null]',work_id:'work-1',coordinator_work_id:'work-1'},{binding_key:'["channel-one","tenant","production",null]',work_id:null,coordinator_work_id:null}]);}finally{await service.stop();await f.close();}});
 test('rejects changing the work bound to an existing conversation',async()=>{const f=harness();let workId:string|null='work-1';const service=new AdapterService(f.db,{runtime:f.runtime,channels:[f.channel],cwd:f.root,authorize:()=>({ownerId:'operator',workId})});try{await service.accept(f.event('one'));workId='work-2';expect(service.accept(f.event('two'))).rejects.toThrow('conversation_work_mismatch');}finally{await service.stop();await f.close();}});
-test('one decision updates its original card without acknowledgement noise or duplicate applying text',async()=>{const f=harness();try{await f.service.accept(f.event('one'));const conversation=f.db.query('SELECT id,address FROM conversations').get() as {id:string;address:string};const work=createWork(f.db,{title:'fixture',source:'test',source_id:'fixture',contract:{objective:'test',acceptance:[{id:'done',kind:'human',description:'done'}],non_goals:[],scope:{cwd:f.root},budget:{},stop_conditions:[],decision_owner:'operator'}});f.db.run('UPDATE conversations SET work_id=? WHERE id=?',[work.work_id,conversation.id]);upsertAttention(f.db,{item_id:'approval',work_id:work.work_id,state:'applying',effect_state:'applying',urgency:'now',conclusion:'Approve fixture execution?',trigger:'test',impact:'test',recommendation:null,options:['approve'],owner:'operator',expires_at:null,source_link:null,approval_id:null,consumer_owner:null,contract_revision:work.revision,decision_mode:'human_only',evidence:{kind:'test'}});f.db.run('INSERT INTO channel_card_bindings(item_id,conversation_id,message_id) VALUES(?,?,?)',['approval',conversation.id,'original-card']);await f.service.tick();const payloads=(f.db.query('SELECT payload FROM channel_deliveries').all() as {payload:string}[]).map(row=>JSON.parse(row.payload) as ChannelMessage);expect(payloads).toHaveLength(1);expect(payloads[0]?.replaceMessageId).toBe('original-card');expect(payloads[0]?.decision?.state).toBe('Applying');expect(payloads.some(payload=>payload.text.includes('决定已接收'))).toBe(false);await f.service.tick();expect(f.db.query('SELECT COUNT(*) n FROM channel_deliveries').get()).toEqual({n:1});}finally{await f.close();}});
+test('one decision updates its original card without acknowledgement noise or duplicate applying text',async()=>{const f=harness();try{await f.service.accept(f.event('one'));const conversation=f.db.query('SELECT id,address FROM conversations').get() as {id:string;address:string};const work=createWork(f.db,{title:'fixture',source:'test',source_id:'fixture',contract:{objective:'test',acceptance:[{id:'done',kind:'human',description:'done'}],non_goals:[],scope:{cwd:f.root},budget:{},stop_conditions:[],decision_owner:'operator'}});f.db.run('UPDATE conversations SET work_id=? WHERE id=?',[work.work_id,conversation.id]);upsertAttention(f.db,{item_id:'approval',work_id:work.work_id,state:'applying',effect_state:'applying',urgency:'now',conclusion:'Approve fixture execution?',trigger:'test',impact:'test',recommendation:null,options:['approve'],owner:'operator',expires_at:null,source_link:null,approval_id:null,consumer_owner:null,contract_revision:work.revision,decision_mode:'human_only',evidence:{kind:'test'}});const item=getAttention(f.db,'approval')!;const materialFingerprint=getAttentionMaterial(f.db,item.item_id)!.fingerprint;f.db.run('INSERT INTO channel_card_bindings(item_id,conversation_id,message_id,last_revision,material_fingerprint) VALUES(?,?,?,?,?)',['approval',conversation.id,'original-card',item.revision,materialFingerprint]);await f.service.tick();const payloads=(f.db.query('SELECT payload FROM channel_deliveries').all() as {payload:string}[]).map(row=>JSON.parse(row.payload) as ChannelMessage);expect(payloads).toHaveLength(1);expect(payloads[0]?.replaceMessageId).toBe('original-card');expect(payloads[0]?.decision?.state).toBe('Applying');expect(payloads.some(payload=>payload.text.includes('决定已接收'))).toBe(false);await f.service.tick();expect(f.db.query('SELECT COUNT(*) n FROM channel_deliveries').get()).toEqual({n:1});}finally{await f.close();}});
 
 // A09: the Web consume route and the channel entry share one mailbox target. Whoever loses the race
 // must be told it lost — and be given the current state — rather than the "not written yet" 404 that
@@ -863,6 +868,7 @@ async function racedApproval(f: ReturnType<typeof harness>) {
   kind: "decision" as const,
   itemId,
   revision: card.decision!.revision,
+  materialFingerprint: card.decision!.materialFingerprint,
   answer: "yes",
  });
  const webConsume = () => fetch(`http://127.0.0.1:${server.port}/api/decision/consume/${encodeURIComponent(itemId)}`, {

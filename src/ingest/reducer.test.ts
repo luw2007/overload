@@ -69,6 +69,26 @@ describe("decision resolution outcomes", () => {
   });
 });
 
+describe("surface disappearance is recoverable", () => {
+  test("the original writer can continue and finish after its surface reappears", () => {
+    const db = fixture();
+    const stableId = "local:pi:returned";
+    insertEvent(db, 1, "session_started", stableId, { origin: "agent" }, "local", "pi-1");
+    insertEvent(db, 2, "working", stableId, {}, "local", "pi-1");
+    insertEvent(db, 3, "session_vanished", "local:overload:admin", { stable_id: stableId, platform: "orca" }, "local", "overload-1");
+    insertEvent(db, 4, "attachment_observed", "local:overload:admin", { stable_id: stableId, platform: "orca", binding: "returned" }, "local", "overload-1");
+    insertEvent(db, 5, "working", stableId, {}, "local", "pi-1");
+    reduceJournal(db);
+    expect(db.query("SELECT state,queue,last_ingest_seq FROM current WHERE stable_id=?").get(stableId))
+      .toEqual({ state: "working", queue: "q3", last_ingest_seq: 5 });
+    insertEvent(db, 6, "session_ended", stableId, {}, "local", "pi-1");
+    reduceJournal(db);
+    expect(db.query("SELECT state,queue,last_ingest_seq FROM current WHERE stable_id=?").get(stableId))
+      .toEqual({ state: "done", queue: "q4", last_ingest_seq: 6 });
+    db.close();
+  });
+});
+
 describe("detail stable_id host authority", () => {
   test("session_vanished cannot target another host", () => {
     const db = fixture();

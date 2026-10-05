@@ -5,8 +5,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openAnswersDb, defaultAnswersPath } from "../orchestrator/approval";
-import { cancelTarget, closeTarget, consumeConflictBody, consumeDecisionResult, reconcileExtensionGateClosures,
-  isConsumeConflict, observeAndProjectReceiptEffect, reconcileEffectEvents, registerTarget, writeHumanAnswer, setBotDisabled } from "../decision-bot/mailbox";
+import { cancelTarget, closeTarget, consumeConflictBody, consumeDecisionResult, expireActiveTargets, reconcileExtensionGateClosures,
+  getTarget, isConsumeConflict, observeAndProjectReceiptEffect, reconcileEffectEvents, registerTarget, writeHumanAnswer, setBotDisabled } from "../decision-bot/mailbox";
 import type { ConsumerOwner } from "../decision-bot/mailbox";
 import { approvePolicyCandidate, enablePolicyCandidate, getPolicyCandidate, loadPolicy, matchingRule, policyAuthorizes, rulesReport } from "../decision-bot/policy";
 import { disablePolicyRule, enablePolicyRule, proposeRuleFromAttention } from "../decision-bot/policy";
@@ -26,7 +26,6 @@ import type { HandoffAckDecision, HandoffConclusionKind, HandoffSourceKind, Hand
 import { actOnAttention, cancelConditionWait, ControlError, createWork, getAttention, getAttentionMaterial, getConditionWait, getWork, listAttention, listAttentionPage, listAttentionFollowUps, listConditionWaits, listWorks, openControl, recordAttentionFeedback, recordStopCondition, redirectWork, resolveAttention, reviseContract, promoteWork } from "../control/store";
 import { previewContractRevision } from "../control/store";
 import type { AttentionDecisionInput, AttentionItem, ConditionWait, Contract, CreateWaitInput, StaleAttentionBody, WaitBaseline, WaitCondition, WaitDispositionInput, WaitErrorKind, WaitSourceAdapters, WaitState } from "../control/types";
-import { cancelTarget } from "../decision-bot/mailbox";
 import { createWait } from "../waits/create";
 import { conditionWaitsEnabled } from "../waits/gate";
 import { createResumeGrant, inspectWaitRecovery, type WaitRecoveryCapability } from "../waits/recovery";
@@ -894,7 +893,16 @@ export function startWebServer(options: { ledgerPath?: string; controlPath?: str
         }
         // List endpoints probe every row's checkpoint, so each request shares one listing of the session roots.
         if (request.method === "GET" && url.pathname === "/api/sessions") return json(withReadonlyLeases(controlPath, (leases) => withReadonlyDb(ledgerPath, (db) => { const probe = listingSnapshotProbe(); return querySessions(db, SESSION_LIST_LIMIT).map((session) => ({ ...session, resume_capability: inspectResume(db, session.stable_id, options.processAlive, probe, leases) })); })));
-        if (request.method === "GET" && url.pathname === "/api/q1") return json(withReadonlyDb(ledgerPath, queryQ1).map(({ platform: _platform, ...row }) => row));
+        if (request.method === "GET" && url.pathname === "/api/q1") {
+          const rows = withReadonlyDb(ledgerPath, queryQ1);
+          return json(withReadonlyDb(controlPath, control => rows.map(({ platform: _platform, ...row }) => {
+            const gate = typeof row.detail?.gate === "string";
+            const approvalId = row.detail?.approval_id ?? (gate ? row.detail?.request_id : undefined);
+            const owner = row.detail?.consumer_owner ?? (gate ? row.detail?.gate === "action" ? "extension" : "orchestrator" : undefined);
+            const linked = approvalId && owner ? control.query("SELECT item_id FROM control_attention WHERE approval_id=? AND consumer_owner=? ORDER BY updated_at DESC LIMIT 1").get(String(approvalId), String(owner)) as { item_id: string } | null : null;
+            return linked ? { ...row, decision_item_id: linked.item_id } : row;
+          })));
+        }
         if (request.method === "GET" && url.pathname === "/api/archive") return json(withReadonlyDb(ledgerPath, queryArchive));
         if (request.method === "GET" && url.pathname === "/api/zombie") return json(withReadonlyLeases(controlPath, (leases) => withReadonlyDb(ledgerPath, (db) => {
           const view = queryZombie(db), probe = listingSnapshotProbe();
@@ -1006,7 +1014,44 @@ export function startWebServer(options: { ledgerPath?: string; controlPath?: str
         }
         if (request.method === "POST" && url.pathname.startsWith("/api/orchestrator/answer/")) {
           try{await request.clone().json();}catch{return json({error:'invalid JSON'},{status:400});}
-          if (!request.headers.get('sec-fetch-site') && !request.headers.get('sec-fetch-mode')) return json({error:'forbidden'},{status:403});const body=await bodyObject(request);const approvalId=routeParameter(url.pathname.slice('/api/orchestrator/answer/'.length));if(!approvalId||typeof body.answer!=='string')return json({error:'missing answer'},{status:400});const mailbox=openAnswersDb(controlPath);try{const owner=body.consumer_owner==='extension'?'extension':'orchestrator';if(approvalId.startsWith('runtime:')){const item=getAttention(mailbox,approvalId);if(!item||item.revision!==body.expected_revision||item.state!=='open')return json({error:'stale_decision'},{status:409});}const result=writeHumanAnswer(mailbox,owner,approvalId,body.answer,'ui');return result.ok?json({ok:true}):json({error:result.reason},{status:result.reason==='already_consumed'?409:400});}finally{mailbox.close();}
+          if (!request.headers.get("sec-fetch-site") && !request.headers.get("sec-fetch-mode")) return json({ error: "forbidden" }, { status: 403 });
+          const body = await bodyObject(request);
+          const approvalId = routeParameter(url.pathname.slice("/api/orchestrator/answer/".length));
+          if (!approvalId || typeof body.answer !== "string") return json({ error: "missing answer" }, { status: 400 });
+          const mailbox = openAnswersDb(controlPath);
+          try {
+            return mailbox.transaction(() => {
+              const owner = body.consumer_owner === "extension" ? "extension" : "orchestrator";
+              const linked = mailbox.query("SELECT item_id FROM control_attention WHERE approval_id=? AND consumer_owner=?").all(approvalId, owner) as Array<{ item_id: string }>;
+              let answerActor = "ui", targetVersion: string | undefined;
+              if (linked.length) {
+                if (!actor?.trim()) return json({ error: "not_implemented", message: "decision action requires server-side actor identity" }, { status: 501 });
+                if (linked.length !== 1) throw new ControlError("blocked", "approval target has ambiguous attention bindings");
+                const item = getAttention(mailbox, linked[0]!.item_id)!;
+                answerActor = actor.trim();
+                const work = getWork(mailbox, item.work_id);
+                if (item.owner !== answerActor || (work?.contract?.decision_owner && work.contract.decision_owner !== answerActor)) throw new ControlError("blocked", "permission_denied: actor is not the decision owner");
+                const revision = expectedRevision(body.attention_revision ?? body.expected_revision);
+                const material = getAttentionMaterial(mailbox, item.item_id);
+                if ((body.item_id !== undefined && body.item_id !== item.item_id) || item.revision !== revision || !material || material.fingerprint !== body.material_fingerprint) return json(staleAttentionBody(item, revision), { status: 409 });
+                if (item.state !== "open" || item.effect_state !== "not_started") throw new ControlError("blocked", "attention decision is not open");
+                if (item.expires_at !== null && item.expires_at <= Date.now()) throw new ControlError("blocked", "attention decision has expired");
+                if (!work || work.state !== "active" || work.revision !== item.contract_revision) throw new ControlError("blocked", "attention work or contract is no longer active");
+                if (!item.options.includes(body.answer as string)) throw new ControlError("invalid", "answer is not an available attention option");
+                const target = getTarget(mailbox, owner, approvalId);
+                targetVersion = typeof item.evidence.target_version === "string" ? item.evidence.target_version : undefined;
+                if (!targetVersion) throw new ControlError("blocked", "approval target binding must be refreshed in the original session before answering");
+                if (!target || (target.workId !== undefined && target.workId !== item.work_id)
+                  || (target.contractRevision !== undefined && target.contractRevision !== work.revision)
+                  || target.targetVersion !== targetVersion) return json(staleAttentionBody(item, revision), { status: 409 });
+              } else if (approvalId.startsWith("runtime:")) {
+                return json({ error: "stale_decision" }, { status: 409 });
+              }
+              const result = writeHumanAnswer(mailbox, owner, approvalId, body.answer as string, answerActor, Date.now(), targetVersion);
+              return result.ok ? json({ ok: true }) : json({ error: result.reason }, { status: result.reason === "already_consumed" || result.reason === "target_version_mismatch" ? 409 : 400 });
+            }).immediate();
+          } catch (error) { return controlError(error); }
+          finally { mailbox.close(); }
         }
         if (request.method === "POST" && url.pathname.startsWith("/api/decision/cancel/")) {
           if (!request.headers.get("sec-fetch-site") && !request.headers.get("sec-fetch-mode")) return json({ error: "forbidden" }, { status: 403 });

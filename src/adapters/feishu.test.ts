@@ -261,32 +261,34 @@ test("replies when a non-owner submits a card decision", async () => {
  await instance.stop();
 });
 
-test("replies once when a card decision is stale", async () => {
- const instance = channel();
- let attempts = 0;
- await instance.start(async () => {
-  attempts++;
-  throw new Error("stale attention revision");
+for (const reason of ["stale attention revision", "target_version_mismatch"]) {
+ test(`replies once when a card decision is stale (${reason})`, async () => {
+  const instance = channel();
+  let attempts = 0;
+  await instance.start(async () => {
+   attempts++;
+   throw new Error(reason);
+  });
+  const action = {
+   messageId: "card-stale",
+   chatId: "chat",
+   operator: { openId: "owner" },
+   action: {
+    tag: "button",
+    value: { itemId: "item-stale", revision: 1, answer: "continue" },
+   },
+   raw: raw("action-stale", "tenant"),
+  };
+  await fake.emit("cardAction", action);
+  expect(attempts).toBe(1);
+  expect(fake.sent).toEqual([{
+   to: "chat",
+   input: { markdown: "该决定已更新或失效，请刷新后查看当前状态。" },
+   options: { replyTo: "card-stale" },
+  }]);
+  await instance.stop();
  });
- const action = {
-  messageId: "card-stale",
-  chatId: "chat",
-  operator: { openId: "owner" },
-  action: {
-   tag: "button",
-   value: { itemId: "item-stale", revision: 1, answer: "continue" },
-  },
-  raw: raw("action-stale", "tenant"),
- };
- await fake.emit("cardAction", action);
- expect(attempts).toBe(1);
- expect(fake.sent).toEqual([{
-  to: "chat",
-  input: { markdown: "该决定已更新或失效，请刷新后查看当前状态。" },
-  options: { replyTo: "card-stale" },
- }]);
- await instance.stop();
-});
+}
 
 // Plan §4.5: local mailbox facts win, so the entry that lost the consume race reports current state
 // and never retries the answer.
@@ -332,6 +334,7 @@ test("normalizes card callbacks without unauthenticated tenant bypass", async ()
    value: JSON.stringify({
     itemId: "item-1",
     revision: 3,
+    materialFingerprint: "material-string",
     answer: "approve",
     threadId: "root",
    }),
@@ -344,7 +347,7 @@ test("normalizes card callbacks without unauthenticated tenant bypass", async ()
   operator: { openId: "user" },
   action: {
    tag: "button",
-   value: JSON.stringify({ itemId: "item-2", revision: 1, answer: "approve" }),
+   value: { itemId: "item-2", revision: 1, materialFingerprint: "material-object", answer: "approve" },
   },
   raw: raw("action-2", "tenant"),
  });
@@ -356,6 +359,7 @@ test("normalizes card callbacks without unauthenticated tenant bypass", async ()
   messageId: "card-1",
   itemId: "item-1",
   revision: 3,
+  materialFingerprint: "material-string",
   answer: "approve",
  });
  expect(events[1]).toMatchObject({
@@ -364,6 +368,7 @@ test("normalizes card callbacks without unauthenticated tenant bypass", async ()
   address: { chatId: "chat" },
   messageId: "card-2",
   itemId: "item-2",
+  materialFingerprint: "material-object",
  });
  await expect(
   fake.emit("cardAction", {
@@ -378,6 +383,26 @@ test("normalizes card callbacks without unauthenticated tenant bypass", async ()
   }),
  ).rejects.toThrow("invalid_feishu_tenant_key");
  expect(events).toHaveLength(2);
+ await instance.stop();
+});
+
+test("a legacy callback without a material fingerprint receives a refresh response", async () => {
+ const instance = channel();
+ const events: ChannelEvent[] = [];
+ await instance.start(async event => {
+  events.push(event);
+  if (event.kind === "decision" && !event.materialFingerprint) throw new Error("stale_decision");
+ });
+ await fake.emit("cardAction", {
+  messageId: "old-card", chatId: "chat", operator: { openId: "owner" },
+  action: { tag: "button", value: { itemId: "old-item", revision: 1, answer: "continue" } },
+  raw: raw("old-action", "tenant"),
+ });
+ expect(events).toHaveLength(1);
+ expect(events[0]).not.toHaveProperty("materialFingerprint");
+ expect(fake.sent).toEqual([{
+  to: "chat", input: { markdown: "该决定已更新或失效，请刷新后查看当前状态。" }, options: { replyTo: "old-card" },
+ }]);
  await instance.stop();
 });
 
@@ -410,6 +435,7 @@ test("sends threaded text and decision cards without a second client confirmatio
   decision: {
    itemId: "item",
    revision: 2,
+   materialFingerprint: "delivered-material",
    title: "Review",
    owner: "owner",
    options: ["approve"],
@@ -421,7 +447,11 @@ test("sends threaded text and decision cards without a second client confirmatio
   messageId: "sent-1",
  });
  expect(fake.sent[1].input).toMatchObject({
-  card: { header: { title: { content: "Review" } } },
+  card: { header: { title: { content: "Review" } }, elements: expect.arrayContaining([
+   expect.objectContaining({ tag: "action", actions: expect.arrayContaining([
+    expect.objectContaining({ value: expect.objectContaining({ materialFingerprint: "delivered-material" }) }),
+   ]) }),
+  ]) },
  });
  expect(fake.sent[1].options).toMatchObject({
   replyTo: "om_33333333333333333333333333333333",
@@ -433,6 +463,11 @@ test("sends threaded text and decision cards without a second client confirmatio
   messageId: "card-1",
  });
  expect(fake.updates).toHaveLength(1);
+ expect(fake.updates[0].card).toMatchObject({ elements: expect.arrayContaining([
+  expect.objectContaining({ tag: "action", actions: expect.arrayContaining([
+   expect.objectContaining({ value: expect.objectContaining({ materialFingerprint: "delivered-material" }) }),
+  ]) }),
+ ]) });
  await instance.stop();
 });
 

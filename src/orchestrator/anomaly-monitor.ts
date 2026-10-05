@@ -32,6 +32,7 @@ import { enqueueControlEvent, getAttention, getWork, reviseContract, upsertAtten
 import type { AttentionItem } from "../control/types";
 import { closeTarget, consumeDecision, getTarget, openMailbox, registerTarget, receipt } from "../decision-bot/mailbox";
 import { requestApproval } from "./approval";
+import { repairAttentionTargetBinding } from "./approval-binding";
 
 const STOP_CONFIRM_GRACE_MS = 5 * 60 * 1000;
 const CARD_TTL_MS = 24 * 60 * 60 * 1000;
@@ -65,7 +66,17 @@ type CardIntentRow = {
 export function repairAnomalyIntents(db: Database, answers: Database, now: number = Date.now()): number {
   let repaired = 0;
   const rows = db.query("SELECT * FROM anomaly_card_intents WHERE repaired_at IS NULL").all() as CardIntentRow[];
+  // Only undecided versionless cards need an upgrade; historical repaired intents
+  // remain outside the normal tick's replay path.
+  const legacy = answers.query("SELECT item_id FROM control_attention WHERE consumer_owner='orchestrator' AND item_id LIKE 'anomaly:%' AND state='open' AND effect_state='not_started' AND json_type(evidence,'$.target_version') IS NULL").all() as { item_id: string }[];
+  const source = db.query("SELECT * FROM anomaly_card_intents WHERE item_id=? AND repaired_at IS NOT NULL");
+  for (const item of legacy) {
+    const row = source.get(item.item_id) as CardIntentRow | null;
+    if (row) rows.push(row);
+  }
   for (const row of rows) {
+    const existing = getAttention(answers, row.item_id);
+    if (row.repaired_at !== null && (!existing || existing.evidence.target_version !== undefined || existing.state !== "open" || existing.effect_state !== "not_started")) continue;
     let evidence: Record<string, unknown>;
     try {
       evidence = JSON.parse(row.evidence) as Record<string, unknown>;
@@ -80,24 +91,35 @@ export function repairAnomalyIntents(db: Database, answers: Database, now: numbe
     const conclusion = typeof evidence.conclusion === "string" ? evidence.conclusion : `异常信号触发：${row.signal_kind}`;
     const options = Array.isArray(evidence.options) ? (evidence.options as string[]) : ["stop"];
     const urgency = row.stop_state === "stop_unconfirmed" ? "now" : "inbox";
+    const intent = {
+      consumerOwner: "orchestrator" as const,
+      approvalId: row.item_id,
+      question: conclusion,
+      options,
+      effect: "anomaly_decision",
+      scope: { task_id: row.task_id, work_id: row.work_id, signal_kind: row.signal_kind },
+      evidence,
+      expiresAt: row.repaired_at !== null ? existing!.expires_at ?? 0 : now + CARD_TTL_MS,
+      decisionMode: "human_only" as const,
+      workId: row.work_id,
+      contractRevision: work.revision,
+      attemptId: task?.attempt_id ?? undefined,
+    };
+    if (row.repaired_at !== null) {
+      const eventId = answers.transaction(() => repairAttentionTargetBinding(answers, getAttention(answers, row.item_id), intent, "conclusion", now)).immediate();
+      if (eventId) {
+        db.run("UPDATE anomaly_card_intents SET control_event_id=? WHERE item_id=?", [eventId, row.item_id]);
+        repaired++;
+      }
+      continue;
+    }
     let item: AttentionItem;
-    let eventId: string;
+    let eventId: string | undefined;
     answers.transaction(() => {
-      registerTarget(answers, {
-        consumerOwner: "orchestrator",
-        approvalId: row.item_id,
-        question: conclusion,
-        options,
-        effect: "anomaly_decision",
-        scope: { task_id: row.task_id, work_id: row.work_id, signal_kind: row.signal_kind },
-        evidence,
-        expiresAt: now + CARD_TTL_MS,
-        decisionMode: "human_only",
-        workId: row.work_id!,
-        contractRevision: work.revision,
-        attemptId: task?.attempt_id ?? undefined,
-      });
       const existing = getAttention(answers, row.item_id);
+      const current = getTarget(answers, "orchestrator", row.item_id);
+      if ((current && current.state !== "active") || (existing && (existing.state !== "open" || existing.effect_state !== "not_started"))) return;
+      const target = registerTarget(answers, intent);
       item = upsertAttention(
         answers,
         {
@@ -112,13 +134,13 @@ export function repairAnomalyIntents(db: Database, answers: Database, now: numbe
           recommendation: options.includes("clean_restart") ? "clean_restart" : options[0] ?? "stop",
           options,
           owner,
-          expires_at: now + CARD_TTL_MS,
+          expires_at: intent.expiresAt,
           source_link: `cmux://work/${row.work_id}/task/${row.task_id}`,
           approval_id: row.item_id,
           consumer_owner: "orchestrator",
           contract_revision: work.revision,
           decision_mode: "human_only",
-          evidence,
+          evidence: { ...evidence, target_version: target.targetVersion },
           ...(existing ? { expected_revision: existing.revision } : {}),
         },
         now,
@@ -129,6 +151,7 @@ export function repairAnomalyIntents(db: Database, answers: Database, now: numbe
         now,
       );
     }).immediate();
+    if (!eventId) continue;
     db.run("UPDATE anomaly_card_intents SET repaired_at=?, control_event_id=? WHERE item_id=?", [now, eventId!, row.item_id]);
     repaired++;
   }

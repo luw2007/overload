@@ -10,6 +10,7 @@ import { closeTarget, consumeDecision, defaultMailboxPath, expireActiveTargets, 
 import type { EffectObservation } from "../decision-bot/mailbox";
 import { loadPolicy, policyAuthorizes } from "../decision-bot/policy";
 import { getWork, getAttention, projectAttentionEffect, supersedeAttentionById, upsertAttention, enqueueControlEvent } from "../control/store";
+import { repairAttentionTargetBinding, targetMatchesIntent } from "./approval-binding";
 
 export const defaultAnswersPath=defaultMailboxPath; export const openAnswersDb=openMailbox;
 export type ApprovalGate="ready"|"ci_anomaly"|"confirm_stopped"|"keep_held";
@@ -19,17 +20,28 @@ const parse=(text:string)=>JSON.parse(text) as Record<string,unknown>;
 /** Rebuild mailbox/control projections from the durable source intent. This is
  * content-idempotent: existing target/card identity must agree or it fails. */
 export function repairApprovalIntents(db:Database,answers:Database,now=Date.now()):number{
- let repaired=0; const rows=db.query("SELECT i.*,a.consumed_at FROM approval_intents i JOIN approvals a ON a.approval_id=i.approval_id WHERE i.repaired_at IS NULL AND a.expires_at>?").all(now) as any[];
- for(const row of rows){const task=getTask(db,row.task_id);if(!task)throw new Error(`intent task missing: ${row.task_id}`);const options=JSON.parse(row.options) as string[],evidence=parse(row.evidence);const work=task.work_id?getWork(answers,task.work_id):null;
-   if(task.work_id&&(!work||work.revision!==task.contract_revision||work.state!=="active"))throw new Error("contract_revision_invalid");
+ let repaired=0; const rows=db.query("SELECT i.* FROM approval_intents i JOIN approvals a ON a.approval_id=i.approval_id WHERE i.repaired_at IS NULL AND a.consumed_at IS NULL AND a.expires_at>?").all(now) as any[];
+ // Steady state visits pending intents only. Look up legacy cards by source id,
+ // rather than replaying every historical intent on every orchestrator tick.
+ const legacy=answers.query("SELECT approval_id FROM control_attention WHERE consumer_owner='orchestrator' AND item_id LIKE 'orchestrator:%' AND state='open' AND effect_state='not_started' AND json_type(evidence,'$.target_version') IS NULL").all() as {approval_id:string}[];
+ const source=db.query("SELECT i.* FROM approval_intents i JOIN approvals a ON a.approval_id=i.approval_id WHERE i.approval_id=? AND i.repaired_at IS NOT NULL AND a.consumed_at IS NULL AND a.expires_at>?");
+ for(const item of legacy){const row=source.get(item.approval_id,now);if(row)rows.push(row);}
+ for(const row of rows){const id=`orchestrator:${row.approval_id}`,existing=getAttention(answers,id);
+   if(row.repaired_at!==null&&(!existing||existing.evidence.target_version!==undefined||existing.state!=="open"||existing.effect_state!=="not_started"))continue;
+   const task=getTask(db,row.task_id);if(!task){if(row.repaired_at!==null)continue;throw new Error(`intent task missing: ${row.task_id}`);}const options=JSON.parse(row.options) as string[],evidence=parse(row.evidence);const work=task.work_id?getWork(answers,task.work_id):null;
+   if(task.work_id&&(!work||work.revision!==task.contract_revision||work.state!=="active")){if(row.repaired_at!==null)continue;throw new Error("contract_revision_invalid");}
    const expected={consumerOwner:"orchestrator" as const,approvalId:row.approval_id,stableId:task.stable_id??task.task_id,question:row.question,options,effect:effectFor(row.gate),scope:{gate:row.gate,task_id:task.task_id,repo:task.repo,base:task.base_ref,branch:task.branch,work_id:task.work_id,contract_revision:task.contract_revision},evidence,expiresAt:row.expires_at,workId:task.work_id??undefined,contractRevision:task.contract_revision??undefined,decisionMode:"human_only" as const,toolCallId:`orchestrator:${row.approval_id}:task`,attemptId:task.attempt_id??undefined};
+   if(row.repaired_at!==null){const eventId=answers.transaction(()=>repairAttentionTargetBinding(answers,getAttention(answers,id),expected,"trigger",now)).immediate();if(eventId){db.run("UPDATE approval_intents SET control_event_id=? WHERE approval_id=?",[eventId,row.approval_id]);repaired++;}continue;}
    // Pre-repair targets from older executions lack canonical scope/evidence; only
    // reject a conflicting modern target, then replace the legacy projection.
-   const compatible=(current:any)=>!current||current.decisionMode!="human_only"||JSON.stringify({question:current.question,options:current.options,effect:current.effect,scope:current.scope,evidence:current.evidence,expiresAt:current.expiresAt})===JSON.stringify({question:expected.question,options:expected.options,effect:expected.effect,scope:expected.scope,evidence:expected.evidence,expiresAt:expected.expiresAt});
-   const current=getTarget(answers,"orchestrator",row.approval_id);if(!compatible(current))throw new Error(`approval intent mismatch: ${row.approval_id}`);
-   registerTarget(answers,expected);
-   let eventId:string|null=null;if(work){const id=`orchestrator:${row.approval_id}`,existing=getAttention(answers,id);const item=upsertAttention(answers,{item_id:id,work_id:work.work_id,state:existing?.state??"open",effect_state:existing?.effect_state??"not_started",urgency:"inbox",conclusion:row.gate==="ready"?"Verified changes need approval":"A controlled execution decision is required",trigger:row.question,impact:"The controlled task remains held until its effect is verified.",recommendation:options[0]??null,options,owner:work.contract?.decision_owner??"operator",expires_at:row.expires_at,source_link:task.worktree,approval_id:row.approval_id,consumer_owner:"orchestrator",contract_revision:work.revision,decision_mode:"human_only",evidence,expected_revision:existing?.revision},now);
-     eventId=enqueueControlEvent(answers,{entity_id:item.item_id,entity_version:item.revision,kind:"attention.opened",work_id:work.work_id,item_id:item.item_id,payload:{attention:item}},now);}db.run("UPDATE approval_intents SET repaired_at=?,control_event_id=? WHERE approval_id=?",[now,eventId,row.approval_id]);repaired++;
+   const eventId=answers.transaction(()=>{const current=getTarget(answers,"orchestrator",row.approval_id),card=getAttention(answers,id);
+     if(current&&current.state!=="active"||card&&(card.state!=="open"||card.effect_state!=="not_started"))return undefined;
+     if(current?.decisionMode==="human_only"&&!targetMatchesIntent(current,expected))throw new Error(`approval intent mismatch: ${row.approval_id}`);
+     const target=registerTarget(answers,expected);
+     if(!work)return null;
+     const item=upsertAttention(answers,{item_id:id,work_id:work.work_id,state:"open",effect_state:"not_started",urgency:"inbox",conclusion:row.gate==="ready"?"Verified changes need approval":"A controlled execution decision is required",trigger:row.question,impact:"The controlled task remains held until its effect is verified.",recommendation:options[0]??null,options,owner:work.contract?.decision_owner??"operator",expires_at:row.expires_at,source_link:task.worktree,approval_id:row.approval_id,consumer_owner:"orchestrator",contract_revision:work.revision,decision_mode:"human_only",evidence:{...evidence,target_version:target.targetVersion},expected_revision:card?.revision},now);
+     return enqueueControlEvent(answers,{entity_id:item.item_id,entity_version:item.revision,kind:"attention.opened",work_id:work.work_id,item_id:item.item_id,payload:{attention:item}},now);
+   }).immediate();if(eventId===undefined)continue;db.run("UPDATE approval_intents SET repaired_at=?,control_event_id=? WHERE approval_id=?",[now,eventId,row.approval_id]);repaired++;
  }
  return repaired;
 }

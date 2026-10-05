@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS approval_channel_bindings(consumer_owner TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS runtime_ownership(session_id TEXT PRIMARY KEY,owner_token TEXT NOT NULL,expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS channel_runtime_events(event_id TEXT NOT NULL,session_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(session_id,event_id));
 CREATE TABLE IF NOT EXISTS runtime_decisions(item_id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,turn_id TEXT NOT NULL,request_id TEXT NOT NULL,receipt_id TEXT,dispatch_state TEXT NOT NULL DEFAULT 'pending');
-CREATE TABLE IF NOT EXISTS channel_card_bindings(item_id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,message_id TEXT,last_revision INTEGER NOT NULL DEFAULT 0,last_state TEXT);
+CREATE TABLE IF NOT EXISTS channel_card_bindings(item_id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,message_id TEXT,last_revision INTEGER NOT NULL DEFAULT 0,last_state TEXT,material_fingerprint TEXT);
 CREATE TABLE IF NOT EXISTS channel_progress(
  turn_id TEXT PRIMARY KEY,
  conversation_id TEXT NOT NULL,
@@ -74,6 +74,9 @@ CREATE INDEX IF NOT EXISTS conversations_created_at_id ON conversations(created_
   db.exec("ALTER TABLE conversations ADD COLUMN model TEXT");
  if (!conversationColumns.has("coordinator_work_id"))
   db.exec("ALTER TABLE conversations ADD COLUMN coordinator_work_id TEXT");
+ const cardColumns = db.query("PRAGMA table_info(channel_card_bindings)").all() as { name: string }[];
+ if (!cardColumns.some(column => column.name === "material_fingerprint"))
+  db.exec("ALTER TABLE channel_card_bindings ADD COLUMN material_fingerprint TEXT");
 }
 // The root message is the conversation key, so a topic's first message and its follow-ups share one
 // conversation. Addresses without a root (other channels, rows written before the split) keep keying on

@@ -13,7 +13,8 @@ export type ResumeCapability =
   | { resumable: false; state: "unknown"; reason: "liveness_unknown" | "launch_in_flight" | Exclude<Extract<CheckpointResult, { valid: false }>["reason"], "unsupported_runtime"> };
 
 export type ResumeResult = { resumed: true } | { resumed: false; reason: string };
-export type ResumeExecutor = (command: string, args: string[]) => Promise<{ ok: boolean; error?: string }>;
+export type ResumeLaunchOptions = { signal?: AbortSignal; timeoutMs?: number };
+export type ResumeExecutor = (command: string, args: string[], options?: ResumeLaunchOptions) => Promise<{ ok: boolean; error?: string }>;
 export type ProcessProbe = (pid: number) => boolean;
 /** Runtime-specific proof that `session` names a checkpoint `runtime` can resume in `cwd` (§8.4.4); a non-empty string is not proof. */
 export type CheckpointProbe = (checkpoint: { runtime: "pi" | "omp"; session: string; cwd: string }) => CheckpointResult;
@@ -81,9 +82,19 @@ export function inspectResume(
 }
 
 /** Launches the probed checkpoint's own argv (both runtimes by the proven file) in a new cmux workspace at the recorded cwd. */
-export async function launchCheckpoint(cp: Checkpoint, executor: ResumeExecutor = defaultResumeExecutor, focus = true): Promise<{ ok: boolean; error?: string }> {
+export async function launchCheckpoint(cp: Checkpoint, executor: ResumeExecutor = defaultResumeExecutor, focus = true, options: ResumeLaunchOptions = {}): Promise<{ ok: boolean; error?: string }> {
+  if (options.signal?.aborted) return { ok: false, error: "launch_aborted" };
   const command = resumeArgv(cp).map(shellQuote).join(" ");
-  return executor("cmux", ["new-workspace", "--cwd", cp.cwd, "--command", command, "--focus", String(focus)]);
+  const launched = executor("cmux", ["new-workspace", "--cwd", cp.cwd, "--command", command, "--focus", String(focus)], options);
+  // The built-in executor kills and reaps its client on abort. An injected
+  // executor may ignore cancellation: stop waiting and disregard its late result.
+  if (!options.signal || executor === defaultResumeExecutor) return launched;
+  const aborted = Promise.withResolvers<{ ok: false; error: string }>();
+  const onAbort = () => aborted.resolve({ ok: false, error: "launch_aborted" });
+  if (options.signal.aborted) onAbort();
+  else options.signal.addEventListener("abort", onAbort, { once: true });
+  try { return await Promise.race([launched, aborted.promise]); }
+  finally { options.signal.removeEventListener("abort", onAbort); }
 }
 
 /**
@@ -109,12 +120,34 @@ export function defaultProcessProbe(pid: number): boolean {
 
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
-const defaultResumeExecutor: ResumeExecutor = async (command, args) => {
+export const defaultResumeExecutor: ResumeExecutor = async (command, args, options = {}) => {
+  if (options.signal?.aborted) return { ok: false, error: "launch_aborted" };
   try {
-    const proc = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe" });
-    const stderr = new Response(proc.stderr).text();
-    const rc = await proc.exited;
-    return rc === 0 ? { ok: true } : { ok: false, error: (await stderr).trim().split("\n", 1)[0] || "launch_failed" };
+    const proc = Bun.spawn([command, ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]).catch(() => ["", "launch_failed"]);
+    const interrupted = Promise.withResolvers<null>();
+    let interruptedReason: string | null = null;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const stop = (reason: string) => {
+      if (interruptedReason) return;
+      interruptedReason = reason;
+      try { proc.kill("SIGTERM"); } catch { /* client already exited */ }
+      killTimer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch { /* gone */ } }, 250);
+      interrupted.resolve(null);
+    };
+    const onAbort = () => stop("launch_aborted");
+    const timer = setTimeout(() => stop("launch_timed_out"), options.timeoutMs ?? 5000);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const rc = await proc.exited;
+      const read = await Promise.race([output, interrupted.promise]);
+      if (interruptedReason || read === null) return { ok: false, error: interruptedReason ?? "launch_aborted" };
+      return rc === 0 ? { ok: true } : { ok: false, error: read[1].trim().split("\n", 1)[0] || "launch_failed" };
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      options.signal?.removeEventListener("abort", onAbort);
+    }
   } catch {
     return { ok: false, error: "cmux_unavailable" };
   }

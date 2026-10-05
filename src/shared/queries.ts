@@ -110,14 +110,14 @@ export function querySessions(db: Database, limit = -1, now = Date.now()): Sessi
 export function querySession(db: Database, stableId: string, eventLimit = 200): SessionDetail | null {
   const session = db.query(`SELECT s.stable_id, s.origin, s.runtime, h.app, s.created_at, s.cwd, s.branch,
     c.state, c.queue, c.q5_reason, c.last_event_at, c.last_heartbeat_at, c.last_progress_at,
-    COALESCE((SELECT session_id FROM session_hosts h WHERE h.stable_id=s.stable_id AND h.session_id IS NOT NULL),
+    COALESCE((SELECT COALESCE(session_id, tty) FROM session_hosts h WHERE h.stable_id=s.stable_id AND (h.session_id IS NOT NULL OR h.tty IS NOT NULL)),
       (SELECT binding FROM attachments a WHERE a.stable_id=s.stable_id AND a.valid=1 ORDER BY observed_at DESC LIMIT 1)) binding,
-    CASE WHEN COALESCE((SELECT session_id FROM session_hosts h WHERE h.stable_id=s.stable_id AND h.session_id IS NOT NULL),
+    CASE WHEN COALESCE((SELECT COALESCE(session_id, tty) FROM session_hosts h WHERE h.stable_id=s.stable_id AND (h.session_id IS NOT NULL OR h.tty IS NOT NULL)),
       (SELECT binding FROM attachments a WHERE a.stable_id=s.stable_id AND a.valid=1 ORDER BY observed_at DESC LIMIT 1)) IS NULL
       THEN (SELECT json_extract(j.detail, '$.host_probe_error') FROM journal_all j
         WHERE j.stable_id=s.stable_id AND j.kind='session_started' ORDER BY j.ingest_seq DESC LIMIT 1) END host_probe_error
     FROM sessions s LEFT JOIN current c ON c.stable_id=s.stable_id
-    LEFT JOIN session_hosts h ON h.stable_id=s.stable_id AND h.session_id IS NOT NULL
+    LEFT JOIN session_hosts h ON h.stable_id=s.stable_id AND (h.session_id IS NOT NULL OR h.tty IS NOT NULL)
     WHERE s.stable_id=?`).get(stableId) as SessionDetail["session"] | null;
   if (!session) return null;
   session.handoff = latestSettledHandoff(db, stableId);
@@ -133,9 +133,9 @@ export function querySession(db: Database, stableId: string, eventLimit = 200): 
     c.state, c.queue, c.q5_reason, COALESCE(c.last_event_at, s.first_seen_at) last_event_at
     FROM session_hosts h JOIN sessions s ON s.stable_id=h.stable_id
     LEFT JOIN current c ON c.stable_id=s.stable_id
-    WHERE h.app=? AND h.session_id=? AND h.stable_id<>?
+    WHERE h.app=? AND (h.session_id=? OR (h.session_id IS NULL AND h.tty=?)) AND h.stable_id<>?
       AND COALESCE(c.last_event_at, s.first_seen_at)>COALESCE(?, 0)
-    ORDER BY last_event_at DESC, s.stable_id DESC LIMIT 1`).get(session.app, session.binding, stableId, session.last_event_at) as SessionSummary | null;
+    ORDER BY last_event_at DESC, s.stable_id DESC LIMIT 1`).get(session.app, session.binding, session.binding, stableId, session.last_event_at) as SessionSummary | null;
   if (latestSurfaceSession) latestSurfaceSession.handoff = latestSettledHandoff(db, latestSurfaceSession.stable_id);
   return {
     session,
@@ -148,11 +148,11 @@ export function querySession(db: Database, stableId: string, eventLimit = 200): 
 
 export function queryQ1(db: Database): Q1Row[] {
   const rows = db.query(`SELECT r.request_uid, r.stable_id, s.host, r.kind, r.created_at, r.detail,
-    COALESCE((SELECT session_id FROM session_hosts h WHERE h.stable_id=r.stable_id AND h.session_id IS NOT NULL),
+    COALESCE((SELECT COALESCE(session_id, tty) FROM session_hosts h WHERE h.stable_id=r.stable_id AND (h.session_id IS NOT NULL OR h.tty IS NOT NULL)),
       (SELECT binding FROM attachments a WHERE a.stable_id=r.stable_id AND a.valid=1 ORDER BY observed_at DESC LIMIT 1)) binding,
-    COALESCE((SELECT lower(app) FROM session_hosts h WHERE h.stable_id=r.stable_id AND h.session_id IS NOT NULL),
+    COALESCE((SELECT lower(app) FROM session_hosts h WHERE h.stable_id=r.stable_id AND (h.session_id IS NOT NULL OR h.tty IS NOT NULL)),
       (SELECT platform FROM attachments a WHERE a.stable_id=r.stable_id AND a.valid=1 ORDER BY observed_at DESC LIMIT 1)) platform,
-    CASE WHEN NOT EXISTS (SELECT 1 FROM session_hosts h WHERE h.stable_id=r.stable_id AND h.session_id IS NOT NULL)
+    CASE WHEN NOT EXISTS (SELECT 1 FROM session_hosts h WHERE h.stable_id=r.stable_id AND (h.session_id IS NOT NULL OR h.tty IS NOT NULL))
       AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.stable_id=r.stable_id AND a.valid=1)
       THEN (SELECT json_extract(j.detail, '$.host_probe_error') FROM journal_all j
         WHERE j.stable_id=r.stable_id AND j.kind='session_started' ORDER BY j.ingest_seq DESC LIMIT 1) END host_probe_error
@@ -176,7 +176,7 @@ export function queryJumpTarget(db: Database, stableId: string): JumpTarget | nu
        WHERE j.stable_id=s.stable_id AND j.kind='session_started' ORDER BY j.ingest_seq DESC LIMIT 1)
     END host_probe_error
     FROM sessions s
-    LEFT JOIN session_hosts h ON h.stable_id=s.stable_id AND h.session_id IS NOT NULL
+    LEFT JOIN session_hosts h ON h.stable_id=s.stable_id AND (h.session_id IS NOT NULL OR h.tty IS NOT NULL)
     LEFT JOIN attachments a ON a.stable_id=s.stable_id AND a.valid=1
       AND a.observed_at=(SELECT MAX(observed_at) FROM attachments WHERE stable_id=s.stable_id AND valid=1)
     WHERE s.stable_id=?`).get(stableId) as JumpTarget | null;
@@ -193,9 +193,9 @@ export function queryHung(db: Database, now = Date.now()): HungRow[] {
     COALESCE(c.last_progress_at, c.last_event_at) since,
     (SELECT j.detail FROM journal_all j WHERE j.kind=c.q5_reason
        AND json_extract(j.detail, '$.stable_id')=c.stable_id ORDER BY j.ingest_seq DESC LIMIT 1) detail,
-    COALESCE((SELECT session_id FROM session_hosts h WHERE h.stable_id=c.stable_id AND h.session_id IS NOT NULL),
+    COALESCE((SELECT COALESCE(session_id, tty) FROM session_hosts h WHERE h.stable_id=c.stable_id AND (h.session_id IS NOT NULL OR h.tty IS NOT NULL)),
       (SELECT binding FROM attachments a WHERE a.stable_id=c.stable_id AND a.valid=1 ORDER BY observed_at DESC LIMIT 1)) binding,
-    CASE WHEN NOT EXISTS (SELECT 1 FROM session_hosts h WHERE h.stable_id=c.stable_id AND h.session_id IS NOT NULL)
+    CASE WHEN NOT EXISTS (SELECT 1 FROM session_hosts h WHERE h.stable_id=c.stable_id AND (h.session_id IS NOT NULL OR h.tty IS NOT NULL))
       AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.stable_id=c.stable_id AND a.valid=1)
       THEN (SELECT json_extract(j.detail, '$.host_probe_error') FROM journal_all j
         WHERE j.stable_id=c.stable_id AND j.kind='session_started' ORDER BY j.ingest_seq DESC LIMIT 1) END host_probe_error

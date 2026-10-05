@@ -48,6 +48,15 @@ function desiredQueue(current: ClassifiableCurrent, event: ClassifierEvent): { q
   let reason = current.q5_reason;
   switch (event.kind) {
     case "working": state = "working"; reason = null; break;
+    case "tool_activity":
+      if (reason === "turn_hung" || reason === "dead_connection") reason = null;
+      // Tool progress also proves that the writer and telemetry are live again.
+      if (reason === "stalled" || reason === "dead_incarnation" || reason === "telemetry_gap") reason = null;
+      break;
+    case "heartbeat":
+      // A heartbeat proves liveness, not turn progress or a human decision.
+      if (reason === "stalled" || reason === "dead_incarnation" || reason === "telemetry_gap") reason = null;
+      break;
     case "settled": {
       state = "idle";
       reason = null;

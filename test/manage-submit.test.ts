@@ -1,10 +1,25 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ensureControlSchema } from "../src/control/store";
 import { manifestDigest, type ManifestInput } from "../src/manage/manifest";
 import { submitAcceptance } from "../src/manage/submit";
 import type { SourceFs } from "../src/manage/source";
+
+let submissionHome: string;
+const originalHome = process.env.OVERLOAD_HOME;
+beforeEach(() => {
+ submissionHome = mkdtempSync(join(tmpdir(), "overload-submit-test-"));
+ process.env.OVERLOAD_HOME = submissionHome;
+});
+afterEach(() => {
+ if (originalHome === undefined) delete process.env.OVERLOAD_HOME;
+ else process.env.OVERLOAD_HOME = originalHome;
+ rmSync(submissionHome, { recursive: true, force: true });
+});
 
 const bytes = new TextEncoder().encode("artifact"),
  sha = createHash("sha256").update(bytes).digest("hex");
@@ -158,6 +173,7 @@ describe("management submission gates", () => {
   );
   expect(result.state).toBe("failed");
   expect(result.external_ref).toBeNull();
+  expect(readFileSync(join(submissionHome, "artifacts", "w", "pr-body.md"), "utf8")).toBe("accepted");
   expect(
    (
     db

@@ -12,9 +12,13 @@ The Feishu Runtime continuous conversation is an experimental capability. Plain 
 
 If a runtime event stream fails or startup finds an ownerless in-flight turn, the turn becomes `unknown`. The channel receives one terminal result linked to the original message, and the received reaction is removed. Partial output is not promoted to a successful result. Queued input does not automatically replay an unknown turn; a stale observer cannot finalize a replacement session or another owner's live lease.
 
+If the turn had already consumed a decision, its original Attention item also records the unknown result and directs the owner back to the session to verify effects. Feishu rate-limit responses respect the server's retry delay within the existing finite delivery budget.
+
 ## Recovery inspection and Done receipts
 
 Context review cards expose the original task, current attempt, recovery evidence, checkpoint, and remaining budget. The inspection endpoint is read-only: opening it neither consumes an answer nor starts a process. Live sessions return to the original blocking surface; checkpoint recovery still requires the existing owner and termination checks. Missing checkpoint or unsupported-runtime outcomes show their actual blocking reason, not a liveness-reconciliation recommendation.
+
+Checkpoint launch waits are bounded. If a deadline interrupts dispatch after its approval was consumed, the claim remains reserved; maintenance returns an unknown result after the 120-second evidence window instead of launching again.
 
 Recovery evaluations are keyed to the attempt, contract, and observed facts. New evidence permits reevaluation; a failed spool publication remains retryable. Newer recovery reviews supersede older unacted reviews, and late duplicate delivery cannot reopen them. Reopening rotates runner identity and expires prior unconsumed approvals so they cannot release or expire the new attempt.
 
@@ -41,6 +45,14 @@ bun src/cli/overload.ts attention <id> resolve '{"attention_revision":1,"materia
 ```
 
 Missing options, non-owner identities, expired decision bases, and stale revisions/fingerprints cannot resolve the card. Ack/defer change presentation only. Expiry overrides deferral: an expired card returns to Now, without authorizing an expired answer. Artifact acceptance and coordinator delivery also use the server's trusted actor rather than substituting the card's owner.
+
+Approval-linked web cards use the same trusted owner and reviewed revision/fingerprint checks. Human answers are pinned to the approval target version: replacing a question cannot reuse an answer to its previous version. A registration retry cannot reopen a cancelled version or rewrite a consumed target. Historical cards without a pinned version require a refreshed card or handling in the original session.
+
+Feishu buttons carry the material fingerprint of the delivered card. The callback must match both that delivery and current decision material. Material changes update the original card even when its Attention revision stays the same.
+
+A deferral survives routine refreshes, but a material change, owner change, or escalation from Inbox to Now returns the item for review. Revisions of the same external source event update one card while preserving their evidence history. Late condition outcomes preserve verified human decisions and route outstanding responsibility to the current contract owner.
+
+Management auto-archive requires ledger-backed termination evidence for every execution and an elapsed grace period. Missing telemetry, live processes, pending approvals, unverified effects, handoffs, or submissions retain the work. New source input or a resumed writer returns archived work to tracking and preserves the revoked closeout evidence.
 
 `POST /api/mgmt/manifests/:id/acceptance` also requires the observed `attention_revision` and `material_fingerprint`, alongside its verdict and optional evidence. The corresponding acceptance card must exist, remain open, and match the current Work contract; acceptance without a card, stale material, and replay of a settled decision are rejected without creating another acceptance. Read `attention <item_id>` or the decision package first. The standard Decide card supplies these tokens automatically.
 

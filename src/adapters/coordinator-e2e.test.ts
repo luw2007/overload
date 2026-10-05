@@ -95,11 +95,11 @@ const msgEvent = (id: string, text: string): ChannelEvent => ({
   address: { instanceId: 'fake-ch', tenantId: 't', chatId: 'c1' },
   messageId: id, text, receivedAt: Date.now(),
 });
-const decEvent = (itemId: string, rev: number, answer: string,messageId:string): ChannelEvent => ({
+const decEvent = (itemId: string, rev: number, answer: string,messageId:string,materialFingerprint:string|undefined): ChannelEvent => ({
   kind: 'decision', eventId: randomUUID(),
   identity: { instanceId: 'fake-ch', tenantId: 't', userId: 'owner' },
   address: { instanceId: 'fake-ch', tenantId: 't', chatId: 'c1' },
-  messageId, itemId, revision: rev, answer,receivedAt:Date.now(),
+  messageId, itemId, revision: rev, materialFingerprint, answer,receivedAt:Date.now(),
 });
 
 // --- Coordinator lifecycle through AdapterService ---
@@ -202,7 +202,9 @@ describe('coordinator harness (offline, fake channel+runtime)', () => {
     bridge.tick();await svc.tick();await svc.flush();
     const cardMessageId=(db.query('SELECT message_id FROM channel_card_bindings WHERE item_id=?').get(del.body.item_id) as {message_id:string}).message_id;
     expect(ch.sent.some(message=>message.decision?.itemId===del.body.item_id)).toBe(true);
-    await ch.inject(decEvent(del.body.item_id, del.body.revision, 'accept',cardMessageId));
+    const deliveredCard = ch.sent.findLast(message => message.decision?.itemId === del.body.item_id)!;
+    expect(deliveredCard.decision?.materialFingerprint).toBeString();
+    await ch.inject(decEvent(del.body.item_id, del.body.revision, 'accept',cardMessageId,deliveredCard.decision!.materialFingerprint));
 
     // 7. Verify
     expect(getWork(db, work.work_id)!.state).toBe('completed');
@@ -234,7 +236,9 @@ describe('coordinator harness (offline, fake channel+runtime)', () => {
     bridge.tick();await svc.tick();await svc.flush();
     const cardMessageId=(db.query('SELECT message_id FROM channel_card_bindings WHERE item_id=?').get(del.body.item_id) as {message_id:string}).message_id;
     expect(ch.sent.some(message=>message.decision?.itemId===del.body.item_id)).toBe(true);
-    await ch.inject(decEvent(del.body.item_id, del.body.revision, 'reject',cardMessageId));
+    const deliveredCard = ch.sent.findLast(message => message.decision?.itemId === del.body.item_id)!;
+    expect(deliveredCard.decision?.materialFingerprint).toBeString();
+    await ch.inject(decEvent(del.body.item_id, del.body.revision, 'reject',cardMessageId,deliveredCard.decision!.materialFingerprint));
     expect(getWork(db, work.work_id)!.state).toBe('active');
     expect((getAttention(db, del.body.item_id)!.evidence as any).rejected_by).toBe('owner@test');
   });

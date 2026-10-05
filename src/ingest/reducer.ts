@@ -5,7 +5,9 @@ import { applyControlEvent, ControlProjectionConflictError } from "../control/pr
 import { ControlEventVerificationError } from "../control/outbox";
 
 const SOURCE_TERMINALS = new Set(["resolved", "cancelled", "timed_out"]);
-const SESSION_TERMINALS = new Set(["done", "failed", "vanished"]);
+// Losing a terminal attachment does not terminate its runtime: the same writer
+// can still continue, settle or report session_ended after the surface returns.
+const SESSION_TERMINALS = new Set(["done", "failed"]);
 const RECON_EVENTS = new Set(["emitter_dead", "emitter_drained", "emitter_stalled", "telemetry_gap", "session_vanished", "turn_hung", "dead_connection"]);
 
 type JournalRow = { ingest_seq: number; at: number; stable_id: string; writer_id: string; emitter_id: string; kind: string; detail: string | null };

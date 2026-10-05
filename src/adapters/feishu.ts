@@ -422,6 +422,7 @@ export class FeishuChannel implements ChannelAdapter {
     messageId: requiredString(action.messageId, "message"),
     itemId,
     revision,
+    ...(typeof value.materialFingerprint === "string" ? { materialFingerprint: value.materialFingerprint } : {}),
     answer,
     receivedAt: Date.now(),
    });
@@ -438,6 +439,7 @@ export class FeishuChannel implements ChannelAdapter {
     error instanceof Error &&
     (error.message === "stale_decision" ||
      error.message === "stale attention revision" ||
+     error.message === "target_version_mismatch" ||
      error.message === "decision_material_unavailable")
    ) {
     await this.channel.send(
@@ -482,6 +484,7 @@ export class FeishuChannel implements ChannelAdapter {
    value: {
     itemId: decision.itemId,
     revision: decision.revision,
+    materialFingerprint: decision.materialFingerprint,
     answer,
     threadId: message.address.threadId,
     rootMessageId: message.address.rootMessageId,

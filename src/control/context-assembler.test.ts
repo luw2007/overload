@@ -274,8 +274,8 @@ describe("T5 context-assembler", () => {
   });
 
   // A06 §4.2: an approval option borrows the active registered target effect and says
-  // outright that choosing it records an answer, not effect success. Generic options in
-  // the same card keep their own metadata, and closing the target fails assembly closed.
+  // outright that choosing it records an answer, not effect success. Option names that
+  // also exist on generic cards keep the registered answer semantics here.
   test("approval options use the active registered target effect and record-not-succeed wording", () => {
     const db = mailboxFixture();
     const work = createWork(db, { title: "w", source: "test", contract: makeContract("alice") }, 1);
@@ -305,9 +305,9 @@ describe("T5 context-assembler", () => {
       },
       {
         id: "stop",
-        label: "Stop work",
-        effect: "stops the work and releases its controlled resources",
-        consequence: "Work moves to stopped and its remaining scope is not executed.",
+        label: "stop",
+        effect: "records answer; execution pending: merge_pull_request",
+        consequence: "Records “stop” for the registered merge_pull_request target; success is not yet verified.",
         requires_reason: false,
         requires_contract: false,
       },

@@ -12,7 +12,7 @@ function sessionFixture(): Database {
   const db = new Database(":memory:");
   db.run("CREATE TABLE sessions(stable_id TEXT PRIMARY KEY, origin TEXT, runtime TEXT, created_at INTEGER, cwd TEXT, branch TEXT, first_seen_at INTEGER)");
   db.run("CREATE TABLE current(stable_id TEXT PRIMARY KEY, state TEXT, queue TEXT, q5_reason TEXT, last_event_at INTEGER, last_heartbeat_at INTEGER, last_progress_at INTEGER)");
-  db.run("CREATE TABLE session_hosts(stable_id TEXT, app TEXT, session_id TEXT)");
+  db.run("CREATE TABLE session_hosts(stable_id TEXT, app TEXT, session_id TEXT, tty TEXT)");
   db.run("CREATE TABLE attachments(stable_id TEXT, binding TEXT, observed_at INTEGER, valid INTEGER)");
   db.run("CREATE TABLE session_incarnations(stable_id TEXT, writer_id TEXT, liveness_domain TEXT, pid INTEGER, proc_boot_id TEXT, started_at INTEGER, last_seen_at INTEGER)");
   db.run("CREATE TABLE requests(stable_id TEXT, request_uid TEXT, kind TEXT, created_at INTEGER, resolved_at INTEGER, detail TEXT, state TEXT)");
@@ -35,11 +35,27 @@ describe("ackRequest", () => {
 });
 
 describe("queryJumpTarget", () => {
+  test("preserves a host terminal that has only a tty binding", () => {
+    const db = sessionFixture();
+    db.run("ALTER TABLE sessions ADD COLUMN host TEXT");
+    db.run("ALTER TABLE attachments ADD COLUMN platform TEXT");
+    db.run("INSERT INTO sessions(stable_id, host) VALUES ('tty-only', 'local')");
+    db.run("INSERT INTO session_hosts(stable_id, app, session_id, tty) VALUES ('tty-only', 'Ghostty', NULL, '/dev/ttys007')");
+
+    expect(queryJumpTarget(db, "tty-only")).toEqual({
+      host: "local", source: "host", platform: "ghostty", binding: "/dev/ttys007", tty: "/dev/ttys007", host_probe_error: null,
+    });
+    db.run("INSERT INTO requests(request_uid, stable_id, kind, created_at, state) VALUES ('tty-request', 'tty-only', 'ask', ?, 'pending')", [NOW]);
+    db.run("INSERT INTO current VALUES ('tty-only', 'working', 'q5', 'turn_hung', ?, ?, ?)", [NOW, NOW, NOW]);
+    expect(queryQ1(db)[0]).toMatchObject({ binding: "/dev/ttys007", platform: "ghostty" });
+    expect(querySession(db, "tty-only")?.session).toMatchObject({ binding: "/dev/ttys007", app: "Ghostty" });
+    expect(queryHung(db, NOW)[0]).toMatchObject({ binding: "/dev/ttys007" });
+  });
+
   test("surfaces only the latest session-start probe failure when no binding exists", () => {
     const db = sessionFixture();
     db.run("ALTER TABLE sessions ADD COLUMN host TEXT");
     db.run("ALTER TABLE attachments ADD COLUMN platform TEXT");
-    db.run("ALTER TABLE session_hosts ADD COLUMN tty TEXT");
     db.run("INSERT INTO sessions(stable_id) VALUES ('failed'), ('no-host')");
     db.run(`INSERT INTO journal(ingest_seq, stable_id, kind, detail) VALUES
       (1, 'failed', 'session_started', '{"host_probe_error":"ps_failed"}'),
@@ -54,7 +70,6 @@ describe("queryJumpTarget", () => {
     const db = sessionFixture();
     db.run("ALTER TABLE sessions ADD COLUMN host TEXT");
     db.run("ALTER TABLE attachments ADD COLUMN platform TEXT");
-    db.run("ALTER TABLE session_hosts ADD COLUMN tty TEXT");
     db.run("INSERT INTO sessions(stable_id, origin) VALUES ('bound', 'pi')");
     db.run("INSERT INTO session_hosts(stable_id, app, session_id) VALUES ('bound', 'cmux', 'surface-1')");
     db.run(`INSERT INTO journal(ingest_seq, stable_id, kind, detail) VALUES
@@ -76,7 +91,7 @@ describe("querySession", () => {
     const db = sessionFixture();
     const target = "local:omp:session-a";
     db.run("INSERT INTO sessions VALUES (?, 'local', 'omp', ?, '/tmp', 'main', ?)", [target, NOW, NOW]);
-    db.run("INSERT INTO session_hosts VALUES (?, 'cmux', 'surface-7')", [target]);
+    db.run("INSERT INTO session_hosts(stable_id, app, session_id) VALUES (?, 'cmux', 'surface-7')", [target]);
     db.run("INSERT INTO journal VALUES (2, ?, ?, 'omp', 'writer', 'heartbeat', '{}')", [target, NOW + 1]);
     db.run("INSERT INTO journal VALUES (3, 'local:overload:session-a', ?, 'recon', 'recon', 'turn_hung', ?)",
       [NOW + 2, JSON.stringify({ stable_id: target, reason: "no progress" })]);
@@ -139,7 +154,7 @@ describe("queryHung", () => {
     db.run("CREATE TABLE sessions(stable_id TEXT PRIMARY KEY, host TEXT)");
     db.run("CREATE TABLE journal(ingest_seq INTEGER PRIMARY KEY, stable_id TEXT, kind TEXT, detail TEXT)");
     db.run("CREATE VIEW journal_all AS SELECT * FROM journal");
-    db.run("CREATE TABLE session_hosts(stable_id TEXT, app TEXT, session_id TEXT)");
+    db.run("CREATE TABLE session_hosts(stable_id TEXT, app TEXT, session_id TEXT, tty TEXT)");
     db.run("CREATE TABLE attachments(stable_id TEXT, platform TEXT, binding TEXT, observed_at INTEGER, valid INTEGER)");
     return db;
   }
@@ -149,7 +164,7 @@ describe("queryHung", () => {
     db.run("INSERT INTO sessions VALUES ('local:omp:a','local')");
     db.run("INSERT INTO current VALUES ('local:omp:a','working','q5','dead_connection',?,?)", [NOW, NOW - 2 * HOUR]);
     db.run("INSERT INTO current VALUES ('local:pi:b','idle','q5','stalled',?,?)", [NOW, NOW]);
-    db.run("INSERT INTO session_hosts VALUES ('local:omp:a','cmux','surface-9')");
+    db.run("INSERT INTO session_hosts(stable_id, app, session_id) VALUES ('local:omp:a','cmux','surface-9')");
     db.run("INSERT INTO journal VALUES (1,'local:omp:a','dead_connection',?)",
       [JSON.stringify({ stable_id: "local:omp:a", local: "192.168.1.5:55373", peer: "192.168.1.20:20128" })]);
 
@@ -190,7 +205,7 @@ describe("session list / inbox / archive surfaces", () => {
     db.run("INSERT INTO sessions(stable_id, origin, runtime, created_at, cwd, branch, first_seen_at, host) VALUES ('local:pi:a', 'local', 'pi', ?, '/repo', 'main', ?, 'local')", [NOW, NOW]);
     db.run("INSERT INTO requests(request_uid, stable_id, kind, created_at, detail, state) VALUES ('r1', 'local:pi:a', 'ask', ?, ?, 'pending')",
       [NOW, JSON.stringify({ summary: "Pick a runtime", options: ["pi", "omp"] })]);
-    db.run("INSERT INTO session_hosts VALUES ('local:pi:a', 'cmux', 'surface-1')");
+    db.run("INSERT INTO session_hosts(stable_id, app, session_id) VALUES ('local:pi:a', 'cmux', 'surface-1')");
 
     const rows = queryQ1(db);
     expect(rows).toHaveLength(1);

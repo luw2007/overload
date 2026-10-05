@@ -89,7 +89,7 @@ export async function performJump(
     if (!input.binding) return { opened: false };
     if (input.source === "host" && (input.platform === "ghostty" || input.platform === "cmux")) {
       const application = input.platform === "ghostty" ? "Ghostty" : "cmux";
-      const script = terminalFocusScript(application, input.binding, input.tty);
+      const script = terminalFocusScript(application, input.binding === input.tty ? null : input.binding, input.tty);
       if (!script) return { opened: false };
       const result = await exec("osascript", ["-e", script], JUMP_TIMEOUT_MS);
       if (!result.ok) return failed(result);

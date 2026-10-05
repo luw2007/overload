@@ -275,8 +275,7 @@ export async function submitAcceptance(
    diff: [{ reason: "git_branch" }],
   });
  const artifactsDir = join(
-   homedir(),
-   ".overload",
+   process.env.OVERLOAD_HOME ?? join(homedir(), ".overload"),
    "artifacts",
    snapshot.work_id,
   ),

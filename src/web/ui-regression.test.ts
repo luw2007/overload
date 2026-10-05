@@ -75,7 +75,7 @@ function seedAttention(root: string): string {
 async function boot(root: string, ledgerPath: string, controlPath?: string, jump?: any, actor?: string) {
   writeFileSync(join(root, "host"), "local\n");
   const server = startWebServer({
-    ledgerPath, controlPath, orchestratorPath: join(root, "orch.db"),
+    ledgerPath, controlPath: controlPath ?? join(root, "control.db"), orchestratorPath: join(root, "orch.db"),
     spoolRoot: root, publishIntervalMs: 60_000, port: 0, jump, actor,
   });
   servers.push(server);

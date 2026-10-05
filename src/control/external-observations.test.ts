@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { createWork, ensureControlSchema, getAttention } from "./store";
+import { createWork, ensureControlSchema, getAttention, getAttentionMaterial, listAttention, upsertAttention } from "./store";
 import {
   getExternalObservation,
   ingestExternalObservation,
@@ -93,6 +93,69 @@ describe("external observations", () => {
     const quarantined = ingestExternalObservation(db, collision, 12);
     expect(quarantined).toMatchObject({ status: "quarantined" });
     expect(db.query("SELECT COUNT(*) n FROM control_external_observation_quarantine").get()).toMatchObject({ n: 1 });
+    db.close();
+  });
+
+  test("revisions of one source event update one decision card and keep their evidence history", () => {
+    const { db, workId } = fixture();
+    const first = ingestExternalObservation(db, observation({ work_id: workId }), 10);
+    if (first.status !== "created") throw new Error("expected created");
+    const itemId = first.observation.attention_item_id!;
+    const material = getAttentionMaterial(db, itemId)!;
+    const second = ingestExternalObservation(db, observation({ work_id: workId, observation_revision: 2, summary: "runner exited; verify the resulting artifact", urgency: "now" }), 20);
+    if (second.status !== "created") throw new Error("expected created");
+    expect(second.observation.attention_item_id).toBe(itemId);
+    expect(listExternalObservations(db, { work_id: workId })).toHaveLength(2);
+    expect(listAttention(db, undefined, 21)).toHaveLength(1);
+    const card = getAttention(db, itemId)!;
+    expect(card).toMatchObject({ revision: 2, urgency: "now", state: "open" });
+    expect(card.evidence).toMatchObject({ observation_revision: 2, external_observation_id: second.observation.observation_id });
+    expect(getAttentionMaterial(db, itemId)!.generation).toBe(material.generation + 1);
+    expect(getAttentionMaterial(db, itemId)!.inputs.decisive_evidence).toEqual([
+      { object_id: card.evidence.object_id, revision: 1, conclusion: "runner exited; verify the resulting artifact" },
+    ]);
+    expect(getExternalObservation(db, first.observation.observation_id)?.summary).toBe("observer found a material state change");
+    db.close();
+  });
+
+  test("a late older revision stays historical and cannot replace the current decision basis", () => {
+    const { db, workId } = fixture();
+    const current = ingestExternalObservation(db, observation({ work_id: workId, observation_revision: 2, summary: "current risk", urgency: "now" }), 10);
+    if (current.status !== "created") throw new Error("expected created");
+    const card = getAttention(db, current.observation.attention_item_id!)!;
+    const older = ingestExternalObservation(db, observation({ work_id: workId, summary: "older warning" }), 20);
+    expect(older).toMatchObject({ status: "created", observation: { state: "historical", attention_item_id: null } });
+    expect(getAttention(db, card.item_id)).toEqual(card);
+    expect(listAttention(db, undefined, 21)).toHaveLength(1);
+    expect(listExternalObservations(db, { work_id: workId })).toHaveLength(2);
+    db.close();
+  });
+
+  test("a higher historical revision also fences a delayed live observation", () => {
+    const { db, workId } = fixture();
+    ingestExternalObservation(db, observation({ work_id: workId, observation_revision: 3, kind: "historical", summary: "newer historical state" }), 10);
+    const delayed = ingestExternalObservation(db, observation({ work_id: workId, observation_revision: 2, summary: "delayed live warning" }), 20);
+    expect(delayed).toMatchObject({ status: "created", observation: { state: "historical", attention_item_id: null } });
+    expect(listAttention(db, undefined, 21)).toHaveLength(0);
+    expect(listExternalObservations(db, { work_id: workId })).toHaveLength(2);
+    db.close();
+  });
+
+  test("a new revision retires legacy duplicate decisions while preserving unverified effects", () => {
+    const { db, workId } = fixture();
+    for (const revision of [1, 2, 3]) ingestExternalObservation(db, observation({ work_id: workId, observation_revision: revision, summary: `state ${revision}` }), revision);
+    const prior = listAttention(db, undefined, 4)[0]!;
+    // Before aggregation, each observation revision had its own Attention identity.
+    for (const [revision, itemId, effectState] of [[1, "legacy-r1", "not_started"], [2, "legacy-r2", "unknown"]] as const) {
+      upsertAttention(db, { ...prior, item_id: itemId, effect_state: effectState }, 4);
+      db.query("UPDATE control_external_observations SET attention_item_id=? WHERE observation_revision=?").run(itemId, revision);
+    }
+    const newest = ingestExternalObservation(db, observation({ work_id: workId, observation_revision: 4, summary: "current state" }), 5);
+    expect(newest).toMatchObject({ status: "created", observation: { attention_item_id: prior.item_id } });
+    expect(getAttention(db, "legacy-r1")).toMatchObject({ state: "superseded", effect_state: "not_started" });
+    expect(getAttention(db, "legacy-r1")!.evidence.replacement_item_id).toBe(prior.item_id);
+    expect(getAttention(db, "legacy-r2")).toMatchObject({ state: "open", effect_state: "unknown" });
+    expect(listExternalObservations(db, { work_id: workId })).toHaveLength(4);
     db.close();
   });
 

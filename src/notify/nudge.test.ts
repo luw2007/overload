@@ -16,7 +16,7 @@ function fixture() {
   const ledger = new Database(":memory:");
   ledger.exec(`CREATE TABLE requests(request_uid TEXT PRIMARY KEY,stable_id TEXT,kind TEXT,state TEXT,created_at INTEGER,detail TEXT);
     CREATE TABLE sessions(stable_id TEXT PRIMARY KEY,host TEXT);
-    CREATE TABLE session_hosts(stable_id TEXT,session_id TEXT,app TEXT);
+    CREATE TABLE session_hosts(stable_id TEXT,session_id TEXT,app TEXT,tty TEXT);
     CREATE TABLE attachments(stable_id TEXT,binding TEXT,platform TEXT,valid INTEGER,observed_at INTEGER);
     CREATE TABLE journal(ingest_seq INTEGER PRIMARY KEY,stable_id TEXT,kind TEXT,detail TEXT);
     CREATE VIEW journal_all AS SELECT * FROM journal;
@@ -311,7 +311,7 @@ describe("nudgeOnce compatibility and cutover policy", () => {
     const fileLedger = new Database(ledgerPath);
     fileLedger.exec(`CREATE TABLE requests(request_uid TEXT PRIMARY KEY,stable_id TEXT,kind TEXT,state TEXT,created_at INTEGER,detail TEXT);
       CREATE TABLE sessions(stable_id TEXT PRIMARY KEY,host TEXT);
-      CREATE TABLE session_hosts(stable_id TEXT,session_id TEXT,app TEXT);
+      CREATE TABLE session_hosts(stable_id TEXT,session_id TEXT,app TEXT,tty TEXT);
       CREATE TABLE attachments(stable_id TEXT,binding TEXT,platform TEXT,valid INTEGER,observed_at INTEGER);
       CREATE TABLE journal(ingest_seq INTEGER PRIMARY KEY,stable_id TEXT,kind TEXT,detail TEXT);
       CREATE VIEW journal_all AS SELECT * FROM journal;
@@ -341,7 +341,7 @@ describe("nudgeOnce compatibility and cutover policy", () => {
     const fileLedger = new Database(ledgerPath);
     fileLedger.exec(`CREATE TABLE requests(request_uid TEXT PRIMARY KEY,stable_id TEXT,kind TEXT,state TEXT,created_at INTEGER,detail TEXT);
       CREATE TABLE sessions(stable_id TEXT PRIMARY KEY,host TEXT);
-      CREATE TABLE session_hosts(stable_id TEXT,session_id TEXT,app TEXT);
+      CREATE TABLE session_hosts(stable_id TEXT,session_id TEXT,app TEXT,tty TEXT);
       CREATE TABLE attachments(stable_id TEXT,binding TEXT,platform TEXT,valid INTEGER,observed_at INTEGER);
       CREATE TABLE journal(ingest_seq INTEGER PRIMARY KEY,stable_id TEXT,kind TEXT,detail TEXT);
       CREATE VIEW journal_all AS SELECT * FROM journal;
@@ -367,7 +367,7 @@ describe("nudgeOnce compatibility and cutover policy", () => {
     const ledger = new Database(ledgerPath);
     ledger.exec(`CREATE TABLE requests(request_uid TEXT PRIMARY KEY,stable_id TEXT,kind TEXT,state TEXT,created_at INTEGER,detail TEXT);
       CREATE TABLE sessions(stable_id TEXT PRIMARY KEY,host TEXT);
-      CREATE TABLE session_hosts(stable_id TEXT,session_id TEXT,app TEXT);
+      CREATE TABLE session_hosts(stable_id TEXT,session_id TEXT,app TEXT,tty TEXT);
       CREATE TABLE attachments(stable_id TEXT,binding TEXT,platform TEXT,valid INTEGER,observed_at INTEGER);
       CREATE TABLE journal(ingest_seq INTEGER PRIMARY KEY,stable_id TEXT,kind TEXT,detail TEXT);
       CREATE VIEW journal_all AS SELECT * FROM journal;
@@ -399,7 +399,7 @@ describe("nudgeOnce compatibility and cutover policy", () => {
     const ledger = new Database(ledgerPath);
     ledger.exec(`CREATE TABLE requests(request_uid TEXT PRIMARY KEY,stable_id TEXT,kind TEXT,state TEXT,created_at INTEGER,detail TEXT);
       CREATE TABLE sessions(stable_id TEXT PRIMARY KEY,host TEXT);
-      CREATE TABLE session_hosts(stable_id TEXT,session_id TEXT,app TEXT);
+      CREATE TABLE session_hosts(stable_id TEXT,session_id TEXT,app TEXT,tty TEXT);
       CREATE TABLE attachments(stable_id TEXT,binding TEXT,platform TEXT,valid INTEGER,observed_at INTEGER);
       CREATE TABLE journal(ingest_seq INTEGER PRIMARY KEY,stable_id TEXT,kind TEXT,detail TEXT);
       CREATE VIEW journal_all AS SELECT * FROM journal;
@@ -449,7 +449,7 @@ describe("nudgeOnce compatibility and cutover policy", () => {
     const fileLedger = new Database(ledgerPath);
     fileLedger.exec(`CREATE TABLE requests(request_uid TEXT PRIMARY KEY,stable_id TEXT,kind TEXT,state TEXT,created_at INTEGER,detail TEXT);
       CREATE TABLE sessions(stable_id TEXT PRIMARY KEY,host TEXT);
-      CREATE TABLE session_hosts(stable_id TEXT,session_id TEXT,app TEXT);
+      CREATE TABLE session_hosts(stable_id TEXT,session_id TEXT,app TEXT,tty TEXT);
       CREATE TABLE attachments(stable_id TEXT,binding TEXT,platform TEXT,valid INTEGER,observed_at INTEGER);
       CREATE TABLE journal(ingest_seq INTEGER PRIMARY KEY,stable_id TEXT,kind TEXT,detail TEXT);
       CREATE VIEW journal_all AS SELECT * FROM journal;
@@ -486,7 +486,7 @@ describe("nudgeOnce compatibility and cutover policy", () => {
     const ledger = new Database(ledgerPath);
     ledger.exec(`CREATE TABLE requests(request_uid TEXT PRIMARY KEY,stable_id TEXT,kind TEXT,state TEXT,created_at INTEGER,detail TEXT);
       CREATE TABLE sessions(stable_id TEXT PRIMARY KEY,host TEXT);
-      CREATE TABLE session_hosts(stable_id TEXT,session_id TEXT,app TEXT);
+      CREATE TABLE session_hosts(stable_id TEXT,session_id TEXT,app TEXT,tty TEXT);
       CREATE TABLE attachments(stable_id TEXT,binding TEXT,platform TEXT,valid INTEGER,observed_at INTEGER);
       CREATE TABLE journal(ingest_seq INTEGER PRIMARY KEY,stable_id TEXT,kind TEXT,detail TEXT);
       CREATE VIEW journal_all AS SELECT * FROM journal;

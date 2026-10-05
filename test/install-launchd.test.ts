@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 
@@ -11,13 +11,13 @@ function script(path: string, body: string): void {
   chmodSync(path, 0o755);
 }
 
-async function run(root: string, args: string[]) {
+async function run(root: string, args: string[], path?: string) {
   const bin = join(root, "bin");
   const proc = Bun.spawn(["/bin/sh", "scripts/install-launchd.sh", ...args], {
     cwd: process.cwd(),
     // OVERLOAD_ACTOR is cleared so the installer's own --actor requirement is what these runs exercise,
     // never whatever identity the machine running the suite happens to export.
-    env: { ...process.env, OVERLOAD_ACTOR: "", HOME: join(root, "home"), PATH: `${bin}:/usr/bin:/bin`, LAUNCHCTL_LOG: join(root, "launchctl.log") },
+    env: { ...process.env, OVERLOAD_ACTOR: "", HOME: join(root, "home"), PATH: path ?? `${bin}:/usr/bin:/bin`, LAUNCHCTL_LOG: join(root, "launchctl.log") },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -127,10 +127,15 @@ describe("portable launchd installer", () => {
 
   test("--dry-run previews without launchctl or bun on PATH", async () => {
     const { root, project } = fixture();
-    // Drop the shimmed launchctl/bun so PATH looks like a non-macOS host.
+    // Isolate PATH: /bin and /usr/bin themselves contain launchctl on macOS.
     rmSync(join(root, "bin", "launchctl"));
     rmSync(join(root, "bin", "bun"));
-    const out = await run(root, ["--install", "--dry-run", "--project-dir", project]);
+    for (const name of ["dirname", "id", "basename"]) {
+      const source = Bun.which(name);
+      if (!source) throw new Error(`missing fixture utility: ${name}`);
+      symlinkSync(source, join(root, "bin", name));
+    }
+    const out = await run(root, ["--install", "--dry-run", "--project-dir", project], join(root, "bin"));
     expect(out.exitCode).toBe(0);
     expect(out.stdout).toContain("install app.overload.ingest");
     expect(out.stderr).toContain("launchctl not found");
