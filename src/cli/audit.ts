@@ -65,6 +65,14 @@ export type AuditControlMetrics = {
   feedbackUnmeasured: number;
   /** applied events without enough historical envelope to classify their flow */
   coverageMissing: number;
+  /** decided items (evidence.selected_option) whose option equals the system recommendation: prediction hit */
+  recommendationAdopted: number;
+  /** decided items where the human chose differently from the recommendation: prediction miss */
+  recommendationOverridden: number;
+  /** median ms from first applied open event to first applying/resolved event, for decisions inside the window; null when none provable */
+  decisionDwellMedianMs: number | null;
+  /** decided items that carried no recommendation (nothing to score) */
+  recommendationAbsent: number;
 };
 
 export type AuditReport = {
@@ -121,7 +129,8 @@ function emptyControlMetrics(): AuditControlMetrics {
   return { projectedEvents: 0, openedFlow: 0, resolvedFlow: 0, supersededFlow: 0, applyingFlow: 0,
     currentOpen: 0, currentResolved: 0, currentSuperseded: 0, currentApplying: 0,
     effectsSucceeded: 0, effectsFailed: 0, effectsUnknown: 0, effectsNotStarted: 0,
-    acknowledgedOnly: 0, feedbackUseful: 0, feedbackNotUseful: 0, feedbackUnmeasured: 0, coverageMissing: 0 };
+    acknowledgedOnly: 0, feedbackUseful: 0, feedbackNotUseful: 0, feedbackUnmeasured: 0, coverageMissing: 0,
+    recommendationAdopted: 0, recommendationOverridden: 0, recommendationAbsent: 0, decisionDwellMedianMs: null };
 }
 
 function uniqueSorted(values: Iterable<string>): string[] {
@@ -194,6 +203,17 @@ function controlMetrics(db: Database, cutoff: number, now: number): AuditControl
     const events = byItem.get(entry.itemId) ?? [];
     events.push(entry);
     byItem.set(entry.itemId, events);
+  }
+  const dwell: number[] = [];
+  for (const events of byItem.values()) {
+    const opened = events.filter(e => e.state === "open").reduce<number | null>((m, e) => m === null || e.at < m ? e.at : m, null);
+    const decidedAt = events.filter(e => e.state === "applying" || e.state === "resolved").reduce<number | null>((m, e) => m === null || e.at < m ? e.at : m, null);
+    if (opened !== null && decidedAt !== null && decidedAt >= opened && inWindow(decidedAt, cutoff, now)) dwell.push(decidedAt - opened);
+  }
+  if (dwell.length) {
+    dwell.sort((a, b) => a - b);
+    const mid = dwell.length >> 1;
+    empty.decisionDwellMedianMs = dwell.length % 2 ? dwell[mid]! : Math.round((dwell[mid - 1]! + dwell[mid]!) / 2);
   }
   for (const events of byItem.values()) {
     events.sort((a, b) => a.revision - b.revision || a.at - b.at || a.eventId.localeCompare(b.eventId));
@@ -287,6 +307,19 @@ function controlMetrics(db: Database, cutoff: number, now: number): AuditControl
     }
   }
   empty.feedbackUnmeasured = eligibleFeedback - empty.feedbackUseful - empty.feedbackNotUseful;
+
+  // --- 6. Recommendation scoring: the recommendation is the system's prediction and the
+  // recorded selected_option is the outcome. Only current-snapshot items a human decided
+  // are scored; the projection keeps no creation time, so dwell is not derivable here.
+  const decided = db.query(`SELECT
+      SUM(recommendation IS NULL) AS absent,
+      SUM(recommendation IS NOT NULL AND recommendation = json_extract(evidence,'$.selected_option')) AS adopted,
+      SUM(recommendation IS NOT NULL AND recommendation <> json_extract(evidence,'$.selected_option')) AS overridden
+    FROM control_attention
+    WHERE updated_at <= ? AND json_extract(evidence,'$.selected_option') IS NOT NULL`).get(now) as { absent: number | null; adopted: number | null; overridden: number | null };
+  empty.recommendationAbsent = decided.absent ?? 0;
+  empty.recommendationAdopted = decided.adopted ?? 0;
+  empty.recommendationOverridden = decided.overridden ?? 0;
 
   return empty;
 }
@@ -486,6 +519,7 @@ export function printAudit(report: AuditReport, output: (line: string) => void =
   output(`CONTROL_STOCK open=${control.currentOpen} applying=${control.currentApplying} resolved=${control.currentResolved} superseded=${control.currentSuperseded}`);
   output(`EFFECTS succeeded=${control.effectsSucceeded} failed=${control.effectsFailed} unknown=${control.effectsUnknown} not_started=${control.effectsNotStarted} ack_only=${control.acknowledgedOnly}`);
   output(`FEEDBACK useful=${control.feedbackUseful} not_useful=${control.feedbackNotUseful} unmeasured=${control.feedbackUnmeasured}`);
+  output(`RECOMMENDATION adopted=${control.recommendationAdopted} overridden=${control.recommendationOverridden} absent=${control.recommendationAbsent} dwell_median_ms=${control.decisionDwellMedianMs ?? "-"}`);
   for (const session of report.sessions) {
     const d = session.decisions;
     output(`SESSION ${session.stableId} cwd=${session.cwd ?? "-"}`);

@@ -6,17 +6,17 @@ import { applyControlEvent } from "../control/projection";
 import { controlPayloadHash } from "../control/outbox";
 
 /** Seed actual control envelopes and project them through the reducer's projection function. */
-function seedDb(...rows: Array<{ ace_at: number; event_id: string; item_id: string; revision?: number; state: string; effect_state: string; updated_at: number; event_kind?: string; feedback?: { useful: 0 | 1; revision: number } }>): Database {
+function seedDb(...rows: Array<{ ace_at: number; event_id: string; item_id: string; revision?: number; state: string; effect_state: string; updated_at: number; event_kind?: string; recommendation?: string; selected?: string; feedback?: { useful: 0 | 1; revision: number } }>): Database {
   const db = new Database(":memory:");
   initializeLedger(db);
   rows.forEach((r, index) => {
     const attention = {
       item_id: r.item_id, work_id: "w", revision: r.revision ?? r.feedback?.revision ?? 1,
       state: r.state, effect_state: r.effect_state, effect_detail: null, urgency: "inbox", owner: "o",
-      conclusion: "c", trigger: "t", impact: "i", recommendation: null, options: [],
+      conclusion: "c", trigger: "t", impact: "i", recommendation: r.recommendation ?? null, options: [],
       expires_at: null, defer_until: null, acknowledged_at: r.state === "open" ? 50 : null,
       source_link: null, approval_id: null, consumer_owner: null, contract_revision: 1,
-      decision_mode: "human_only", evidence: {}, created_at: r.ace_at, updated_at: r.updated_at,
+      decision_mode: "human_only", evidence: r.selected ? { selected_option: r.selected } : {}, created_at: r.ace_at, updated_at: r.updated_at,
     };
     const payload = { attention };
     const event = {
@@ -207,6 +207,29 @@ describe("control metrics — event flow vs current snapshot stock", () => {
     expect(c.feedbackUseful).toBe(0);
     expect(c.feedbackNotUseful).toBe(0);
     expect(c.feedbackUnmeasured).toBe(1);
+  });
+
+  test("recommendation scoring separates adopted, overridden and absent decisions", () => {
+    const db = seedDb(
+      { ace_at: 100, event_id: "r1", item_id: "a", state: "resolved", effect_state: "succeeded", updated_at: 100, recommendation: "stop", selected: "stop" },
+      { ace_at: 110, event_id: "r2", item_id: "b", state: "resolved", effect_state: "succeeded", updated_at: 110, recommendation: "stop", selected: "continue" },
+      { ace_at: 120, event_id: "r3", item_id: "c", state: "resolved", effect_state: "succeeded", updated_at: 120, selected: "continue" },
+      { ace_at: 130, event_id: "r4", item_id: "d", state: "open", effect_state: "not_started", updated_at: 130, recommendation: "stop" },
+    );
+    const c = audit(db, { sample: 0, sinceMs: 200, now: 200 }).control;
+    expect([c.recommendationAdopted, c.recommendationOverridden, c.recommendationAbsent]).toEqual([1, 1, 1]);
+  });
+
+  test("decision dwell is the median open-to-decision gap from journal history", () => {
+    const db = seedDb(
+      { ace_at: 100, event_id: "d1", item_id: "a", revision: 1, state: "open", effect_state: "not_started", updated_at: 100 },
+      { ace_at: 160, event_id: "d2", item_id: "a", revision: 2, state: "resolved", effect_state: "succeeded", updated_at: 160 },
+      { ace_at: 100, event_id: "d3", item_id: "b", revision: 1, state: "open", effect_state: "not_started", updated_at: 100 },
+      { ace_at: 200, event_id: "d4", item_id: "b", revision: 2, state: "resolved", effect_state: "succeeded", updated_at: 200 },
+      { ace_at: 100, event_id: "d5", item_id: "c", revision: 1, state: "open", effect_state: "not_started", updated_at: 100 },
+    );
+    expect(audit(db, { sample: 0, sinceMs: 1000, now: 300 }).control.decisionDwellMedianMs).toBe(80);
+    expect(audit(db, { sample: 0, sinceMs: 1000, now: 120 }).control.decisionDwellMedianMs).toBeNull();
   });
 
   test("acknowledgedOnly counts items that are open but have been acked", () => {
