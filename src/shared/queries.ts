@@ -126,9 +126,18 @@ export function projectSessionAxes(
 ): SessionProjection {
   const now = options?.now ?? Date.now();
   const pidAlive = options?.pidAlive ?? localPidAlive;
-  const current = db
-    .query("SELECT state, queue, q5_reason FROM current WHERE stable_id=?")
-    .get(stableId) as { state: string | null; queue: string | null; q5_reason: string | null } | null;
+  let current: { state: string | null; queue: string | null; q5_reason: string | null } | null = null;
+  try {
+    const curCols = new Set((db.query("PRAGMA table_info(current)").all() as Array<{ name: string }>).map((c) => c.name));
+    if (curCols.has("state")) {
+      const selectCols = [
+        "state",
+        curCols.has("queue") ? "queue" : "NULL AS queue",
+        curCols.has("q5_reason") ? "q5_reason" : "NULL AS q5_reason",
+      ].join(", ");
+      current = db.query(`SELECT ${selectCols} FROM current WHERE stable_id=?`).get(stableId) as typeof current;
+    }
+  } catch {}
 
   let host: string | null = null;
   try {
@@ -138,9 +147,18 @@ export function projectSessionAxes(
     }
   } catch {}
 
-  const incarnations = db
-    .query("SELECT liveness_domain, pid, started_at FROM session_incarnations WHERE stable_id=? ORDER BY started_at DESC")
-    .all(stableId) as Array<{ liveness_domain: string; pid: number | null; started_at: number | null }>;
+  let incarnations: Array<{ liveness_domain: string; pid: number | null; started_at: number | null }> = [];
+  try {
+    const incCols = new Set((db.query("PRAGMA table_info(session_incarnations)").all() as Array<{ name: string }>).map((c) => c.name));
+    if (incCols.has("pid")) {
+      const domainExpr = incCols.has("liveness_domain") ? "liveness_domain" : "'process' AS liveness_domain";
+      const startedExpr = incCols.has("started_at") ? "started_at" : "NULL AS started_at";
+      const orderExpr = incCols.has("started_at") ? " ORDER BY started_at DESC" : "";
+      incarnations = db
+        .query(`SELECT ${domainExpr}, pid, ${startedExpr} FROM session_incarnations WHERE stable_id=?${orderExpr}`)
+        .all(stableId) as typeof incarnations;
+    }
+  } catch {}
 
   let liveness: SessionLivenessAxis = "unknown";
   if (current?.state === "ended" || current?.q5_reason === "dead_incarnation" || current?.q5_reason === "session_vanished") {

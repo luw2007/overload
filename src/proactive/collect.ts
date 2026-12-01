@@ -496,31 +496,48 @@ export function ingestSignalsToStore(
     const sourceItems = signals.items.filter(it => it.source === s.source);
     const nextFingerprint = sourceItemsFingerprint(sourceItems);
     const prevCursor = getSignalCursor(store.database, s.source);
-    if (!prevCursor || prevCursor.lastFingerprint !== nextFingerprint) {
-      if (sourceItems.length > 0) changedSources++;
+    const fingerprintUnchanged = Boolean(prevCursor && prevCursor.lastFingerprint === nextFingerprint);
+    if (!fingerprintUnchanged && sourceItems.length > 0) {
+      changedSources++;
     }
-    const obs = sourceItems
-      .map((it, idx) => ({
-        id: it.id.trim() || `${s.source}:${idx}`,
+    if (fingerprintUnchanged) {
+      store.ingest({
         source: s.source,
-        externalId: it.id.trim() || `${s.source}:${idx}`,
-        title: it.title.trim() || "(无标题)",
-        body: it.summary,
-        url: it.url,
-        occurredAt: it.occurredAt ?? signals.collectedAt,
-        metadata: {
-          trust: s.source === "overload" || s.source === "invest" ? "local-ledger" : "untrusted-external",
-          urgent: Boolean(it.urgent),
-          ...(it.message ? { chatId: it.message.chatId, chatName: it.message.chatName, chatType: it.message.chatType, messageText: it.message.text } : {}),
-        },
-      }));
-    const res = store.ingest({
-      source: s.source,
-      observations: obs,
-      coverage: "complete",
-      details: `${s.count} item(s)${s.filteredOut ? ` (${s.filteredOut} filtered)` : ""}`,
-    });
-    inserted += res.inserted;
+        observations: [],
+        coverage: "complete",
+        details: `${s.count} item(s) (unchanged cursor)${s.filteredOut ? ` (${s.filteredOut} filtered)` : ""}`,
+      });
+    } else {
+      const obs = sourceItems.map((it, idx) => {
+        const externalId = it.id.trim() || `${s.source}:${idx}`;
+        const title = it.title.trim() || "(无标题)";
+        const existingObs = !it.occurredAt ? store.getObservationByExternalId(s.source, externalId) : undefined;
+        const stableOccurredAt =
+          it.occurredAt ??
+          (existingObs && existingObs.title === title && existingObs.body === it.summary ? existingObs.occurredAt : signals.collectedAt);
+        return {
+          id: externalId,
+          source: s.source,
+          externalId,
+          title,
+          body: it.summary,
+          url: it.url,
+          occurredAt: stableOccurredAt,
+          metadata: {
+            trust: s.source === "overload" || s.source === "invest" ? "local-ledger" : "untrusted-external",
+            urgent: Boolean(it.urgent),
+            ...(it.message ? { chatId: it.message.chatId, chatName: it.message.chatName, chatType: it.message.chatType, messageText: it.message.text } : {}),
+          },
+        };
+      });
+      const res = store.ingest({
+        source: s.source,
+        observations: obs,
+        coverage: "complete",
+        details: `${s.count} item(s)${s.filteredOut ? ` (${s.filteredOut} filtered)` : ""}`,
+      });
+      inserted += res.inserted;
+    }
     immediateTx(store.database, () => {
       store.database
         .query(

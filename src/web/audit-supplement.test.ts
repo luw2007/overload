@@ -34,10 +34,12 @@ function seedLedger(): string {
 async function boot(path: string, controlPath?: string, policyPath?: string) {
   const root = join(path, "..");
   writeFileSync(join(root, "host"), "local\n");
-  const server = startWebServer({ ledgerPath: path, controlPath: controlPath ?? join(root, "control.db"), policyPath, orchestratorPath: join(root, "orch.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0 });
+  const resolvedControl = controlPath ?? join(root, "control.db");
+  const server = startWebServer({ ledgerPath: path, controlPath: resolvedControl, policyPath, orchestratorPath: join(root, "orch.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0 });
   servers.push(server);
   const base = `http://127.0.0.1:${server.port}`;
-  return { server, base };
+  const token = readFileSync(join(resolvedControl, "..", "web.token"), "utf8").trim();
+  return { server, base, token };
 }
 
 describe("WEB-01 loadWebConfig", () => {
@@ -187,14 +189,14 @@ describe("WEB-14 works list/create", () => {
     const control = openControl(ctrl);
     createWork(control, { title: "existing", source: "test" });
     control.close();
-    const { base } = await boot(path, ctrl);
+    const { base, token } = await boot(path, ctrl);
     const list = await fetch(`${base}/api/works`);
     expect(list.status).toBe(200);
     expect((await list.json()).length).toBe(1);
 
     const created = await fetch(`${base}/api/works`, {
       method: "POST",
-      headers: { origin: base, "content-type": "application/json" },
+      headers: { origin: base, "content-type": "application/json", authorization: `Bearer ${token}` },
       body: JSON.stringify({ title: "new", source: "audit" }),
     });
     expect(created.status).toBe(201);
@@ -210,10 +212,10 @@ describe("WEB-16/18 promote + attention ack/defer/feedback", () => {
     const control = openControl(ctrl);
     const work = createWork(control, { title: "p", source: "test" });
     control.close();
-    const { base } = await boot(path, ctrl);
+    const { base, token } = await boot(path, ctrl);
     const contract = { objective: "x", acceptance: [], non_goals: [], scope: {}, budget: {}, stop_conditions: [], decision_owner: "op" };
     const bad = await fetch(`${base}/api/works/${work.work_id}/promote`, {
-      method: "POST", headers: { origin: base, "content-type": "application/json" },
+      method: "POST", headers: { origin: base, "content-type": "application/json", authorization: `Bearer ${token}` },
       body: JSON.stringify({ expected_revision: 999, contract, reason: "r" }),
     });
     expect(bad.status).toBe(409);
@@ -226,8 +228,8 @@ describe("WEB-16/18 promote + attention ack/defer/feedback", () => {
     const work = createWork(control, { title: "a", source: "test" });
     const item = upsertAttention(control, { item_id: "it-1", work_id: work.work_id, state: "open", effect_state: "not_started", urgency: "inbox", conclusion: "c", trigger: "t", impact: "i", recommendation: "r", options: ["a", "b"], owner: "op", expires_at: null, source_link: null, approval_id: null, consumer_owner: null, contract_revision: work.revision, decision_mode: "human_only", evidence: {} }, 1);
     control.close();
-    const { base } = await boot(path, ctrl);
-    const h = { origin: base, "content-type": "application/json" };
+    const { base, token } = await boot(path, ctrl);
+    const h = { origin: base, "content-type": "application/json", authorization: `Bearer ${token}` };
     function mkItem(id: string) {
       const c2 = openControl(ctrl);
       const it = upsertAttention(c2, { item_id: id, work_id: work.work_id, state: "open", effect_state: "not_started", urgency: "inbox", conclusion: "c", trigger: "t", impact: "i", recommendation: "r", options: ["a", "b"], owner: "op", expires_at: null, source_link: null, approval_id: null, consumer_owner: null, contract_revision: work.revision, decision_mode: "human_only", evidence: {} }, 1);
@@ -260,11 +262,12 @@ describe("WEB-28 jump-session", () => {
     });
     servers.push(server);
     const base = `http://127.0.0.1:${server.port}`;
-    const ok = await fetch(`${base}/api/jump-session/remote:pi:alpha`, { method: "POST", headers: { origin: base } });
+    const token = readFileSync(join(root, "web.token"), "utf8").trim();
+    const ok = await fetch(`${base}/api/jump-session/remote:pi:alpha`, { method: "POST", headers: { origin: base, authorization: `Bearer ${token}` } });
     expect(ok.status).toBe(200);
     expect(await ok.json()).toEqual({ opened: true });
     expect(seen).not.toBeNull();
-    const missing = await fetch(`${base}/api/jump-session/no-such-session`, { method: "POST", headers: { origin: base } });
+    const missing = await fetch(`${base}/api/jump-session/no-such-session`, { method: "POST", headers: { origin: base, authorization: `Bearer ${token}` } });
     expect(missing.status).toBe(404);
   });
 });
@@ -286,8 +289,8 @@ describe("WEB-11 rules report over HTTP", () => {
 
 describe("WEB-30 closeout 409 for non-q2", () => {
   test("closeout rejects a q5 session with 409", async () => {
-    const { base } = await boot(seedLedger());
-    const res = await fetch(`${base}/api/closeout/remote:pi:alpha`, { method: "POST", headers: { origin: base } });
+    const { base, token } = await boot(seedLedger());
+    const res = await fetch(`${base}/api/closeout/remote:pi:alpha`, { method: "POST", headers: { origin: base, authorization: `Bearer ${token}` } });
     expect(res.status).toBe(409);
   });
 });

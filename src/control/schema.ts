@@ -433,10 +433,8 @@ export function ensureControlSchema(db: Database): void {
   const version=controlSchemaVersion(db);
   if(version>CONTROL_SCHEMA_VERSION)throw new ControlError("blocked",`control schema version ${version} is newer than supported ${CONTROL_SCHEMA_VERSION}`);
   if(version===CONTROL_SCHEMA_VERSION){
-    if(!isSchemaEnsured(db,"control")){
-      backfillOpenAttentionMaterial(db);
-      markSchemaEnsured(db,"control");
-    }
+    backfillOpenAttentionMaterial(db);
+    markSchemaEnsured(db,"control");
     return;
   }
   migrateCheckResultsKey(db);

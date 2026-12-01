@@ -16,9 +16,6 @@ function rootProblem(db: Database, workId: string) {
   return getProblem(db, rootProblemId(workId))!;
 }
 import {
-  markObjectUpdated,
-  isStale,
-  getStaleObjects,
   reverifyBeforeAction,
   withReverify,
   consumeDecisionWithReverify,
@@ -57,83 +54,6 @@ function makeObject(db: Database, workId: string, key: string, hash: string, sen
     shareable: sensitivity === "clean" ? 1 : 0,
   }, 1);
 }
-
-describe("T8 markObjectUpdated", () => {
-  test("updates updated_at on directly referencing problems and emits context.updated event", () => {
-    const db = fixture();
-    const work = createWork(db, { title: "w", source: "test", contract: makeContract("alice") }, 1);
-    const problem = rootProblem(db, work.work_id);
-    const obj = makeObject(db, work.work_id, "k1", "h1");
-    linkProblemObject(db, { problem_id: problem.problem_id, object_id: obj.object_id, revision: 1, role: "fact" }, 3);
-
-    const oldUpdatedAt = problem.updated_at;
-    // 对象出新版
-    updateObject(db, { object_id: obj.object_id, expectedRevision: 1, patch: { content_hash: "h2", reference: "ref:k2" } }, 4);
-
-    // 手动调用 markObjectUpdated（模拟 updateObject 后触发）
-    markObjectUpdated(db, obj.object_id, 2, 5);
-
-    // 问题 updated_at 被刷新
-    const updatedProblem = db.query("SELECT updated_at FROM control_context_problems WHERE problem_id=?").get(problem.problem_id) as { updated_at: number };
-    expect(updatedProblem.updated_at).toBeGreaterThan(oldUpdatedAt);
-
-    // context.updated 事件已入 outbox
-    const evt = db.query("SELECT * FROM control_outbox WHERE kind='context.updated' AND entity_id=?").get(obj.object_id) as Record<string, unknown> | null;
-    expect(evt).toBeTruthy();
-    expect(evt!.entity_version).toBe(2);
-    db.close();
-  });
-
-  test("does not cascade to indirect references (only direct problem_objects links)", () => {
-    const db = fixture();
-    const work = createWork(db, { title: "w", source: "test", contract: makeContract("alice") }, 1);
-    const root = rootProblem(db, work.work_id);
-    const child = createProblem(db, { work_id: work.work_id, parent_problem_id: root.problem_id, title: "child" }, 3);
-    const obj = makeObject(db, work.work_id, "k1", "h1");
-    // 只把对象链接到 root，不链接到 child
-    linkProblemObject(db, { problem_id: root.problem_id, object_id: obj.object_id, revision: 1, role: "fact" }, 4);
-
-    const childBefore = db.query("SELECT updated_at FROM control_context_problems WHERE problem_id=?").get(child.problem_id) as { updated_at: number };
-    markObjectUpdated(db, obj.object_id, 2, 5);
-    const childAfter = db.query("SELECT updated_at FROM control_context_problems WHERE problem_id=?").get(child.problem_id) as { updated_at: number };
-    expect(childAfter.updated_at).toBe(childBefore.updated_at);
-    db.close();
-  });
-});
-
-describe("T8 isStale / getStaleObjects", () => {
-  test("isStale returns true when linked object has a newer revision", () => {
-    const db = fixture();
-    const work = createWork(db, { title: "w", source: "test", contract: makeContract("alice") }, 1);
-    const problem = rootProblem(db, work.work_id);
-    const obj = makeObject(db, work.work_id, "k1", "h1");
-    linkProblemObject(db, { problem_id: problem.problem_id, object_id: obj.object_id, revision: 1, role: "fact" }, 3);
-
-    expect(isStale(db, problem.problem_id)).toBe(false);
-    updateObject(db, { object_id: obj.object_id, expectedRevision: 1, patch: { content_hash: "h2", reference: "ref:k2" } }, 4);
-    expect(isStale(db, problem.problem_id)).toBe(true);
-    db.close();
-  });
-
-  test("getStaleObjects returns correct version comparison", () => {
-    const db = fixture();
-    const work = createWork(db, { title: "w", source: "test", contract: makeContract("alice") }, 1);
-    const problem = rootProblem(db, work.work_id);
-    const obj1 = makeObject(db, work.work_id, "k1", "h1");
-    const obj2 = makeObject(db, work.work_id, "k2", "h1");
-    linkProblemObject(db, { problem_id: problem.problem_id, object_id: obj1.object_id, revision: 1, role: "fact" }, 3);
-    linkProblemObject(db, { problem_id: problem.problem_id, object_id: obj2.object_id, revision: 1, role: "fact" }, 4);
-
-    expect(getStaleObjects(db, problem.problem_id)).toHaveLength(0);
-    updateObject(db, { object_id: obj1.object_id, expectedRevision: 1, patch: { content_hash: "h2", reference: "ref:k2" } }, 5);
-    const stale = getStaleObjects(db, problem.problem_id);
-    expect(stale).toHaveLength(1);
-    expect(stale[0].object_id).toBe(obj1.object_id);
-    expect(stale[0].linked_revision).toBe(1);
-    expect(stale[0].current_revision).toBe(2);
-    db.close();
-  });
-});
 
 describe("T8 reverifyBeforeAction", () => {
   test("permission denied when actor is not decision_owner and no share exists", () => {

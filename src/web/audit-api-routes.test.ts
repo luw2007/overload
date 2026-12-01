@@ -30,18 +30,28 @@ function seedLedger(): string {
   return path;
 }
 
+const operatorTokens = new Map<string, string>();
+
 async function boot(path: string, controlPath?: string, policyPath?: string) {
   const root = join(path, "..");
   writeFileSync(join(root, "host"), "local\n");
-  const server = startWebServer({ ledgerPath: path, controlPath: controlPath ?? join(root, "control.db"), policyPath, orchestratorPath: join(root, "orch.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0 });
+  const resolvedControl = controlPath ?? join(root, "control.db");
+  const server = startWebServer({ ledgerPath: path, controlPath: resolvedControl, policyPath, orchestratorPath: join(root, "orch.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0 });
   servers.push(server);
   const base = `http://127.0.0.1:${server.port}`;
+  operatorTokens.set(base, readFileSync(join(resolvedControl, "..", "web.token"), "utf8").trim());
   return { server, base };
 }
 
-/** Full CSRF headers: origin + sec-fetch-site (required by /api/decision/* and /api/orchestrator/* routes). */
+/** Full CSRF + operator session headers. */
 function csrf(base: string) {
-  return { origin: base, "sec-fetch-site": "same-origin", "content-type": "application/json" };
+  const token = operatorTokens.get(base);
+  return {
+    origin: base,
+    "sec-fetch-site": "same-origin",
+    "content-type": "application/json",
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+  };
 }
 
 describe("WEB-09 conversations API", () => {

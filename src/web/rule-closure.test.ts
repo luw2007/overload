@@ -1,6 +1,6 @@
 import {expect,test} from 'bun:test';
 import {Database} from 'bun:sqlite';
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {openMailbox} from '../decision-bot/mailbox';
@@ -12,8 +12,8 @@ test('HTTP per-rule disable persists and enables without disabling another signe
  const ledger=new Database(ledgerPath);ledger.exec(await Bun.file(new URL('../ingest/schema.sql',import.meta.url)).text());ledger.close();writeFileSync(join(root,'host'),'local\n');
  const rule={id:'one',consumer_owner:'extension',gate:'action',effect:'read',answers:['allow'],cwd:'/repo',command:'cat one'};
  writeFileSync(policyPath,JSON.stringify({decision_bot:{enabled:true,model:'test',rules:[rule,{...rule,id:'two',command:'cat two'}]}}));
- const server=startWebServer({ledgerPath,controlPath,policyPath,orchestratorPath:join(root,'orch.db'),spoolRoot:root,port:0}),base=`http://127.0.0.1:${server.port}`;
- const post=(operation:string)=>fetch(`${base}/api/rules/one/${operation}`,{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify({reason:'operator review'})});
+ const server=startWebServer({ledgerPath,controlPath,policyPath,orchestratorPath:join(root,'orch.db'),spoolRoot:root,port:0}),base=`http://127.0.0.1:${server.port}`,token=readFileSync(join(root,'web.token'),'utf8').trim();
+ const post=(operation:string)=>fetch(`${base}/api/rules/one/${operation}`,{method:'POST',headers:{Origin:base,'Content-Type':'application/json',Authorization:`Bearer ${token}`},body:JSON.stringify({reason:'operator review'})});
  try{
   expect((await post('disable')).status).toBe(200);
   let db=openMailbox(controlPath);let policy=loadPolicy(policyPath,db);let report=rulesReport(db,policy,Date.now());

@@ -78,7 +78,7 @@ function desiredQueue(current: ClassifiableCurrent, event: ClassifierEvent): { q
     case "emitter_stalled": reason = "stalled"; break;
     case "turn_hung": reason = "turn_hung"; break;
     case "dead_connection": reason = "dead_connection"; break;
-    case "emitter_dead": reason = "dead_incarnation"; break;
+    case "emitter_dead": reason = current.orphaned_request === true ? "orphaned_request" : "dead_incarnation"; break;
     case "telemetry_gap": reason = "telemetry_gap"; break;
     case "emitter_drained": if (current.orphaned_request === true) reason = "orphaned_request"; break;
   }

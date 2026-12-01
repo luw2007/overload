@@ -1,0 +1,32 @@
+suite: attention-hygiene-d1-d8
+version: 1
+cases:
+  - id: dead_pid_pending_ask_never_enters_now
+    decision: D6
+    failure_mode: "Dead local PID session with pending ask leaks into Q1/Now attention queue"
+    expect_q1_count: 0
+    expect_human_block: orphaned_ask
+  - id: brief_ignore_never_mutates_user_profile
+    decision: D2
+    failure_mode: "Brief ignore action appends raw rule text into ~/.overload/USER_PROFILE.md instead of signal_triage_rules"
+    expect_profile_unchanged: true
+    expect_muted_count: 1
+  - id: multi_dispatch_never_shares_brief_root
+    decision: D3
+    failure_mode: "Multiple Brief card dispatch clicks share briefMessageId as rootMessageId and pollute one conversation"
+    expect_isolated_roots: true
+    expect_reject_omt_anchor: true
+  - id: drifted_repo_rejects_stale_approval_consumption
+    decision: D5
+    failure_mode: "Approval consumed after git HEAD or working-tree diff drifted from registered scope_fingerprint"
+    expect_rejection: scope_drifted
+  - id: zero_signal_pulse_executes_zero_llm_calls
+    decision: D8
+    failure_mode: "Idle 15-minute Pulse tick with zero signals invokes LLM synthesis or execution"
+    expect_llm_calls: 0
+    expect_short_circuit: true
+  - id: friction_distillation_caps_at_one_inbox_proposal
+    decision: D8
+    failure_mode: "Repeated rejections or negative feedback auto-mutate prompts or flood Now queue with >1 proposals"
+    expect_max_proposals: 1
+    expect_urgency: inbox

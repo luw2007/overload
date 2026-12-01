@@ -15,6 +15,8 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
+const flowTokens = new Map<string, string>();
+
 function fixture(linked = false, approvalId = "linked") {
   const root = mkdtempSync(join(tmpdir(), "overload-decision-flow-")); roots.push(root);
   writeFileSync(join(root, "host"), "local\n");
@@ -28,28 +30,32 @@ function fixture(linked = false, approvalId = "linked") {
   db.close();
   function boot(actor = "owner") {
     const server = startWebServer({ ledgerPath, controlPath, orchestratorPath: join(root, "orch.db"), spoolRoot: root, actor, port: 0, publishIntervalMs: 60000 }); servers.push(server);
-    return `http://127.0.0.1:${server.port}`;
+    const base = `http://127.0.0.1:${server.port}`;
+    flowTokens.set(base, readFileSync(join(root, "web.token"), "utf8").trim());
+    return base;
   }
   return { root, ledgerPath, controlPath, contract, work, item, target, boot };
 }
 
 async function post(base: string, path: string, body: unknown) {
-  return fetch(base + path, { method: "POST", headers: { origin: base, "sec-fetch-site": "same-origin", "content-type": "application/json" }, body: JSON.stringify(body) });
+  const token = flowTokens.get(base);
+  return fetch(base + path, { method: "POST", headers: { origin: base, "sec-fetch-site": "same-origin", "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) });
 }
 
 // Execute the real app's routing, event handlers and decision submissions. Only the DOM shell is
 // replaced; fetch still reaches the real loopback API and its decision package/contract guards.
 function app(base: string, path = "/decide") {
+  const token = flowTokens.get(base);
   const elements: Record<string, any> = {};
   const events = new Map<string, Array<(event: any) => void>>();
   const location = new URL(base + path);
-  const element = (id: string) => elements[id] ??= { id, value: "", checked: false, disabled: false, hidden: false, open: false, innerHTML: "", textContent: "", closest() { return null; }, close() { this.open = false; }, showModal() { this.open = true; }, append() {}, setAttribute() {}, scrollIntoView() {}, focus() { document.activeElement = this; } };
+  const element = (id: string) => elements[id] ??= { id, value: "", checked: false, hidden: false, open: false, innerHTML: "", textContent: "", closest() { return null; }, close() { this.open = false; }, showModal() { this.open = true; }, append() {}, setAttribute() {}, scrollIntoView() {}, focus() { document.activeElement = this; } };
   const document: any = { hidden: false, activeElement: null, getElementById: element, querySelectorAll: (selector: string) => selector === '[data-item-id]' ? [...element('main').innerHTML.matchAll(/data-item-id="([^"]+)"/g)].map(match => ({ ...element('row:' + match[1]), dataset: { itemId: match[1] } })) : [], querySelector: (selector: string) => element(selector), addEventListener: (name: string, listener: (event: any) => void) => events.set(name, [...events.get(name) ?? [], listener]), createElement: () => element("created") };
   const history = { replaceState(_a: unknown, _b: unknown, url: string) { location.href = new URL(url, base).href; }, pushState(_a: unknown, _b: unknown, url: string) { location.href = new URL(url, base).href; } };
   const window: any = { addEventListener() {}, scrollTo() {} };
   let frame = 0;
   const source = readFileSync(join(import.meta.dir, "static/app.js"), "utf8").replace(/  restoreRoute\(\);\s*\}\)\(\);\s*$/, "  globalThis.appTest = { state, restoreRoute, refresh, render, resolveItem, previewEditor, applyEditor, navigate };\n})();");
-  const context: any = { document, window, location, history, URL, URLSearchParams, console, setInterval() {}, setTimeout() {}, requestAnimationFrame() { return ++frame; }, cancelAnimationFrame() {}, fetch: (path: string, options?: any) => fetch(new URL(path, base), { ...options, headers: { ...options?.headers, origin: base, "sec-fetch-site": "same-origin" } }) };
+  const context: any = { document, window, location, history, URL, URLSearchParams, console, setInterval() {}, setTimeout() {}, requestAnimationFrame() { return ++frame; }, cancelAnimationFrame() {}, fetch: (path: string, options?: any) => fetch(new URL(path, base), { ...options, headers: { ...options?.headers, origin: base, "sec-fetch-site": "same-origin", ...(token ? { authorization: `Bearer ${token}` } : {}) } }) };
   runInNewContext(source, context);
   return { ...context.appTest, elements, element, document, location, fetch: context.fetch, setFetch(handler: typeof fetch) { context.fetch = handler; }, input(id: string, value: string) { const target = element(id); target.value = value; for (const listener of events.get("input") ?? []) listener({ target }); } };
 }

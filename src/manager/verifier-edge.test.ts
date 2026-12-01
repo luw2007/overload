@@ -195,8 +195,9 @@ function startServer(runModel: RunModel) {
   c.close(); writeFileSync(join(root, "host"), "local\n");
   const server = startWebServer({ ledgerPath, controlPath, orchestratorPath: join(root, "o.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0, manager: { config, runModel } });
   servers.push(server);
+  const token = readFileSync(join(root, "web.token"), "utf8").trim();
   const base = `http://127.0.0.1:${server.port}`;
-  const post = (body: unknown) => fetch(`${base}/api/manager/ask`, { method: "POST", headers: { "content-type": "application/json", origin: base }, body: typeof body === "string" ? body : JSON.stringify(body) });
+  const post = (body: unknown) => fetch(`${base}/api/manager/ask`, { method: "POST", headers: { "content-type": "application/json", origin: base, authorization: `Bearer ${token}` }, body: typeof body === "string" ? body : JSON.stringify(body) });
   return { base, post, controlPath };
 }
 

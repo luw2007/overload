@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createWork, openControl, getAttention, getAttentionMaterial, upsertAttention } from '../control/store';
@@ -31,8 +31,9 @@ test.each(['manifest','coordinator'] as const)('%s decisions use the trusted act
   const material=getAttentionMaterial(db,itemId)!;
   async function decide(actor:string){
     const server=startWebServer({ledgerPath:join(root,'ledger.db'),controlPath,orchestratorPath,spoolRoot:root,actor,port:0,publishIntervalMs:60000});servers.push(server);
+    const token=readFileSync(join(root,'web.token'),'utf8').trim();
     const base=`http://127.0.0.1:${server.port}`;
-    return fetch(`${base}/api/attention/${encodeURIComponent(itemId)}/resolve`,{method:'POST',headers:{origin:base,'sec-fetch-site':'same-origin','content-type':'application/json'},body:JSON.stringify({attention_revision:item.revision,material_fingerprint:material.fingerprint,selected_option:'reject',actor:'owner'})});
+    return fetch(`${base}/api/attention/${encodeURIComponent(itemId)}/resolve`,{method:'POST',headers:{origin:base,'sec-fetch-site':'same-origin','content-type':'application/json',authorization:`Bearer ${token}`},body:JSON.stringify({attention_revision:item.revision,material_fingerprint:material.fingerprint,selected_option:'reject',actor:'owner'})});
   }
   try {
     expect((await decide('intruder')).status).toBe(409);

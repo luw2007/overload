@@ -22,8 +22,9 @@ function start(runModel?: RunModel, model = "fake/m") {
   writeFileSync(join(root, "host"), "local\n");
   const server = startWebServer({ ledgerPath, controlPath, orchestratorPath: join(root, "orch.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0, manager: { config: { ...DEFAULT_MANAGER_CONFIG, model }, runModel } });
   servers.push(server);
+  const token = readFileSync(join(root, "web.token"), "utf8").trim();
   const base = `http://127.0.0.1:${server.port}`;
-  const post = (path: string, body: unknown) => fetch(base + path, { method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify(body) });
+  const post = (path: string, body: unknown) => fetch(base + path, { method: "POST", headers: { "content-type": "application/json", origin: base, authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
   return { base, post, controlPath };
 }
 const env = { message: "m", triage: [{ item_id: "i1", kind: "user_gate", order: 1, urgency: "inferred", reason: "r", evidence_refs: [], dependency_status: "not_applicable" }], handoffs: [], protected_action: null, gaps: [] };

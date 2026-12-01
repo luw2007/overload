@@ -718,8 +718,23 @@ export class ProactiveStore {
       this.updateTask(parentId, { plan: nodes, status: "blocked" });
       for (const n of nodes) {
         const childId = childIds.get(n.id)!;
+        const childAuthority = parent.authority ?? "owner_instruction";
+        const childOrigin: WorkOrigin = {
+          source_kind: "plan_child",
+          source_ids: parent.sourceIds,
+          verbatim_text: `${n.title}\n${n.instructions}`,
+          ...(parent.workspaceKey ? { workspace_key: parent.workspaceKey } : {}),
+          ...(parent.cwd ? { cwd: parent.cwd } : {}),
+        };
+        const childGoalDigest = writeFrozenGoalFile(this.stateDir, childId, n.title, n.instructions, childAuthority, childOrigin);
         this.db
-          .query("INSERT INTO proactive_tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+          .query(
+            `INSERT INTO proactive_tasks(
+              id,title,description,category,level,priority,status,source_ids,parent_id,dependencies,
+              created_at,updated_at,attempts,next_run_at,error,artifact,plan,dedupe_key,
+              authority,origin_json,workspace_key,cwd,goal_digest
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          )
           .run(
             childId,
             n.title,
@@ -739,7 +754,27 @@ export class ProactiveStore {
             null,
             null,
             `plan:${parentId}:${n.id}`,
+            childAuthority,
+            json(childOrigin),
+            parent.workspaceKey ?? null,
+            parent.cwd ?? this.stateDir,
+            childGoalDigest,
           );
+        syncProactiveWork(this.db, {
+          work_id: childId,
+          title: n.title,
+          source: "proactive",
+          source_id: `proactive:task:${childId}`,
+          state: "active",
+          parent_work_id: parentId,
+          authority: childAuthority,
+          origin: childOrigin,
+          priority: parent.priority,
+          dedupe_key: `plan:${parentId}:${n.id}`,
+          attempt_count: 0,
+          next_run_at: null,
+          goal_digest: childGoalDigest,
+        });
       }
     });
   }

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWork, getAttention, getAttentionMaterial, upsertAttention } from "../control/store";
@@ -50,9 +50,10 @@ function fixture(producer: typeof producers[number]) {
       const item = getAttention(answers, itemId)!, material = getAttentionMaterial(answers, itemId)!;
       const server = startWebServer({ ledgerPath: join(root, "ledger.db"), controlPath, orchestratorPath, spoolRoot: root, actor, port: 0, publishIntervalMs: 60_000 });
       servers.push(server);
+      const token = readFileSync(join(root, "web.token"), "utf8").trim();
       const base = `http://127.0.0.1:${server.port}`;
       return fetch(`${base}/api/orchestrator/answer/${encodeURIComponent(approvalId)}`, {
-        method: "POST", headers: { origin: base, "sec-fetch-site": "same-origin", "content-type": "application/json" },
+        method: "POST", headers: { origin: base, "sec-fetch-site": "same-origin", "content-type": "application/json", authorization: `Bearer ${token}` },
         body: JSON.stringify({ item_id: itemId, answer: item.options[0], attention_revision: item.revision, material_fingerprint: material.fingerprint, ...credentials }),
       });
     },

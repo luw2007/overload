@@ -72,14 +72,24 @@ function seedAttention(root: string): string {
   return ctrlPath;
 }
 
+const uiTokens = new Map<string, string>();
+
 async function boot(root: string, ledgerPath: string, controlPath?: string, jump?: any, actor?: string) {
   writeFileSync(join(root, "host"), "local\n");
+  const resolvedControl = controlPath ?? join(root, "control.db");
   const server = startWebServer({
-    ledgerPath, controlPath: controlPath ?? join(root, "control.db"), orchestratorPath: join(root, "orch.db"),
+    ledgerPath, controlPath: resolvedControl, orchestratorPath: join(root, "orch.db"),
     spoolRoot: root, publishIntervalMs: 60_000, port: 0, jump, actor,
   });
   servers.push(server);
-  return `http://127.0.0.1:${server.port}`;
+  const base = `http://127.0.0.1:${server.port}`;
+  uiTokens.set(base, readFileSync(join(resolvedControl, "..", "web.token"), "utf8").trim());
+  return base;
+}
+
+function authHeaders(base: string) {
+  const token = uiTokens.get(base);
+  return { "content-type": "application/json", origin: base, ...(token ? { authorization: `Bearer ${token}` } : {}) };
 }
 
 /**
@@ -200,7 +210,7 @@ describe("q1 jump route regression", () => {
 
     const res = await fetch(`${base}/api/jump/req-jump-1`, {
       method: "POST",
-      headers: { "content-type": "application/json", origin: base },
+      headers: authHeaders(base),
     });
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -222,7 +232,7 @@ describe("q1 jump route regression", () => {
 
     const res = await fetch(`${base}/api/jump-session/remote:pi:alpha`, {
       method: "POST",
-      headers: { "content-type": "application/json", origin: base },
+      headers: authHeaders(base),
     });
     expect(res.status).toBe(200);
     expect(jumpCalled).toBe(true);
@@ -248,7 +258,7 @@ describe("attention defer integration", () => {
     const deferUntil = Date.now() + 3600000;
     const res = await fetch(`${base}/api/attention/att-defer-1/defer`, {
       method: "POST",
-      headers: { "content-type": "application/json", origin: base },
+      headers: authHeaders(base),
       body: JSON.stringify({ expected_revision: 1, defer_until: deferUntil }),
     });
     expect(res.status).toBe(200);
@@ -277,7 +287,7 @@ describe("attention defer integration", () => {
 
     const res = await fetch(`${base}/api/attention/att-defer-1/defer`, {
       method: "POST",
-      headers: { "content-type": "application/json", origin: base },
+      headers: authHeaders(base),
       body: JSON.stringify({ expected_revision: 1 }),
     });
     expect(res.status).toBe(400);
@@ -295,7 +305,7 @@ describe("attention defer integration", () => {
 
     const res = await fetch(`${base}/api/attention/att-defer-1/defer`, {
       method: "POST",
-      headers: { "content-type": "application/json", origin: base },
+      headers: authHeaders(base),
       body: JSON.stringify({ expected_revision: 1, defer_until: Date.now() - 1000 }),
     });
     expect(res.status).toBe(400);

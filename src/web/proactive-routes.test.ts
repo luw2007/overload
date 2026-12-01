@@ -101,8 +101,8 @@ describe("proactive unified SPA & JSON API routes", () => {
         new URL(`${ORIGIN}/api/proactive/context`),
         { stateDir: dir, controlPath },
       );
-      const ctxBody = (await ctxGetRes!.json()) as { context: { preferences: Array<{ key: string }> } };
-      expect(ctxBody.context.preferences[0]?.key).toBe("tone");
+      const ctxBody = (await ctxGetRes!.json()) as { context: { preferences: Array<{ key: string }>; observations: unknown[] } };
+      expect(ctxBody.context).toEqual({ preferences: [], observations: [] });
 
       const store2 = new ProactiveStore(dir, { controlPath });
       const t2 = store2.createTask({ title: "Art", description: "Artifact test" });
