@@ -18,7 +18,7 @@ import {
   pruneSignalHistory,
   upsertAnomalyBudget,
 } from "./anomaly-store";
-import { getTask, openStore } from "./store";
+import { getTask, openStore } from "../control/store";
 
 const schema = readFileSync(join(import.meta.dir, "schema.sql"), "utf8");
 

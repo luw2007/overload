@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { addTask, openStore, transition } from "./store";
+import { addTask, openStore, transition } from "../control/store";
 import { openAnswersDb } from "./approval";
 import { coordinatorChildPrompt } from "./coordinator";
 import { loadRunnerInstructions, taskRunnerPrompt } from "./prompt";

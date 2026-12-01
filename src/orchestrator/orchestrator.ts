@@ -2,25 +2,26 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { getTask, claim, listTasks, openStore, renewLeases, transition, getRecovery, setRecovery, bumpUnknown, resetUnknown, type Task, type TransitionDetail } from "./store";
-import { getWork, publishControlEvents } from "../control/store";
-// §2.7 Execution 调用方契约：collector 必须把根 problem_id 注入 fact 事件。
-// rootProblemId(work_id) 是 Core 导出的确定性派生（= problemId(work_id, null, "root")），不查 DB。
-// Core 会在 promoteWork/createWork 事务内建好根 problem 行；orchestrator 只算 ID、不写 control 表（红线）。
-import { rootProblemId } from "../control/context-pool";
+import { getTask, claim, listTasks, openStore, renewLeases, transition, getRecovery, setRecovery, bumpUnknown, resetUnknown, type Task, type TransitionDetail, getWork, publishControlEvents } from "../control/store";
 import { SpoolWriter } from "./spool";
 import { ensureWorktree, worktreesRoot, gcCandidates, defaultCommandExecutor, defaultPidAlive, type CommandExecutor } from "./worktree";
 import { spawnRunner, bindRunnerSession, probeRunnerLiveness, defaultRunnerExecutor, type RunnerExecutor } from "./runner";
 import { collectEvidence, evidenceReady } from "./evidence";
-import { submitTask } from "./submit";
-import { checkPr } from "./pr";
 import { consumeAnswers, expireApprovals, openAnswersDb, requestApproval, repairApprovalIntents, reconcileApprovalEffects } from "./approval";
 import { buildAgentTaskContext } from "./agent-task-context";
-import { collectAndSpool, reserveContextSpoolSequence, spoolContextEnvelope } from "./context-collector";
+import { reserveContextSpoolSequence, spoolContextEnvelope } from "./context-collector";
 import { determineRecoveryOutcome } from "./recovery-context";
 import { controlPayloadHash } from "../control/outbox";
 import { AnomalyMonitor, repairAnomalyIntents } from "./anomaly-monitor";
 import { getAnomalyBudget } from "./anomaly-store";
+import {
+  collectContextFactsOp,
+  pollSubmittedOp,
+  readDecisionOwnerOp,
+  reconcileRunningOp,
+  reconcileStartingOp,
+  type OrchestratorReconcileContext,
+} from "./orchestrator-reconcile";
 import type { Database } from "bun:sqlite";
 import {coordinatorChild,coordinatorChildPrompt} from './coordinator';
 import {existsSync,readFileSync} from 'node:fs';
@@ -65,6 +66,8 @@ export class Orchestrator {
   }
   private controlValid(task:Task):boolean{
     if(!task.work_id)return true;
+    const local=getWork(this.db,task.work_id);
+    if(local&&!process.env.OVERLOAD_ANSWERS_PATH)return local.state==="active"&&local.revision===task.contract_revision;
     const control=openAnswersDb(process.env.OVERLOAD_ANSWERS_PATH);
     try { const work=getWork(control,task.work_id);return work?.state==="active"&&work.revision===task.contract_revision; }
     finally { control.close(); }
@@ -107,62 +110,30 @@ export class Orchestrator {
       else this.casTransition(task.task_id,"runner_exit",{evidence_complete:false,reason:ready.reason},now);
     } catch(error) { this.casTransition(task.task_id,"runner_exit",{evidence_complete:false,reason:"evidence_collection_failed",error:String((error as Error).message??error)},now); }
   }
-  // §3.3 rows #1-#6: a "starting" task never seen by pollBinding yet. Anything but a genuinely
-  // fresh row (no recovery, no pid, no stable_id) must be probed, never blind-spawned again.
-  private async reconcileStarting(task:Task,now:number):Promise<void>{
-    if(this.managedRunner?.owns(task)&&getRecovery(this.db,task.task_id)){
-      if(task.stop_state==='stopped_confirmed'){this.casTransition(task.task_id,'spawn_fail',{reason:task.stop_reason??'managed_start_failed'},now);return;}
-      if(task.stop_state==='stop_unconfirmed'||task.stop_state==='stop_requested'){
-        const current=getTask(this.db,task.task_id);
-        if(current?.attempt_id===task.attempt_id&&current.owner_instance!==this.owner&&this.mine(current,now)){
-          this.db.run("UPDATE tasks SET owner_instance=?,lease_expires_at=? WHERE task_id=? AND attempt_id=? AND (owner_instance IS NULL OR lease_expires_at IS NULL OR lease_expires_at<=?)",[this.owner,now+60_000,task.task_id,task.attempt_id,now]);
-        }
-        const acquired=getTask(this.db,task.task_id);
-        if(acquired?.owner_instance===this.owner&&acquired.attempt_id===task.attempt_id&&(!this.started.has(task.task_id)||current?.owner_instance!==this.owner)&&await this.managedRunner.cleanupCreated?.(acquired)==='confirmed'){
-          this.casTransition(task.task_id,'spawn_fail',{reason:acquired.stop_reason??'managed_start_failed'},now);return;
-        }
-        this.bumpUnknownAndMaybeBlock(task,now,'spawn_unverified');return;
-      }
-      const state=await this.managedRunner.probe(task);
-      if(state==='ended'){this.casTransition(task.task_id,'session_bound',{},now);await this.collectAndResolve(getTask(this.db,task.task_id)!,now);}
-      else if(state==='running')this.casTransition(task.task_id,'session_bound',{},now);
-      else this.bumpUnknownAndMaybeBlock(task,now,'spawn_unverified');
-      return;
-    }
-    const recovery=getRecovery(this.db,task.task_id);
-    if(!recovery){ if(task.runner_pid==null&&task.stable_id==null)return; /* row #1: fresh, leave it to startRunner */ }
-    else if(recovery.spawn_state==="failed")return; // row #4: startRunner already routes this to spawn_fail
-    if(!task.attempt_id)return;
-    const p=probeRunnerLiveness(this.ledgerPath,task.task_id,task.attempt_id);
-    if(p.kind==="found"&&p.has_incarnation&&p.pid!=null&&p.ended){
-      resetUnknown(this.db,task.task_id);
-      this.casTransition(task.task_id,"session_bound",{stable_id:p.stable_id,runner_pid:p.pid,runner_boot_id:p.boot_id},now);
-      const bound=getTask(this.db,task.task_id); if(bound)await this.collectAndResolve(bound,now);
-      return;
-    }
-    if(p.kind==="found"&&p.has_incarnation&&p.pid!=null&&defaultPidAlive(p.pid)){
-      resetUnknown(this.db,task.task_id);
-      this.casTransition(task.task_id,"session_bound",{stable_id:p.stable_id,runner_pid:p.pid,runner_boot_id:p.boot_id},now);
-      return;
-    }
-    if(p.kind==="found"&&p.has_incarnation&&p.pid!=null&&!defaultPidAlive(p.pid)){
-      resetUnknown(this.db,task.task_id);
-      this.casTransition(task.task_id,"runner_dead",{},now);
-      return;
-    }
-    this.bumpUnknownAndMaybeBlock(task,now,"spawn_unverified");
+  private reconcileCtx(): OrchestratorReconcileContext {
+    return {
+      db: this.db,
+      spool: this.spool,
+      owner: this.owner,
+      ledgerPath: this.ledgerPath,
+      worktreeExec: this.worktreeExec,
+      artifactsDir: this.artifactsDir,
+      managedRunner: this.managedRunner,
+      started: this.started,
+      lastCiCheck: this.lastCiCheck,
+      reconciled: this.reconciled,
+      ciCheckInterval: Orchestrator.CI_CHECK_INTERVAL,
+      mine: (t, n) => this.mine(t, n),
+      casTransition: (id, ev, detail, n) => this.casTransition(id, ev, detail, n),
+      bumpUnknownAndMaybeBlock: (t, n, r) => this.bumpUnknownAndMaybeBlock(t, n, r),
+      collectAndResolve: (t, n) => this.collectAndResolve(t, n),
+    };
   }
-  // §3.3 rows #9/#11/#12/#13: bound tasks whose pid is alive per this process, which pollRunning
-  // (defaultPidAlive only) can't tell apart on its own — reconcile owns pid-recycle/exited/unknown here.
-  private async reconcileRunning(task:Task,now:number):Promise<void>{
-    if(this.managedRunner?.owns(task)){const state=await this.managedRunner.probe(task);if(state==='ended')await this.collectAndResolve(task,now);else if(state==='unknown')this.bumpUnknownAndMaybeBlock(task,now,'liveness_unknown');return;}
-    if(task.runner_pid==null||!defaultPidAlive(task.runner_pid))return; // pollBinding/pollRunning already own these
-    if(!task.attempt_id)return;
-    const p=probeRunnerLiveness(this.ledgerPath,task.task_id,task.attempt_id);
-    if(p.kind==="found"&&p.ended){resetUnknown(this.db,task.task_id);await this.collectAndResolve(task,now);return;}
-    if(p.kind==="found"&&p.has_incarnation&&p.pid===task.runner_pid&&p.boot_id===task.runner_boot_id){resetUnknown(this.db,task.task_id);return;}
-    if(p.kind==="found"&&p.has_incarnation){resetUnknown(this.db,task.task_id);this.reconciled.add(task.task_id);this.casTransition(task.task_id,"runner_dead",{},now);return;}
-    this.bumpUnknownAndMaybeBlock(task,now,"liveness_unknown");
+  private async reconcileStarting(task: Task, now: number): Promise<void> {
+    await reconcileStartingOp(this.reconcileCtx(), task, now);
+  }
+  private async reconcileRunning(task: Task, now: number): Promise<void> {
+    await reconcileRunningOp(this.reconcileCtx(), task, now);
   }
   async reconcile(now=Date.now()):Promise<void>{
     for(const task of listTasks(this.db)){
@@ -319,93 +290,14 @@ export class Orchestrator {
     const attempts=(this.bindAttempts.get(task.task_id)??0)+1; this.bindAttempts.set(task.task_id,attempts);
     if(attempts>=BIND_TIMEOUT_TICKS){ this.casTransition(task.task_id,"bind_timeout",{blocked:task.retry_budget<=0},now); this.bindAttempts.delete(task.task_id); }
   }
-  // §3.8 submitted: push/PR then CI polling (5-min cadence via in-memory Map).
-  private async pollSubmitted(task:Task,now:number):Promise<void> {
-    // Step 1: if pr_url not yet set, run the submit pipeline.
-    if(!task.pr_url) {
-      if(!task.worktree||!task.branch) return;
-      const result=await submitTask(task,task.worktree,join(this.artifactsDir,task.task_id),this.worktreeExec);
-      if(result.ok){ this.casTransition(task.task_id,"push_pr_ok",{pr_url:result.prUrl},now); }
-      else { this.casTransition(task.task_id,result.reason==="tool_missing"?"tool_missing":"push_fail",{reason:result.reason},now); }
-      return;
-    }
-    // Step 2: CI recon — only every 5 minutes per task.
-    const lastCheck=this.lastCiCheck.get(task.task_id)??0;
-    if(now-lastCheck<Orchestrator.CI_CHECK_INTERVAL) return;
-    this.lastCiCheck.set(task.task_id,now);
-    const pr=await checkPr(task.pr_url,this.worktreeExec);
-    if(pr.status==="merged"){
-      this.casTransition(task.task_id,"ci_merged",{},now);
-      this.lastCiCheck.delete(task.task_id);
-    } else if(pr.status==="anomaly"){
-      const existing=this.db.query("SELECT approval_id FROM approvals WHERE task_id=? AND gate='ci_anomaly' AND consumed_at IS NULL").get(task.task_id);
-      if(!existing)requestApproval(this.db,this.spool,task.task_id,"ci_anomaly",pr.detail??"CI anomaly detected",["recheck","manual-followup","abandon"]);
-      this.casTransition(task.task_id,"ci_anomaly",{reason:pr.detail},now);
-      this.lastCiCheck.delete(task.task_id);
-    } else if(pr.status==="observation_failed"){
-      const failures=task.ci_observation_failures+1;
-      this.db.run("UPDATE tasks SET ci_observation_failures=?,updated_at=? WHERE task_id=?",[failures,now,task.task_id]);
-      this.db.run("INSERT INTO task_events(task_id,at,from_state,to_state,event,detail) VALUES(?,?,?,?,?,?)",[task.task_id,now,task.state,task.state,"ci_observation_failed",JSON.stringify({failures,reason:pr.detail})]);
-      // One transient retry is silent; persistent inability to observe is a
-      // bounded human escalation on the original item, never false clean.
-      if(failures>=2){
-        const existing=this.db.query("SELECT approval_id FROM approvals WHERE task_id=? AND gate='ci_anomaly' AND consumed_at IS NULL").get(task.task_id);
-        if(!existing)requestApproval(this.db,this.spool,task.task_id,"ci_anomaly","Unable to confirm PR/CI state",["recheck","manual-followup","abandon"]);
-        this.casTransition(task.task_id,"ci_anomaly",{reason:"ci_observation_failed",detail:pr.detail},now);
-        this.lastCiCheck.delete(task.task_id);
-      }
-    } else {
-      this.db.run("UPDATE tasks SET ci_observation_failures=0,updated_at=? WHERE task_id=?",[now,task.task_id]);
-    }
+  private async pollSubmitted(task: Task, now: number): Promise<void> {
+    await pollSubmittedOp(this.reconcileCtx(), task, now);
   }
-  /**
-   * T2b/T10: 采集所有 active work 的 context facts 并写入 spool。
-   * collector 只写 NDJSON 文件；web server 的 ingest loop 读文件投影到 control DB。
-   * 本方法不直写 control DB（架构红线）。
-   */
   private collectContextFacts(): void {
-    try {
-      const rows = this.db.query(
-        "SELECT DISTINCT work_id FROM tasks WHERE work_id IS NOT NULL"
-      ).all() as { work_id: string }[];
-      for (const row of rows) {
-        collectAndSpool(
-          {
-            orchestratorDb: this.db,
-            work_id: row.work_id,
-            // §2.7: 注入根 problem_id，collector buildEvent 透传到 fact 事件。
-            // rootProblemId(work_id) 与 Core ensureRootProblem 建立的根 problem 行主键一致。
-            problem_id: rootProblemId(row.work_id),
-            actor: "orchestrator",
-            runtime_id: this.owner,
-          },
-          this.spool.dir,
-        );
-      }
-    } catch (error) {
-      console.error("context collect failed:", error);
-    }
+    collectContextFactsOp(this.db, this.spool.dir, this.owner);
   }
-
-  /**
-   * Fix 5: 读 control_works.contract.decision_owner（只读 control DB）。
-   * orchestrator 红线：不写 control DB，只读 contract。读失败返回 null（调用方 fail-closed 处理）。
-   */
   private readDecisionOwner(workId: string): string | null {
-    let control: Database | null = null;
-    try {
-      control = openAnswersDb(process.env.OVERLOAD_ANSWERS_PATH);
-      const row = control.query("SELECT contract FROM control_works WHERE work_id=?").get(workId) as { contract: string | null } | null;
-      if (!row?.contract) return null;
-      try {
-        const c = JSON.parse(row.contract) as { decision_owner?: string };
-        return typeof c.decision_owner === "string" && c.decision_owner ? c.decision_owner : null;
-      } catch { return null; }
-    } catch {
-      return null;
-    } finally {
-      control?.close();
-    }
+    return readDecisionOwnerOp(workId);
   }
 
   private deepLink(workId: string, taskId: string): string {

@@ -1,10 +1,9 @@
 import type { Database } from "bun:sqlite";
-import { getAttention, getWork, openControl } from "../control/store";
+import { getAttention, getTask, getWork, openControl, openStore } from "../control/store";
 import { getContextPackage } from "../control/context-assembler";
 import { fetchOnDemand } from "../control/on-demand-fetcher";
 import { getObjectVersion } from "../control/context-pool";
 import type { VisibilityLevel } from "../control/visibility-policy";
-import { getTask, openStore } from "../orchestrator/store";
 import { determineRecoveryOutcome } from "../orchestrator/recovery-context";
 import { ControlEventVerificationError, verifyControlOutboxEvent } from "../control/outbox";
 
@@ -97,7 +96,8 @@ function recoveryReview(url: URL, options: ContextRouteOptions): Response {
       || typeof kind !== "string" || !["context.pending", "context.recovery_jump", "context.recovery_package", "context.recovery_reconcile", "context.recovery_blocked"].includes(kind)) {
       return json({ error: "invalid", message: "not a context review item" }, { status: 400 });
     }
-    const tasks = openStore(options.orchestratorPath);
+    const sameStore = !options.orchestratorPath || options.orchestratorPath === options.controlPath;
+    const tasks = sameStore ? control : openStore(options.orchestratorPath);
     try {
       const task = getTask(tasks, taskId);
       if (!task || task.work_id !== item.work_id) return json({ error: "not_found", message: "Original task is unavailable; no new task was created." }, { status: 404 });
@@ -114,7 +114,7 @@ function recoveryReview(url: URL, options: ContextRouteOptions): Response {
           blocked_reason: task.blocked_reason, terminal_reason: task.terminal_reason },
         outcome, execution_authorized: false,
       });
-    } finally { tasks.close(); }
+    } finally { if (!sameStore) tasks.close(); }
   } finally { control.close(); }
 }
 /** Historical facts only: a missing retained snapshot is unavailable, never reconstructed from today's contract. */

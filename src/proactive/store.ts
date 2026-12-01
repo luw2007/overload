@@ -1,10 +1,31 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { syncProactiveWork, type Work, type WorkAuthority, type WorkOrigin } from "../control/store";
 import { openMailbox } from "../decision-bot/mailbox";
-import { ensurePersonalAgentSchema } from "../personal-agent/schema";
-import { MESSAGE_FILTER_SCHEMA, MessageFilterStore, matchesMessageFilter, messageContext } from "./message-filters";
+import { loadDomains, matchDomainForSignal } from "./domains";
+import { MessageFilterStore, matchesMessageFilter, messageContext } from "./message-filters";
+import {
+  canonicalJson,
+  defaultProactiveWorkContract,
+  ensureProactiveSchema,
+  payloadDigest,
+  PROACTIVE_SCHEMA,
+  required,
+  VALID_ACTION_KINDS,
+  verifyFrozenGoalFile,
+  workStateForTaskStatus,
+  writeFrozenGoalFile,
+  type ApprovalRow,
+  type CountRow,
+  type EventRow,
+  type ObservationRow,
+  type RunRow,
+  type SettingRow,
+  type TaskRow,
+  type ToolRow,
+} from "./store-schema";
 import {
   defaultProactiveControlPath,
   isRecord,
@@ -21,6 +42,8 @@ import {
   type ToolRecord,
 } from "./types";
 
+export { canonicalJson, ensureProactiveSchema, payloadDigest, PROACTIVE_SCHEMA };
+
 const now = () => new Date().toISOString();
 const json = (value: unknown) => JSON.stringify(value ?? null);
 const parse = <T>(value: unknown, fallback: T): T => {
@@ -30,214 +53,6 @@ const parse = <T>(value: unknown, fallback: T): T => {
     return fallback;
   }
 };
-
-export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const rec = value as Record<string, unknown>;
-  return `{${Object.keys(rec).sort().map(k => `${JSON.stringify(k)}:${canonicalJson(rec[k])}`).join(",")}}`;
-}
-
-export function payloadDigest(value: unknown): string {
-  return createHash("sha256").update(canonicalJson(value)).digest("hex");
-}
-
-function required(condition: unknown, message: string): asserts condition {
-  if (!condition) throw new Error(message);
-}
-
-interface TaskRow {
-  id: string;
-  title: string;
-  description: string;
-  category: string;
-  level: number;
-  priority: number;
-  status: TaskStatus;
-  source_ids: string;
-  parent_id: string | null;
-  dependencies: string;
-  created_at: string;
-  updated_at: string;
-  attempts: number;
-  next_run_at: string | null;
-  error: string | null;
-  artifact: string | null;
-  plan: string | null;
-  dedupe_key: string | null;
-}
-
-interface RunRow {
-  id: string;
-  task_id: string;
-  runtime: string;
-  status: string;
-  started_at: string;
-  ended_at: string | null;
-  attempt: number | null;
-  error: string | null;
-  usage: string | null;
-  workspace: string | null;
-  artifact: string | null;
-}
-
-interface ApprovalRow {
-  id: string;
-  task_id: string;
-  action: string;
-  digest: string;
-  status: Approval["status"];
-  created_at: string;
-  updated_at: string;
-  result: string | null;
-}
-
-interface ObservationRow {
-  id: string;
-  source: string;
-  external_id: string;
-  title: string;
-  body: string;
-  url: string | null;
-  occurred_at: string;
-  metadata: string;
-}
-
-interface ToolRow {
-  id: string;
-  run_id: string;
-  name: string;
-  input: string;
-  output: string;
-  status: string;
-  created_at: string;
-}
-
-interface EventRow {
-  id: string;
-  kind: string;
-  message: string;
-  entity_id: string | null;
-  data: string | null;
-  created_at: string;
-}
-
-interface SettingRow {
-  value: string;
-}
-
-interface CountRow {
-  n: number;
-}
-
-const VALID_ACTION_KINDS = new Set([
-  "deliver_local",
-  "lark_message",
-  "lark_task",
-  "github_comment",
-  "github_pull_request",
-]);
-
-export const PROACTIVE_SCHEMA = `
-  ${MESSAGE_FILTER_SCHEMA}
-  CREATE TABLE IF NOT EXISTS proactive_observations(
-    id TEXT PRIMARY KEY,
-    source TEXT NOT NULL,
-    external_id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    body TEXT NOT NULL,
-    url TEXT,
-    occurred_at TEXT NOT NULL,
-    metadata TEXT NOT NULL,
-    fingerprint TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    UNIQUE(source, external_id, fingerprint)
-  );
-  CREATE TABLE IF NOT EXISTS proactive_source_health(
-    source TEXT PRIMARY KEY,
-    status TEXT NOT NULL,
-    last_success_at TEXT,
-    error TEXT,
-    coverage TEXT,
-    details TEXT,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS proactive_settings(
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS proactive_tasks(
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    description TEXT NOT NULL,
-    category TEXT NOT NULL,
-    level INTEGER NOT NULL,
-    priority INTEGER NOT NULL,
-    status TEXT NOT NULL,
-    source_ids TEXT NOT NULL,
-    parent_id TEXT,
-    dependencies TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_run_at TEXT,
-    error TEXT,
-    artifact TEXT,
-    plan TEXT,
-    dedupe_key TEXT UNIQUE
-  );
-  CREATE TABLE IF NOT EXISTS proactive_runs(
-    id TEXT PRIMARY KEY,
-    task_id TEXT NOT NULL REFERENCES proactive_tasks(id),
-    runtime TEXT NOT NULL,
-    status TEXT NOT NULL,
-    started_at TEXT NOT NULL,
-    ended_at TEXT,
-    attempt INTEGER,
-    error TEXT,
-    usage TEXT,
-    workspace TEXT,
-    artifact TEXT
-  );
-  CREATE TABLE IF NOT EXISTS proactive_tools(
-    id TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL REFERENCES proactive_runs(id),
-    name TEXT NOT NULL,
-    input TEXT NOT NULL,
-    output TEXT NOT NULL,
-    status TEXT NOT NULL,
-    created_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS proactive_approvals(
-    id TEXT PRIMARY KEY,
-    task_id TEXT NOT NULL REFERENCES proactive_tasks(id),
-    action TEXT NOT NULL,
-    digest TEXT NOT NULL,
-    status TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    result TEXT
-  );
-  CREATE TABLE IF NOT EXISTS proactive_events(
-    id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    message TEXT NOT NULL,
-    entity_id TEXT,
-    data TEXT,
-    created_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS proactive_tasks_claim_idx ON proactive_tasks(status, next_run_at, priority, created_at);
-  CREATE INDEX IF NOT EXISTS proactive_runs_task_idx ON proactive_runs(task_id);
-  CREATE INDEX IF NOT EXISTS proactive_approvals_status_idx ON proactive_approvals(status, created_at DESC);
-  CREATE INDEX IF NOT EXISTS proactive_events_created_idx ON proactive_events(created_at);
-`;
-
-export function ensureProactiveSchema(db: Database): void {
-  db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
-  db.exec(PROACTIVE_SCHEMA);
-  ensurePersonalAgentSchema(db);
-}
 
 export interface ProactiveStoreOptions {
   /** Share an already-open Control/Mailbox Database handle without taking close ownership. */
@@ -309,6 +124,11 @@ export class ProactiveStore {
       artifact: row.artifact ?? undefined,
       plan: row.plan ? parse<PlanNode[]>(row.plan, []) : undefined,
       dedupeKey: row.dedupe_key ?? undefined,
+      authority: (row.authority as WorkAuthority | null | undefined) ?? undefined,
+      origin: row.origin_json ? parse<WorkOrigin | undefined>(row.origin_json, undefined) : undefined,
+      workspaceKey: row.workspace_key ?? undefined,
+      cwd: row.cwd ?? undefined,
+      goalDigest: row.goal_digest ?? undefined,
     };
   }
 
@@ -453,9 +273,45 @@ export class ProactiveStore {
       }
       const id = input.id ?? randomUUID();
       const time = now();
+      const sourceIds = input.sourceIds ?? [];
+      const observations = sourceIds.map(sid => this.getObservation(sid)).filter((o): o is Observation => Boolean(o));
+      const domains = loadDomains(this.stateDir);
+      const matchedDomain =
+        (input.workspaceKey ? domains.find(d => d.id === input.workspaceKey) : undefined)
+        ?? matchDomainForSignal(
+          {
+            source: observations[0]?.source ?? input.category ?? "proactive",
+            title: input.title,
+            summary: input.description,
+          },
+          domains,
+        );
+      const workspaceKey = input.workspaceKey ?? matchedDomain?.id;
+      const cwd = input.cwd ?? matchedDomain?.cwd ?? this.stateDir;
+      const authority: WorkAuthority =
+        input.authority ?? (sourceIds.length > 0 && input.status !== "running" ? "clue" : "owner_instruction");
+      const verbatimFromObs = observations
+        .map(o => `[${o.source}:${o.externalId}] ${o.title}\n${o.body}`)
+        .join("\n---\n")
+        .trim();
+      const origin: WorkOrigin = input.origin ?? {
+        source_kind: observations[0]?.source ?? input.category ?? "proactive",
+        source_ids: sourceIds,
+        verbatim_text: verbatimFromObs || `${input.title}\n${input.description}`,
+        ...(workspaceKey ? { workspace_key: workspaceKey } : {}),
+        ...(cwd ? { cwd } : {}),
+      };
+      const status = input.status ?? "ready";
+      const goalDigest = writeFrozenGoalFile(this.stateDir, id, input.title, input.description, authority, origin);
       try {
         this.db
-          .query("INSERT INTO proactive_tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+          .query(
+            `INSERT INTO proactive_tasks(
+              id,title,description,category,level,priority,status,source_ids,parent_id,dependencies,
+              created_at,updated_at,attempts,next_run_at,error,artifact,plan,dedupe_key,
+              authority,origin_json,workspace_key,cwd,goal_digest
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          )
           .run(
             id,
             input.title,
@@ -463,8 +319,8 @@ export class ProactiveStore {
             input.category ?? "general",
             level,
             priority,
-            input.status ?? "ready",
-            json(input.sourceIds ?? []),
+            status,
+            json(sourceIds),
             input.parentId ?? null,
             json(dependencies),
             time,
@@ -475,6 +331,11 @@ export class ProactiveStore {
             input.artifact ?? null,
             input.plan ? json(input.plan) : null,
             input.dedupeKey ?? null,
+            authority,
+            json(origin),
+            workspaceKey ?? null,
+            cwd ?? null,
+            goalDigest,
           );
       } catch (e) {
         if (input.dedupeKey && String(e).includes("UNIQUE")) {
@@ -484,6 +345,22 @@ export class ProactiveStore {
         }
         throw e;
       }
+      syncProactiveWork(this.db, {
+        work_id: id,
+        title: input.title,
+        source: "proactive",
+        source_id: `proactive:task:${id}`,
+        state: workStateForTaskStatus(status),
+        parent_work_id: input.parentId ?? null,
+        authority,
+        origin,
+        priority,
+        dedupe_key: input.dedupeKey ?? null,
+        attempt_count: 0,
+        next_run_at: input.nextRunAt ? Date.parse(input.nextRunAt) || null : null,
+        goal_digest: goalDigest,
+        contract: defaultProactiveWorkContract(input.title, cwd),
+      });
       return this.getTask(id)!;
     });
   }
@@ -516,7 +393,13 @@ export class ProactiveStore {
         artifact: "artifact",
         plan: "plan",
         dedupeKey: "dedupe_key",
+        authority: "authority",
+        workspaceKey: "workspace_key",
+        cwd: "cwd",
       };
+      if (patch.status === "done") {
+        verifyFrozenGoalFile(this.stateDir, id, old.goalDigest);
+      }
       const entries = Object.entries(patch).filter(([key]) => key in allowed);
       if (patch.level !== undefined) required(Number.isInteger(patch.level) && patch.level >= 1 && patch.level <= 5, "level must be 1..5");
       if (patch.priority !== undefined) required(Number.isInteger(patch.priority) && patch.priority >= 1 && priorityOk(patch.priority), "priority must be 1..5");
@@ -530,7 +413,23 @@ export class ProactiveStore {
       );
       const sql = entries.map(([key]) => `${allowed[key]}=?`).concat("updated_at=?").join(",");
       this.db.query(`UPDATE proactive_tasks SET ${sql} WHERE id=?`).run(...values, now(), id);
-      return this.getTask(id)!;
+      const updated = this.getTask(id)!;
+      syncProactiveWork(this.db, {
+        work_id: id,
+        title: updated.title,
+        source: "proactive",
+        source_id: `proactive:task:${id}`,
+        state: workStateForTaskStatus(updated.status),
+        parent_work_id: updated.parentId ?? null,
+        authority: updated.authority ?? "owner_instruction",
+        origin: updated.origin ?? null,
+        priority: updated.priority,
+        dedupe_key: updated.dedupeKey ?? null,
+        attempt_count: updated.attempts,
+        next_run_at: updated.nextRunAt ? Date.parse(updated.nextRunAt) || null : null,
+        goal_digest: updated.goalDigest ?? null,
+      });
+      return updated;
     });
   }
 
@@ -542,7 +441,24 @@ export class ProactiveStore {
           "UPDATE proactive_tasks SET status='running',attempts=attempts+1,updated_at=? WHERE id=? AND status IN ('ready','retry_wait') AND (next_run_at IS NULL OR next_run_at<=?) AND NOT EXISTS (SELECT 1 FROM json_each(proactive_tasks.dependencies) d LEFT JOIN proactive_tasks dep ON dep.id=d.value WHERE dep.status!='done') RETURNING *",
         )
         .get(time, id, time);
-      return row ? this.mapTask(row) : undefined;
+      if (!row) return undefined;
+      const mapped = this.mapTask(row);
+      syncProactiveWork(this.db, {
+        work_id: mapped.id,
+        title: mapped.title,
+        source: "proactive",
+        source_id: `proactive:task:${mapped.id}`,
+        state: "active",
+        parent_work_id: mapped.parentId ?? null,
+        authority: mapped.authority ?? "owner_instruction",
+        origin: mapped.origin ?? null,
+        priority: mapped.priority,
+        dedupe_key: mapped.dedupeKey ?? null,
+        attempt_count: mapped.attempts,
+        next_run_at: null,
+        goal_digest: mapped.goalDigest ?? null,
+      });
+      return mapped;
     });
   }
 
@@ -736,25 +652,21 @@ export class ProactiveStore {
   }
 
   getContext(): unknown {
-    return this.getSetting("context") ?? { preferences: [], observations: [] };
+    // D7(A): `proactive_settings('context')` is retired; migrate/purge any legacy row on read.
+    const legacy = this.getSetting("context");
+    if (legacy !== undefined) {
+      this.atomic(() => {
+        this.db.query("DELETE FROM proactive_settings WHERE key='context'").run();
+      });
+      return isRecord(legacy) ? legacy : { preferences: [], observations: [] };
+    }
+    return { preferences: [], observations: [] };
   }
 
-  saveContext(value: unknown, source: "inferred" | "user" = "inferred"): void {
+  saveContext(_value: unknown, _source: "inferred" | "user" = "inferred"): void {
+    // D7(A): Retired dual-track KV context store; ensure no residual `proactive_settings('context')` row remains.
     this.atomic(() => {
-      if (source === "user") {
-        required(isRecord(value), "context must be an object");
-        this.setSetting("context", value);
-        return;
-      }
-      const previous = this.getContext();
-      const prior = isRecord(previous) ? previous : {};
-      const incoming = isRecord(value) ? value : {};
-      const oldPreferences = Array.isArray(prior.preferences) ? prior.preferences : [];
-      const confirmed = oldPreferences.filter(p => isRecord(p) && p.confirmed === true);
-      const incomingPreferences = Array.isArray(incoming.preferences)
-        ? incoming.preferences.filter(p => !(isRecord(p) && p.confirmed === true))
-        : [];
-      this.setSetting("context", { ...prior, ...incoming, preferences: [...confirmed, ...incomingPreferences] });
+      this.db.query("DELETE FROM proactive_settings WHERE key='context'").run();
     });
   }
 

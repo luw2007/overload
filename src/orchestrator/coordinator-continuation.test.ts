@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {createWork,getWork} from '../control/store';
 import {openMailbox} from '../decision-bot/mailbox';
 import {Coordinator} from './coordinator';
-import {getTask,openStore} from './store';
+import {getTask,openStore} from '../control/store';
 
 function fixture(retryLimit=1){
  const root=mkdtempSync(join(tmpdir(),'coordinator-continuation-'));

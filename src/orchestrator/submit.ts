@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { CommandExecutor } from "./worktree";
-import type { Task } from "./store";
+import type { Task } from "../control/store";
 
 type Step = {
   command: string;

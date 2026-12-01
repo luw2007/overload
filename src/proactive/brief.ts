@@ -1,7 +1,9 @@
+import * as Lark from "@larksuiteoapi/node-sdk";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { recordOutboundMessage } from "../adapters/store";
 import {
   collectHighSignal,
   filterCollectedMessages,
@@ -11,6 +13,8 @@ import {
   type SignalItem,
 } from "./collect";
 import { canBlockChat, messageContext } from "./message-filters";
+import { ProactiveCardStore } from "./card-state";
+import { findInvestDomain, loadDomains, matchDomainForSignal, type DomainConfig } from "./domains";
 import { ProactiveStore } from "./store";
 import { defaultProactiveStateDir, loadProactiveConfig } from "./types";
 
@@ -20,19 +24,22 @@ const APP_FILE = join(OVERLOAD_DIR, "feishu-app.json");
 const AUTH_FILE = join(OVERLOAD_DIR, "feishu-auth.json");
 const LEGACY_STATE_FILE = join(OVERLOAD_DIR, "proactive-state.json");
 const PI_BIN = existsSync("/opt/homebrew/bin/pi") ? "/opt/homebrew/bin/pi" : "pi";
-const INVEST_REPO = "/Users/example/plugins/invest";
-const INVEST_CONFIG_PATH = join(homedir(), ".local", "share", "invest-tools", "signals.json");
-const INVEST_PYTHON =
-  [join(INVEST_REPO, ".venv", "bin", "python"), "/opt/homebrew/bin/python3", "/usr/local/bin/python3"].find(p => existsSync(p))
-  ?? "python3";
+const DEFAULT_INVEST_CONFIG_PATH = join(homedir(), ".local", "share", "invest-tools", "signals.json");
 
 const NOTIFY_STATE_SETTING_KEY = "pulse:notify_state";
 
-export async function runInvestSignalScan(dryRun: boolean): Promise<void> {
-  if (!existsSync(INVEST_REPO) || !existsSync(INVEST_CONFIG_PATH)) return;
-  const argv = [INVEST_PYTHON, "-m", "invest_tools.signals", "scan"];
+export async function runInvestSignalScan(dryRun: boolean, stateDir = OVERLOAD_DIR): Promise<void> {
+  const investDomain = findInvestDomain(loadDomains(stateDir));
+  const investRepo = investDomain?.cwd;
+  const configPath = investDomain?.investSignalsConfig ?? DEFAULT_INVEST_CONFIG_PATH;
+  if (!investRepo || !existsSync(investRepo) || !existsSync(configPath)) return;
+  const pythonBin =
+    investDomain?.pythonBin
+    ?? [join(investRepo, ".venv", "bin", "python"), "/opt/homebrew/bin/python3", "/usr/local/bin/python3"].find(p => existsSync(p))
+    ?? "python3";
+  const argv = [pythonBin, "-m", "invest_tools.signals", "scan"];
   if (dryRun) argv.push("--dry-run");
-  const proc = Bun.spawn(argv, { cwd: INVEST_REPO, stdout: "ignore", stderr: "ignore", env: { ...process.env, PYTHONUTF8: "1" } });
+  const proc = Bun.spawn(argv, { cwd: investRepo, stdout: "ignore", stderr: "ignore", env: { ...process.env, PYTHONUTF8: "1" } });
   const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 20_000);
   try {
     await proc.exited;
@@ -56,6 +63,9 @@ export interface BriefCardItem {
   actionPrompt: string;
   ignoreRule: string;
   sourceId?: string;
+  source?: string;
+  domainId?: string;
+  cwd?: string;
   messageObservation?: { id: string; canBlockChat: boolean };
 }
 
@@ -135,38 +145,41 @@ function readFeishuTarget(): { appId: string; appSecret: string; chatId: string 
   return { appId: app.app_id, appSecret: app.app_secret, chatId: owner.chatId };
 }
 
-export async function sendFeishuInteractiveCard(card: Record<string, unknown>): Promise<string> {
+export async function sendFeishuInteractiveCard(
+  card: Record<string, unknown>,
+  ledger?: { store: ProactiveStore; cardKind: "brief" | "watch" },
+): Promise<string> {
   const { appId, appSecret, chatId } = readFeishuTarget();
-  const tokenRes = await fetch("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
-  });
-  const tokenData = await tokenRes.json() as { code: number; tenant_access_token?: string; msg?: string };
-  if (tokenData.code !== 0 || !tokenData.tenant_access_token) {
-    throw new Error(`Feishu token failed: ${tokenData.msg ?? tokenData.code}`);
-  }
-  const msgRes = await fetch("https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${tokenData.tenant_access_token}`,
-    },
-    body: JSON.stringify({
+  const client = new Lark.Client({ appId, appSecret });
+  const msgRes = await client.im.v1.message.create({
+    params: { receive_id_type: "chat_id" },
+    data: {
       receive_id: chatId,
       msg_type: "interactive",
       content: JSON.stringify(card),
       uuid: randomUUID(),
-    }),
+    },
   });
-  const msgData = await msgRes.json() as { code: number; msg?: string; data?: { message_id?: string } };
-  if (msgData.code !== 0 || !msgData.data?.message_id) {
-    throw new Error(`Feishu send failed: ${msgData.msg ?? msgData.code}`);
+  if (typeof msgRes?.code === "number" && msgRes.code !== 0) {
+    throw new Error(`Feishu send failed: ${msgRes.msg ?? msgRes.code}`);
   }
-  return msgData.data.message_id;
+  const messageId = msgRes?.data?.message_id;
+  if (!messageId) {
+    throw new Error("Feishu send failed: missing message_id");
+  }
+  if (ledger) {
+    recordOutboundMessage(ledger.store.database, {
+      messageId,
+      chatId,
+      rootMessageId: messageId,
+      cardKind: ledger.cardKind,
+      identityMode: "bot",
+    });
+  }
+  return messageId;
 }
 
-function messageFilterColumn(item: BriefCardItem, kind: "chat" | "similar"): Record<string, unknown> {
+function messageFilterColumn(item: BriefCardItem, kind: "chat" | "similar", cardItemId: string): Record<string, unknown> {
   return {
     tag: "column", width: "auto", elements: [{
       tag: "button", type: "default", size: "small",
@@ -175,18 +188,32 @@ function messageFilterColumn(item: BriefCardItem, kind: "chat" | "similar"): Rec
         title: { tag: "plain_text", content: kind === "chat" ? "屏蔽此群所有后续消息？" : "屏蔽各群中的相似内容？" },
         text: { tag: "plain_text", content: kind === "chat" ? "包括高优消息；历史保留，可在 Pulse 设置解除。" : "按原消息模板匹配，允许时间、编号变化；新增紧急风险标记不屏蔽。可在 Pulse 设置解除。" },
       },
-      value: { kind: "proactive_action", actionType: "filter_messages", filterKind: kind, observationId: item.messageObservation!.id },
+      value: { kind: "proactive_action", actionType: "filter_messages", filterKind: kind, observationId: item.messageObservation!.id, cardItemId },
     }],
   };
 }
 
 function attachMessageEvidence(brief: StructuredBrief, signals: CollectedSignals, store: ProactiveStore): StructuredBrief {
-  return { ...brief, items: brief.items.map(item => {
-    const signal = signals.items.find(signal => signal.id === item.sourceId && signal.source === "messages");
-    const observation = signal ? store.getObservationByExternalId("messages", signal.id) : undefined;
-    const message = observation && messageContext(observation);
-    return { ...item, messageObservation: observation && message ? { id: observation.id, canBlockChat: canBlockChat(message) } : undefined };
-  }) };
+  const domains = loadDomains(store.stateDir);
+  return {
+    ...brief,
+    items: brief.items.map(item => {
+      const signal = signals.items.find(s => s.id === item.sourceId);
+      const matchedDomain =
+        signal
+          ? matchDomainForSignal(signal, domains)
+          : matchDomainForSignal({ source: item.source ?? "all", title: item.title, summary: item.fact }, domains);
+      const observation = signal?.source === "messages" ? store.getObservationByExternalId("messages", signal.id) : undefined;
+      const message = observation && messageContext(observation);
+      return {
+        ...item,
+        source: item.source ?? signal?.source,
+        domainId: item.domainId ?? signal?.domainId ?? matchedDomain?.id,
+        cwd: item.cwd ?? matchedDomain?.cwd,
+        messageObservation: observation && message ? { id: observation.id, canBlockChat: canBlockChat(message) } : undefined,
+      };
+    }),
+  };
 }
 
 export function buildInteractiveBriefCard(
@@ -201,6 +228,7 @@ export function buildInteractiveBriefCard(
   }
   for (let i = 0; i < brief.items.length; i++) {
     const item = brief.items[i]!;
+    const cardItemId = randomUUID();
     elements.push({ tag: "hr" });
     elements.push({
       tag: "markdown",
@@ -223,14 +251,19 @@ export function buildInteractiveBriefCard(
               value: {
                 kind: "proactive_action",
                 actionType: "dispatch",
+                cardItemId,
                 label: item.title.slice(0, 60),
                 prompt: item.actionPrompt.slice(0, 500),
+                ...(item.sourceId ? { sourceId: item.sourceId } : {}),
+                ...(item.source ? { source: item.source } : {}),
+                ...(item.domainId ? { domainId: item.domainId } : {}),
+                ...(item.cwd ? { cwd: item.cwd } : {}),
               },
             },
           ],
         },
         ...(item.messageObservation
-          ? [messageFilterColumn(item, "similar"), ...(item.messageObservation.canBlockChat ? [messageFilterColumn(item, "chat")] : [])]
+          ? [messageFilterColumn(item, "similar", cardItemId), ...(item.messageObservation.canBlockChat ? [messageFilterColumn(item, "chat", cardItemId)] : [])]
           : [{
           tag: "column",
           width: "auto",
@@ -243,8 +276,10 @@ export function buildInteractiveBriefCard(
               value: {
                 kind: "proactive_action",
                 actionType: "ignore",
+                cardItemId,
                 label: item.title.slice(0, 60),
                 ignoreRule: item.ignoreRule.slice(0, 120),
+                ...(item.source ? { source: item.source } : {}),
               },
             },
           ],
@@ -262,11 +297,11 @@ export function buildInteractiveBriefCard(
   elements.push({ tag: "hr" });
   elements.push({
     tag: "markdown",
-    content: `<font color='grey'>感知源：${sourceLine}\n点击上方按钮即可直接派发 Agent 在本话题执行，或直接回复补充指令。</font>`,
+    content: `<font color='grey'>感知源：${sourceLine}\n点击上方按钮将为该事项开启独立专属话题推进，互不串线。</font>`,
   });
   return {
     schema: "2.0",
-    config: { wide_screen_mode: true },
+    config: { wide_screen_mode: true, update_multi: true },
     header: {
       title: { tag: "plain_text", content: title },
       template,
@@ -286,7 +321,7 @@ async function synthesizeWithPi(prompt: string, model?: string): Promise<string>
     stderr: "pipe",
     env: {
       ...process.env,
-      PATH: "/Users/example/.local/bin:/opt/homebrew/bin:/Users/example/.bun/bin:/usr/local/bin:/usr/bin:/bin",
+      PATH: [join(homedir(), ".local", "bin"), "/opt/homebrew/bin", join(homedir(), ".bun", "bin"), process.env.PATH || "/usr/local/bin:/usr/bin:/bin"].join(":"),
     },
   });
   const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 90_000);
@@ -328,25 +363,31 @@ function parseStructuredBrief(raw: string): StructuredBrief {
   };
 }
 
-function buildFallbackBrief(signals: CollectedSignals): StructuredBrief {
+function buildFallbackBrief(signals: CollectedSignals, domains: DomainConfig[] = []): StructuredBrief {
   const top = signals.items.slice(0, 4);
+  const investDomain = findInvestDomain(domains);
   return {
-    overview: `共采集 ${signals.items.length} 条高信噪比信号（含 Overload 实时状态、投研内核与外部渠道）。`,
+    overview: `共采集 ${signals.items.length} 条高信噪比信号（含 Overload 实时状态、领域工作区与外部渠道）。`,
     items: top.map(it => {
       const isInvest = it.source === "invest";
+      const matched = matchDomainForSignal(it, domains) ?? (isInvest ? investDomain : undefined);
+      const workspaceHint = matched?.cwd ? `在工作区 ${matched.cwd} ` : "";
       return {
         category: it.source === "overload" ? "Overload" : isInvest ? "投研动态" : it.source,
         title: it.title.slice(0, 60),
         fact: it.summary.slice(0, 150),
         suggestion: isInvest
-          ? "可点击下方按钮在 /Users/example/plugins/invest 按只读契约展开报告、核对草稿或深入分析。"
-          : "可点击下方按钮由本地 Agent 深入核查并给出具体处理方案。",
+          ? `可点击下方按钮${workspaceHint}按只读契约展开报告、核对草稿或深入分析。`
+          : `可点击下方按钮由本地 Agent ${workspaceHint}深入核查并给出具体处理方案。`,
         actionLabel: isInvest ? "投研核查" : "展开排查",
         actionPrompt: isInvest
-          ? `请在 /Users/example/plugins/invest 目录按 AGENTS.md 契约只读核查以下投研事项（不自动下单、不静默确认账户）：\n标题：${it.title}\n摘要：${it.summary}`
-          : `请帮我深入核查并推进以下事项：\n标题：${it.title}\n来源：${it.source}\n摘要：${it.summary}`,
+          ? `请${workspaceHint}按 AGENTS.md 契约只读核查以下投研事项（不自动下单、不静默确认账户）：\n标题：${it.title}\n摘要：${it.summary}`
+          : `请帮我${workspaceHint}深入核查并推进以下事项：\n标题：${it.title}\n来源：${it.source}\n摘要：${it.summary}`,
         ignoreRule: `忽略来自 ${it.source} 的类似通知：${it.title.slice(0, 40)}`,
         sourceId: it.id,
+        source: it.source,
+        domainId: matched?.id,
+        cwd: matched?.cwd,
       };
     }),
     agenda: [],
@@ -388,8 +429,10 @@ export async function runDailyBrief(
       .map(s => `${s.source}:${s.ok ? s.count : "ERR"}${s.filteredOut ? `(已滤${s.filteredOut})` : ""}`)
       .join(" · ");
 
+    const domains = loadDomains(cfg.stateDir, cfg.sources.repositories);
+    const domainNames = domains.map(d => d.name).join("/") || "核心仓库";
     const prompt = [
-      "你是负责人的个人超级智能 Overload。请结合系统提示词里的个人画像，以及下面融合了 **Overload 自身实时状态（未决请求、本机/devbox Agent 活跃/停滞会话、采集异常）** 与 **外部渠道（飞书消息/邮件/任务/日程/Git）** 的高信噪比数据，输出一个严格 JSON 对象（不要输出任何解释文字或 markdown 代码块）：",
+      "你是当前操作员的个人注意力与执行中枢 Overload。请结合系统提示词里的个人画像，以及下面融合了 **Overload 自身实时状态（未决请求、本机/devbox Agent 活跃/停滞会话、采集异常）** 与 **外部渠道（飞书消息/邮件/任务/日程/Git）** 的高信噪比数据，输出一个严格 JSON 对象（不要输出任何解释文字或 markdown 代码块）：",
       "",
       "JSON Schema：",
       '{',
@@ -402,7 +445,7 @@ export async function runDailyBrief(
       '      "suggestion": "一句话建议动作（<=50字）",',
       '      "actionLabel": "按钮短文案（4~6字，如：检查会话、排查根因、起草回复、查看待办）",',
       '      "actionPrompt": "点击按钮后发给本地 Overload Pi Agent 执行的清晰指令（<=200字，带上具体 session_id/仓库/任务背景，要求先核查再给方案或执行）",',
-      '      "ignoreRule": "点击忽略后写入 USER_PROFILE.md 的一句话规则（<=50字）",',
+      '      "ignoreRule": "点击忽略后写入结构化分诊规则表 signal_triage_rules 的关键词规则（<=50字）",',
       '      "sourceId": "对应信号的完整 id，必须原样使用；不要编造（用于定位原消息与屏蔽规则）"',
       '    }',
       '  ],',
@@ -410,7 +453,7 @@ export async function runDailyBrief(
       '}',
       "",
       "筛选原则：",
-      "1. 优先覆盖 **Overload 内部高价值信号**（未决待决策请求、本机/devbox 正在运行或停滞的编码会话、未关闭异常通道），其次覆盖与核心项目（Koda/project-repo/Overload/告警/明确指派任务）强相关的外部信号，以及 **投研内核（invest）** 的异常运行、盘后复盘结论、待核对截图或就绪草案（投研类至多占 1~2 条，严禁编造价格或给出自动下单建议）。",
+      `1. 优先覆盖 **Overload 内部高价值信号**（未决待决策请求、本机/devbox 正在运行或停滞的编码会话、未关闭异常通道），其次覆盖与已声明领域（${domainNames}/告警/明确指派任务）强相关的外部信号，以及 **投研内核（invest）** 的异常运行、盘后复盘结论、待核对截图或就绪草案（投研类至多占 1~2 条，严禁编造价格或给出自动下单建议）。`,
       "2. 精选 **3~5 条**最具行动价值的事项，彻底丢弃闲聊与无关群消息。",
       "",
       `采集概览：${sourceLine}`,
@@ -419,12 +462,21 @@ export async function runDailyBrief(
     ].join("\n");
 
     let brief: StructuredBrief;
-    try {
-      const raw = await synthesize(prompt, cfg.briefModel);
-      brief = parseStructuredBrief(raw);
-      if (!brief.items.length) brief = buildFallbackBrief(signals);
-    } catch {
-      brief = buildFallbackBrief(signals);
+    if (signals.items.length === 0) {
+      // D8(A): Zero-LLM short-circuit when all sources have 0 actionable items.
+      brief = {
+        overview: "当前无新增待处理高信噪比信号。",
+        items: [],
+        agenda: [],
+      };
+    } else {
+      try {
+        const raw = await synthesize(prompt, cfg.briefModel);
+        brief = parseStructuredBrief(raw);
+        if (!brief.items.length) brief = buildFallbackBrief(signals, domains);
+      } catch {
+        brief = buildFallbackBrief(signals, domains);
+      }
     }
 
     brief = attachMessageEvidence(brief, signals, store);
@@ -435,7 +487,19 @@ export async function runDailyBrief(
     if (options?.dryRun) {
       return { brief, signals };
     }
-    const messageId = await send(card);
+    const messageId = options?.sendCard
+      ? await send(card)
+      : await sendFeishuInteractiveCard(card, { store, cardKind: "brief" });
+    if (options?.sendCard && messageId) {
+      recordOutboundMessage(store.database, {
+        messageId,
+        chatId: "custom-sender",
+        rootMessageId: messageId,
+        cardKind: "brief",
+        identityMode: "bot",
+      });
+    }
+    new ProactiveCardStore(store.database).register(messageId, card);
     const allowLegacy = cfg.stateDir === defaultProactiveStateDir();
     const state = loadPulseNotifyState(store, allowLegacy);
     state.lastBriefAt = now.toISOString();
@@ -471,7 +535,7 @@ export async function runWatch(
   }
   if (!options?.skipInvestScan) {
     try {
-      await runInvestSignalScan(Boolean(options?.dryRun));
+      await runInvestSignalScan(Boolean(options?.dryRun), cfg.stateDir);
     } catch {}
   }
   const ownsStore = !options?.store;
@@ -493,23 +557,30 @@ export async function runWatch(
     if (!freshUrgent.length) {
       return { pushed: false, count: 0, reason: "no_new_urgent_signals", signals };
     }
+    const domains = loadDomains(cfg.stateDir, cfg.sources.repositories);
+    const investDomain = findInvestDomain(domains);
     const brief = attachMessageEvidence({
       overview: `检测到 ${freshUrgent.length} 条新的外部高优先信号，可一键交给 Agent 接手处理：`,
       items: freshUrgent.slice(0, 4).map(it => {
         const isInvest = it.source === "invest";
+        const matched = matchDomainForSignal(it, domains) ?? (isInvest ? investDomain : undefined);
+        const workspaceHint = matched?.cwd ? `在工作区 ${matched.cwd} ` : "";
         return {
           category: isInvest ? "投研动态" : it.source,
           title: it.title.slice(0, 50),
           fact: it.summary.slice(0, 140),
           suggestion: isInvest
-            ? "建议立即由 Agent 在 /Users/example/plugins/invest 按只读契约核查报告与阻塞项。"
-            : "建议立即由 Agent 核查上下文并给出可执行方案。",
+            ? `建议立即由 Agent ${workspaceHint}按只读契约核查报告与阻塞项。`
+            : `建议立即由 Agent ${workspaceHint}核查上下文并给出可执行方案。`,
           actionLabel: isInvest ? "查看投研" : "立即接手",
           actionPrompt: isInvest
-            ? `请在 /Users/example/plugins/invest 按 AGENTS.md 契约核查这条投研强信号（严禁自动下单或未经确认入库）：\n标题：${it.title}\n详情：${it.summary}`
-            : `请立即接手处理这条高优先信号：\n标题：${it.title}\n来源：${it.source}\n详情：${it.summary}`,
+            ? `请${workspaceHint}按 AGENTS.md 契约核查这条投研强信号（严禁自动下单或未经确认入库）：\n标题：${it.title}\n详情：${it.summary}`
+            : `请${workspaceHint}立即接手处理这条高优先信号：\n标题：${it.title}\n来源：${it.source}\n详情：${it.summary}`,
           ignoreRule: `忽略来自 ${it.source} 的类似提醒：${it.title.slice(0, 40)}`,
           sourceId: it.id,
+          source: it.source,
+          domainId: matched?.id,
+          cwd: matched?.cwd,
         };
       }),
     }, signals, store);
@@ -519,7 +590,19 @@ export async function runWatch(
     if (options?.dryRun) {
       return { pushed: false, count: freshUrgent.length, reason: "dry_run", signals };
     }
-    const messageId = await send(card);
+    const messageId = options?.sendCard
+      ? await send(card)
+      : await sendFeishuInteractiveCard(card, { store, cardKind: "watch" });
+    if (options?.sendCard && messageId) {
+      recordOutboundMessage(store.database, {
+        messageId,
+        chatId: "custom-sender",
+        rootMessageId: messageId,
+        cardKind: "watch",
+        identityMode: "bot",
+      });
+    }
+    new ProactiveCardStore(store.database).register(messageId, card);
     const nowIso = now.toISOString();
     for (const it of freshUrgent) state.notifiedIds[it.id] = nowIso;
     savePulseNotifyState(store, state, now.getTime());

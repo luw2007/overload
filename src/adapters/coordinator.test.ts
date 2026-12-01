@@ -3,7 +3,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {openMailbox} from '../decision-bot/mailbox';
-import {openStore} from '../orchestrator/store';
+import {openStore} from '../control/store';
 import {createWork} from '../control/store';
 import {ensureAdapterSchema,acceptMessage} from './store';
 import type {Conversation} from './store';

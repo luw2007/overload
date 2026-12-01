@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process"; import { mkdtempSync, rmSync, writeFileSync } from "node:fs"; import { tmpdir } from "node:os"; import { join } from "node:path";
-import { runCli } from "./cli"; import { addTask, claim, openStore } from "./store"; import { createWork, openControl } from "../control/store";
+import { runCli } from "./cli"; import { addTask, claim, openStore } from "../control/store"; import { createWork, openControl } from "../control/store";
 const dirs:string[]=[];afterEach(()=>{delete process.env.OVERLOAD_ORCHESTRATOR_PATH;delete process.env.OVERLOAD_ANSWERS_PATH;dirs.splice(0).forEach(d=>rmSync(d,{recursive:true,force:true}));});
 function git(repo:string,...args:string[]):string{return execFileSync("git",["-C",repo,...args],{encoding:"utf8"}).trim();}
 function repo(){const d=mkdtempSync(join(tmpdir(),"cli-repo-"));dirs.push(d);git(d,"init","-q");git(d,"config","user.email","a@a.com");git(d,"config","user.name","a");writeFileSync(join(d,"f"),"one");git(d,"add","f");git(d,"commit","-q","-m","one");return d;}

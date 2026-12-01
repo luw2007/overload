@@ -26,6 +26,17 @@ export type Contract = {
   decision_owner: string;
 };
 
+export type WorkAuthority = "clue" | "owner_instruction" | "approved_proposal";
+
+export type WorkOrigin = {
+  source_kind: string;
+  source_ids: string[];
+  verbatim_text: string;
+  workspace_key?: string;
+  cwd?: string;
+  created_by?: string;
+};
+
 export type Work = {
   work_id: string;
   title: string;
@@ -34,6 +45,14 @@ export type Work = {
   state: "candidate" | "active" | "stopped" | "completed";
   revision: number;
   contract: Contract | null;
+  parent_work_id?: string | null;
+  authority?: WorkAuthority;
+  origin?: WorkOrigin | null;
+  priority?: number;
+  dedupe_key?: string | null;
+  attempt_count?: number;
+  next_run_at?: number | null;
+  goal_digest?: string | null;
   created_at: number;
   updated_at: number;
 };

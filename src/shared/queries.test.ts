@@ -1,7 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { initializeLedger } from "../ingest/ingest";
 import { ackRequest, queryHealth, queryHung, queryJumpTarget, querySession, querySessions, queryQ1, requestSession, queryArchive, queryZombie, sessionCutoff, SESSION_WINDOW_MS } from "./queries";
 
 const NOW = 1_755_000_000_000;
@@ -158,6 +159,37 @@ describe("queryHung", () => {
     db.run("CREATE TABLE attachments(stable_id TEXT, platform TEXT, binding TEXT, observed_at INTEGER, valid INTEGER)");
     return db;
   }
+
+  test("tiered finding lookup seeks by kind instead of indexing the entire retained journal", () => {
+    const db = new Database(":memory:");
+    initializeLedger(db);
+    db.run("INSERT INTO sessions(stable_id,host) VALUES ('stuck','local')");
+    db.run("INSERT INTO current(stable_id,state,queue,q5_reason,last_event_at,last_progress_at) VALUES ('stuck','working','q5','turn_hung',?,?)", [NOW, NOW - HOUR]);
+    for (const [table, ingestSeq, kind, detail] of [
+      ["journal_30d", 1, "turn_hung", { stable_id: "stuck", evidence: "old" }],
+      ["journal_7d", 2, "turn_hung", { stable_id: "stuck", evidence: "latest" }],
+      ["journal", 3, "dead_connection", { stable_id: "stuck", evidence: "wrong reason" }],
+      ["journal", 4, "turn_hung", { stable_id: "other", evidence: "wrong session" }],
+      ["journal", 5, "tool_activity", { stable_id: "stuck", evidence: "noise" }],
+    ] as const) {
+      db.run(`INSERT INTO ${table}(ingest_seq,host,emitter_id,seq,at,stable_id,writer_id,kind,detail)
+        VALUES (?,'local','recon',?,?,'local:overload:admin','recon',?,?)`, [ingestSeq, ingestSeq, NOW, kind, JSON.stringify(detail)]);
+    }
+    const query = spyOn(db, "query");
+    try {
+      expect(queryHung(db, NOW)[0]?.detail).toEqual({ stable_id: "stuck", evidence: "latest" });
+      const sql = query.mock.calls[0]![0];
+      query.mockRestore();
+      const plan = db.query(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>;
+      for (const tier of ["journal", "journal_7d", "journal_30d"]) {
+        expect(plan.some((step) => step.detail.startsWith(`SEARCH ${tier} USING INDEX ${tier}_kind_ingest_seq`))).toBe(true);
+        expect(plan.some((step) => new RegExp(`SCAN ${tier}(?:$|\\s)`).test(step.detail))).toBe(false);
+      }
+    } finally {
+      query.mockRestore();
+      db.close();
+    }
+  });
 
   test("reports hung age and the finding evidence, ignoring other q5 reasons", () => {
     const db = hungFixture();

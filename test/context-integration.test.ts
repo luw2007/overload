@@ -24,7 +24,7 @@ import { getProblem, rootProblemId, createObject } from "../src/control/context-
 import { ingestContextSpool } from "../src/control/context-ingest";
 import { fetchOnDemand, clearFetchCache } from "../src/control/on-demand-fetcher";
 import type { Contract } from "../src/control/types";
-import { openStore } from "../src/orchestrator/store";
+import { openStore } from "../src/control/store";
 import { SpoolWriter } from "../src/orchestrator/spool";
 import { collectAndSpool, resetCollectorDedup } from "../src/orchestrator/context-collector";
 import { Orchestrator } from "../src/orchestrator/orchestrator";

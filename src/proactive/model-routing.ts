@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { PersonalMemoryStore } from "../personal-agent/memory";
 import { canonicalJson, type ProactiveStore } from "./store";
+import { SignalTriageRuleStore } from "./triage-rules";
 import {
   isRecord,
   type Difficulty,
@@ -110,22 +112,27 @@ export function resolveTaskRoute(task: Task, store: ProactiveStore): RouteDecisi
 }
 
 export function relevantContext(task: Task, store: ProactiveStore): unknown {
-  const context = store.getContext();
-  if (!isRecord(context)) return { preferences: [], leads: [] };
-  const preferences = Array.isArray(context.preferences)
-    ? context.preferences.filter(item => isRecord(item) && item.confirmed === true)
+  const triageRules = new SignalTriageRuleStore(store.database)
+    .list({ includeDisabled: false })
+    .slice(0, 20)
+    .map(r => ({ source: r.source, matchKind: r.matchKind, pattern: r.pattern, effect: r.effect, targetDomain: r.targetDomain }));
+  const memoryDoc = new PersonalMemoryStore(store.database).get("core", "memory");
+  const leads = task.origin
+    ? [
+        {
+          sourceKind: task.origin.source_kind,
+          sourceIds: task.origin.source_ids,
+          workspaceKey: task.origin.workspace_key ?? null,
+          cwd: task.origin.cwd ?? null,
+        },
+      ]
     : [];
-  const terms = new Set(words(task).match(/[a-z0-9_/-]{3,}/g) ?? []);
-  const leads = Array.isArray(context.observations)
-    ? context.observations.filter(item => {
-        if (!isRecord(item)) return false;
-        const ids = Array.isArray(item.sourceIds) ? item.sourceIds : [];
-        if (ids.some(id => typeof id === "string" && task.sourceIds.includes(id))) return true;
-        const leadTerms = JSON.stringify(item).toLowerCase().match(/[a-z0-9_/-]{3,}/g) ?? [];
-        return leadTerms.some(term => terms.has(term));
-      })
-    : [];
-  return { preferences, leads, note: "Leads are inferred context, not source authority; read underlying evidence before relying on them." };
+  return {
+    preferences: triageRules,
+    memorySummary: memoryDoc ? memoryDoc.summary : null,
+    leads,
+    note: "Context is assembled from structured triage rules, authoritative core memory, and frozen WorkOrigin references.",
+  };
 }
 
 function validReservation(value: unknown): value is Reservation {

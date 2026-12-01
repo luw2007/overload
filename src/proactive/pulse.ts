@@ -10,6 +10,7 @@ import {
   type StructuredBrief,
 } from "./brief";
 import type { CollectedSignals, CollectHighSignalOptions } from "./collect";
+import { distillDecisionFriction } from "./distill";
 import { OutcomeReturnPath, runPersonalAgentTick, type PersonalAgentTickSummary } from "../personal-agent";
 import { reconcileProactiveOutbox } from "./outbox-bridge";
 import type { PiCodeRunnerDeps } from "./pi-runner";
@@ -60,6 +61,8 @@ export interface PulseSummary {
     pendingApprovals: number;
   };
   personalAgent?: PersonalAgentTickSummary;
+  zeroTokenShortCircuit?: boolean;
+  distilledProposalId?: string | null;
   heartbeatPath: string;
 }
 
@@ -145,18 +148,72 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
       sendCard: options?.sendCard,
     });
 
+    const runnableTasks = store
+      .listTasks()
+      .filter(t => t.status === "ready" || t.status === "retry_wait");
+    const allowLegacy = config.stateDir === defaultProactiveStateDir();
+    const notifyState = loadPulseNotifyState(store, allowLegacy);
+    const briefCheck = options?.skipDailyBrief
+      ? { due: false as const, reason: "skipped" }
+      : shouldTriggerDailyBrief(
+          now,
+          config.briefHour,
+          config.briefMinute,
+          config.quietStart,
+          config.quietEnd,
+          notifyState.lastBriefDay,
+        );
+
+    const distillRes = distillDecisionFriction(store.database, {
+      owner: config.actor,
+      now: now.getTime(),
+      dryRun: options?.dryRun,
+    });
+
+    // D8(A): Zero-LLM short-circuit when 0 new signals, daily brief is not due, and 0 runnable tasks.
+    if (
+      !watchRes.pushed &&
+      (watchRes.signals?.items.length ?? 0) === 0 &&
+      !briefCheck.due &&
+      runnableTasks.length === 0
+    ) {
+      const personalAgent = runPersonalAgentTick(store, config, {
+        now,
+        dryRun: options?.dryRun,
+      });
+      if (!options?.dryRun) {
+        const postOutcomes = new OutcomeReturnPath(store).reconcile(now.getTime());
+        personalAgent.outcomesDelivered += postOutcomes.length;
+      }
+      const summary: PulseSummary = {
+        at: now.toISOString(),
+        paused: false,
+        recoveredRuns,
+        outboxReconciled,
+        watch: {
+          pushed: false,
+          count: 0,
+          reason: watchRes.reason ?? "zero_signal_short_circuit",
+        },
+        dailyBrief: { triggered: false, reason: briefCheck.reason },
+        scheduler: {
+          running: 0,
+          dailyRuns: store.dailyRunCount(),
+          pendingApprovals: store.listPendingApprovals().length,
+        },
+        personalAgent,
+        zeroTokenShortCircuit: true,
+        distilledProposalId: distillRes.nominated?.proposalId ?? null,
+        heartbeatPath,
+      };
+      store.setSetting(PULSE_LAST_TICK_KEY, JSON.stringify(summary));
+      if (!options?.dryRun) writePulseHeartbeat(heartbeatPath, summary);
+      return summary;
+    }
+
     let dailyBrief: PulseSummary["dailyBrief"] = { triggered: false, reason: "skipped" };
     if (!options?.skipDailyBrief) {
-      const allowLegacy = config.stateDir === defaultProactiveStateDir();
-      const notifyState = loadPulseNotifyState(store, allowLegacy);
-      const check = shouldTriggerDailyBrief(
-        now,
-        config.briefHour,
-        config.briefMinute,
-        config.quietStart,
-        config.quietEnd,
-        notifyState.lastBriefDay,
-      );
+      const check = briefCheck;
       if (check.due) {
         let briefOut: { messageId?: string; brief: StructuredBrief };
         try {
@@ -227,6 +284,8 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
         pendingApprovals: store.listPendingApprovals().length,
       },
       personalAgent,
+      zeroTokenShortCircuit: false,
+      distilledProposalId: distillRes.nominated?.proposalId ?? null,
       heartbeatPath,
     };
 

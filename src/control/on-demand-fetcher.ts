@@ -199,16 +199,30 @@ function fetchFromSource(
     }
   }
 
-  // orchestrator:task_event:<id> — 从 orchestrator.db 只读跨库读取
+  // orchestrator:task_event:<id> — 优先从统一 control.db 读取；仅当显式配置独立 OVERLOAD_ORCHESTRATOR_PATH 时跨库只读读取
   const orchMatch = reference.match(/^orchestrator:task_event:(\d+)$/);
   if (orchMatch) {
     const [, idStr] = orchMatch;
-    const orchPath = process.env.OVERLOAD_ORCHESTRATOR_PATH ?? join(homedir(), ".overload", "orchestrator.db");
+    const explicitOrch = process.env.OVERLOAD_ORCHESTRATOR_PATH?.trim();
+    if (!explicitOrch) {
+      const hasLocalTables = !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_events'").get();
+      if (hasLocalTables) {
+        const localRow = db.query(
+          `SELECT te.detail
+           FROM task_events te
+           JOIN tasks t ON te.task_id = t.task_id
+           WHERE te.id = ? AND t.work_id = ?`,
+        ).get(parseInt(idStr, 10), work_id) as { detail: string | null } | null;
+        if (localRow && localRow.detail != null) {
+          return { payload: localRow.detail };
+        }
+      }
+    }
+    const orchPath = explicitOrch || join(homedir(), ".overload", "orchestrator.db");
     try {
       const orchDb = new Database(orchPath, { readonly: true });
       try {
-        // 跨 work 绑定：task_events.task_id → tasks.task_id，必须满足 tasks.work_id = 当前 work。
-        // A work 的上下文引用 B work 的 task_event 在此被拦截，不返回正文。
+        orchDb.exec("PRAGMA busy_timeout = 5000;");
         const row = orchDb.query(
           `SELECT te.detail
            FROM task_events te
@@ -223,6 +237,9 @@ function fetchFromSource(
         orchDb.close();
       }
     } catch {
+      if (!explicitOrch) {
+        return { blocked: true, reason: "cross-work: task_event not bound to this work", code: "forbidden" };
+      }
       return { blocked: true, reason: "orchestrator db unavailable", code: "unavailable" };
     }
   }

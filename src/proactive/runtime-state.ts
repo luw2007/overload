@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseGoalsDocument } from "../personal-agent/goals";
@@ -44,6 +44,18 @@ export type TaskCheckpoint = {
   completed?: ExecutionResult;
 };
 
+function checkpointFilePath(store: ProactiveStore, taskId: string): string {
+  return join(store.stateDir, "workspaces", taskId, "checkpoint.json");
+}
+
+function writeCheckpointFile(filePath: string, value: TaskCheckpoint): void {
+  const dir = join(filePath, "..");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(value, null, 2), { mode: 0o600 });
+  renameSync(tmpPath, filePath);
+}
+
 export function checkpoint(task: Task, store: ProactiveStore): TaskCheckpoint {
   const fingerprint = JSON.stringify({
     title: task.title,
@@ -53,12 +65,27 @@ export function checkpoint(task: Task, store: ProactiveStore): TaskCheckpoint {
     dependencies: task.dependencies,
     readRequest: store.getSetting(`task-read:${task.id}`),
   });
-  const saved = store.getSetting(`task-phase:${task.id}`);
-  return isRecord(saved) && saved.fingerprint === fingerprint ? (saved as TaskCheckpoint) : { fingerprint };
+  const filePath = checkpointFilePath(store, task.id);
+  if (existsSync(filePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+      if (isRecord(parsed) && parsed.fingerprint === fingerprint) {
+        return parsed as TaskCheckpoint;
+      }
+    } catch {}
+  }
+  const legacySaved = store.getSetting(`task-phase:${task.id}`);
+  if (isRecord(legacySaved) && legacySaved.fingerprint === fingerprint) {
+    const migrated = legacySaved as TaskCheckpoint;
+    writeCheckpointFile(filePath, migrated);
+    store.database.query("DELETE FROM proactive_settings WHERE key=?").run(`task-phase:${task.id}`);
+    return migrated;
+  }
+  return { fingerprint };
 }
 
 export function saveCheckpoint(task: Task, store: ProactiveStore, value: TaskCheckpoint): void {
-  store.setSetting(`task-phase:${task.id}`, value);
+  writeCheckpointFile(checkpointFilePath(store, task.id), value);
 }
 
 export function finishCheckpoint(task: Task, store: ProactiveStore, state: TaskCheckpoint, result: ExecutionResult): ExecutionResult {

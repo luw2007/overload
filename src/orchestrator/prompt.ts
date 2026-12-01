@@ -2,9 +2,8 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { getWork } from "../control/store";
+import { getWork, type Task } from "../control/store";
 import type { Contract } from "../control/types";
-import type { Task } from "./store";
 
 const MAX_INSTRUCTIONS = 20;
 const MAX_INSTRUCTION_CHARS = 4000;

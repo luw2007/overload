@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openStore, addTask, transition } from "./store";
+import { openStore, addTask, transition } from "../control/store";
 import { openAnswersDb, requestApproval, expireApprovals } from "./approval";
 import { SpoolWriter } from "./spool";
 

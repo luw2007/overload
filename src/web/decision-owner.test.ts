@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createWork, openControl, getAttention, getAttentionMaterial, upsertAttention } from '../control/store';
 import { insertManifest, requestAcceptance } from '../manage/manifest';
 import { Coordinator } from '../orchestrator/coordinator';
-import { openStore } from '../orchestrator/store';
+import { openStore } from '../control/store';
 import { startWebServer } from './server';
 
 const roots: string[]=[];

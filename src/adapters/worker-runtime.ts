@@ -1,7 +1,7 @@
 import {Database} from 'bun:sqlite';
 import {mkdirSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-import type {Task} from '../orchestrator/store';
+import type {Task} from '../control/store';
 import type {AgentRuntime,SessionHandle,SessionReference} from './types';
 export interface ManagedStartResult {ok:boolean;uncertain?:boolean;error?:string}
 export class CoordinatorWorkers{

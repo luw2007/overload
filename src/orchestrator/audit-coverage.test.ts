@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openStore, addTask, transition, claim } from "./store";
+import { openStore, addTask, transition, claim } from "../control/store";
 import { getTarget } from "../decision-bot/mailbox";
 import {
   openAnswersDb,
@@ -14,7 +14,7 @@ import {
 } from "./approval";
 import { defaultPidAlive, worktreesRoot } from "./worktree";
 import { defaultRunnerExecutor, taskOrigin, artifactsDir } from "./runner";
-import { events } from "./store";
+import { events } from "../control/store";
 import { runCli } from "./cli";
 import { SpoolWriter } from "./spool";
 import { getTarget } from "../decision-bot/mailbox";

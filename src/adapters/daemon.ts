@@ -10,7 +10,7 @@ import { FeishuChannel, type FeishuChannelConfig } from "./feishu";
 import { PiRuntime } from "./pi";
 import type { AgentRuntime, ChannelAdapter, ChannelIdentity } from "./types";
 import { CoordinatorBridge } from "./coordinator";
-import { openStore } from "../orchestrator/store";
+import { openStore } from "../control/store";
 import { Orchestrator } from "../orchestrator/orchestrator";
 import { SpoolWriter } from "../orchestrator/spool";
 import { CoordinatorWorkers } from "./worker-runtime";
@@ -214,6 +214,7 @@ async function startLockedDaemon(
  let db: Database | undefined;
  let web: { stop(closeActiveConnections?: boolean): unknown } | null | undefined;
  let coordinatorDb: Database | null = null;
+ let ownsCoordinatorDb = false;
  let bridge: CoordinatorBridge | null = null;
  let workers: CoordinatorWorkers | null = null;
  let service: AdapterService | undefined;
@@ -221,7 +222,14 @@ async function startLockedDaemon(
  try {
  db = openMailbox(process.env.OVERLOAD_ANSWERS_PATH);
  web = await hostControlPlane(options?.webConfigPath);
- coordinatorDb = entries.some((entry) => entry.workId) ? openStore() : null;
+ if (entries.some((entry) => entry.workId)) {
+  if (process.env.OVERLOAD_ORCHESTRATOR_PATH) {
+   coordinatorDb = openStore(process.env.OVERLOAD_ORCHESTRATOR_PATH);
+   ownsCoordinatorDb = true;
+  } else {
+   coordinatorDb = db;
+  }
+ }
  bridge = coordinatorDb ? new CoordinatorBridge(db, coordinatorDb) : null;
  bridge?.start(Number(process.env.OVERLOAD_COORDINATOR_PORT ?? 4891));
  const artifactsRoot = join(homedir(), ".overload", "artifacts");
@@ -318,7 +326,7 @@ async function startLockedDaemon(
     web?.stop(true);
     await workers?.close();
     bridge?.stop();
-    coordinatorDb?.close();
+    if (ownsCoordinatorDb) coordinatorDb?.close();
     db!.close();
     stopped = true;
    })();
@@ -333,7 +341,7 @@ async function startLockedDaemon(
   try { web?.stop(true); } catch (failure) { failures.push(failure); }
   try { bridge?.stop(); } catch (failure) { failures.push(failure); }
   try { await workers?.close(); } catch (failure) { failures.push(failure); }
-  try { coordinatorDb?.close(); } catch (failure) { failures.push(failure); }
+  if (ownsCoordinatorDb) { try { coordinatorDb?.close(); } catch (failure) { failures.push(failure); } }
   try { db?.close(); } catch (failure) { failures.push(failure); }
   if (failures.length) {
    throw Object.assign(new AggregateError([error, ...failures], "Adapter startup and cleanup failed"), { retainAppLock: true });

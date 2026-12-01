@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { ensureAdapterSchema } from "../adapters/store";
 import type { ChannelAddress } from "../adapters/types";
-import { createWork, getAttention, getWork, upsertAttention, type AttentionItem, type Work } from "../control/store";
+import { createWork, getAttention, getWork, syncProactiveWork, upsertAttention, type AttentionItem, type Work } from "../control/store";
 import {
   cancelTarget,
   consumeDecision,
@@ -65,52 +65,79 @@ function resolveDefaultOwner(db: Database, explicitActor?: string): string {
   return "operator";
 }
 
-function ensureProactiveOutboxWork(db: Database, stateDir: string, owner: string, now: number): Work {
-  const source = "proactive";
-  const sourceId = `proactive:outbox:${owner}`;
-  const existing = db
-    .query("SELECT work_id FROM control_works WHERE source=? AND source_id=?")
-    .get(source, sourceId) as { work_id: string } | null;
+function ensureTaskOutboxWork(
+  db: Database,
+  stateDir: string,
+  taskId: string,
+  task: Task | undefined,
+  owner: string,
+  now: number,
+): Work {
+  const existing = getWork(db, taskId);
+  const scopeCwd = task?.cwd ?? stateDir;
+  const contract = {
+    objective: task?.title ? `执行主动事项：${task.title}` : `执行主动任务 ${taskId.slice(0, 8)} 受控外部动作`,
+    acceptance: [
+      {
+        id: "effect",
+        kind: "artifact" as const,
+        description: "核实受控 Outbox 外部动作的精确执行回执",
+      },
+    ],
+    non_goals: ["未经人工授权自动触发外部写操作", "对摘要不匹配或超时未知的动作自动重放"],
+    scope: {
+      cwd: scopeCwd,
+      human_only_effects: [
+        "outbox:deliver_local",
+        "outbox:lark_message",
+        "outbox:lark_task",
+        "outbox:github_comment",
+        "outbox:github_pull_request",
+      ],
+    },
+    budget: {},
+    stop_conditions: [
+      {
+        id: "owner_deny",
+        kind: "judgment" as const,
+        description: "责任人拒绝执行该外部动作",
+      },
+    ],
+    decision_owner: owner,
+  };
+
   if (existing) {
-    const work = getWork(db, existing.work_id);
-    if (work && work.state === "active") return work;
+    if (existing.state === "active" && existing.contract && existing.contract.decision_owner === owner) {
+      return existing;
+    }
+    return syncProactiveWork(db, {
+      work_id: taskId,
+      title: existing.title,
+      state: "active",
+      authority: existing.authority ?? task?.authority ?? "owner_instruction",
+      origin: existing.origin ?? task?.origin ?? null,
+      priority: existing.priority ?? task?.priority ?? 3,
+      contract: existing.contract ? { ...existing.contract, decision_owner: owner } : contract,
+      now,
+    });
   }
+
   return createWork(
     db,
     {
-      title: "Proactive Outbox 受控外部动作",
-      source,
-      source_id: sourceId,
-      contract: {
-        objective: "对主动任务提交的精确摘要外部动作进行人工审批并核实回执",
-        acceptance: [
-          {
-            id: "effect",
-            kind: "artifact",
-            description: "核实受控 Outbox 外部动作的精确执行回执",
-          },
-        ],
-        non_goals: ["未经人工授权自动触发外部写操作", "对摘要不匹配或超时未知的动作自动重放"],
-        scope: {
-          cwd: stateDir,
-          human_only_effects: [
-            "outbox:deliver_local",
-            "outbox:lark_message",
-            "outbox:lark_task",
-            "outbox:github_comment",
-            "outbox:github_pull_request",
-          ],
-        },
-        budget: {},
-        stop_conditions: [
-          {
-            id: "owner_deny",
-            kind: "judgment",
-            description: "责任人拒绝执行该外部动作",
-          },
-        ],
-        decision_owner: owner,
+      work_id: taskId,
+      title: task?.title ?? `Proactive Task ${taskId.slice(0, 8)}`,
+      source: "proactive",
+      source_id: `proactive:task:${taskId}`,
+      authority: task?.authority ?? "owner_instruction",
+      origin: task?.origin ?? {
+        source_kind: "proactive",
+        source_ids: task?.sourceIds ?? [],
+        verbatim_text: task ? `${task.title}\n${task.description}` : taskId,
+        cwd: scopeCwd,
       },
+      priority: task?.priority ?? 3,
+      contract,
     },
     now,
   );
@@ -204,7 +231,7 @@ export function projectOutboxApproval(
   const now = options?.now ?? Date.now();
   return store.atomic(() => {
     const owner = resolveDefaultOwner(db, options?.actor);
-    const work = ensureProactiveOutboxWork(db, store.stateDir, owner, now);
+    const work = ensureTaskOutboxWork(db, store.stateDir, approval.taskId, task, owner, now);
     const itemId = proactiveAttentionId(approval.id);
     const existing = getAttention(db, itemId);
     const expiresAt = existing?.expires_at ?? now + (options?.expiresInMs ?? DEFAULT_APPROVAL_TTL_MS);

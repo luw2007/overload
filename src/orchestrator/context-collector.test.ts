@@ -18,7 +18,7 @@ import {
   spoolContextEnvelope,
   type FactObservedEvent,
 } from "./context-collector";
-import { addTask, type Task } from "./store";
+import { addTask, type Task } from "../control/store";
 
 const BASE_REF = "a".repeat(40);
 

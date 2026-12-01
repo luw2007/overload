@@ -1,10 +1,17 @@
-import { Database } from "bun:sqlite";
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { immediateTx, isSchemaEnsured, markSchemaEnsured, openSqliteDb } from "../shared/sqlite";
+import { collectInvestSignals, collectLocalInbox } from "./collect-invest";
+import { collectUrgentMentionPatterns, findInvestDomain, loadDomains, matchDomainForSignal } from "./domains";
 import { MessageFilterStore, matchesMessageFilter, type MessageContext, type MessageFilter } from "./message-filters";
 import type { ProactiveStore } from "./store";
+import { SignalTriageRuleStore } from "./triage-rules";
 import type { ProactiveConfig } from "./types";
+
+export { collectInvestSignals, collectLocalInbox };
 
 export interface SignalItem {
   id: string;
@@ -14,6 +21,7 @@ export interface SignalItem {
   occurredAt?: string;
   url?: string;
   urgent?: boolean;
+  domainId?: string;
   message?: MessageContext;
 }
 
@@ -32,16 +40,69 @@ export interface CollectedSignals {
   items: SignalItem[];
 }
 
-const LARK_CLI = existsSync("/Users/example/.local/bin/lark-cli") ? "/Users/example/.local/bin/lark-cli" : "lark-cli";
+export interface SignalCursor {
+  source: string;
+  watermark: string;
+  lastFingerprint: string;
+  updatedAt: number;
+}
+
+export const SIGNAL_CURSORS_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS signal_cursors(
+    source TEXT PRIMARY KEY,
+    watermark TEXT NOT NULL,
+    last_fingerprint TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+`;
+
+export function ensureSignalCursorSchema(db: Database): void {
+  if (
+    isSchemaEnsured(db, "signal_cursors") &&
+    db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='signal_cursors'").get()
+  ) {
+    return;
+  }
+  db.exec(SIGNAL_CURSORS_SCHEMA);
+  markSchemaEnsured(db, "signal_cursors");
+}
+
+export function getSignalCursor(db: Database, source: string): SignalCursor | undefined {
+  ensureSignalCursorSchema(db);
+  const row = db
+    .query("SELECT source, watermark, last_fingerprint, updated_at FROM signal_cursors WHERE source = ?")
+    .get(source) as { source: string; watermark: string; last_fingerprint: string; updated_at: number } | null;
+  return row
+    ? {
+        source: row.source,
+        watermark: row.watermark,
+        lastFingerprint: row.last_fingerprint,
+        updatedAt: row.updated_at,
+      }
+    : undefined;
+}
+
+function sourceItemsFingerprint(items: SignalItem[]): string {
+  const normalized = items
+    .map(i => `${i.id}|${i.title}|${i.summary}|${i.urgent ? 1 : 0}`)
+    .sort()
+    .join("\n");
+  return createHash("sha256").update(normalized).digest("hex");
+}
+
+const LOCAL_BIN_DIR = join(homedir(), ".local", "bin");
+const BUN_BIN_DIR = join(homedir(), ".bun", "bin");
+const LARK_CLI = existsSync(join(LOCAL_BIN_DIR, "lark-cli")) ? join(LOCAL_BIN_DIR, "lark-cli") : "lark-cli";
 const GH_CLI = existsSync("/opt/homebrew/bin/gh") ? "/opt/homebrew/bin/gh" : "gh";
 const GIT_CLI = "/usr/bin/git";
 const HIGH_SIGNAL_GH_REASONS = new Set(["mention", "review_requested", "assign", "author", "team_mention"]);
-const OWNED_GH_PREFIX = "luw2007/";
-const DEFAULT_REPOS = [
-  "/Users/example/go/src/example.com/lark_admin/project-repo",
-  "/Users/example/ai/overload",
-  "/Users/example/plugins/invest",
-];
+const DEFAULT_REPOS: string[] = [];
+
+function buildToolPath(): string {
+  return [LOCAL_BIN_DIR, "/opt/homebrew/bin", BUN_BIN_DIR, process.env.PATH || "/usr/local/bin:/usr/bin:/bin"]
+    .filter(Boolean)
+    .join(":");
+}
 
 function rfc3339Local(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -59,7 +120,7 @@ async function execCmd(argv: string[], timeoutMs = 25_000, cwd?: string): Promis
     stderr: "pipe",
     env: {
       ...process.env,
-      PATH: "/Users/example/.local/bin:/opt/homebrew/bin:/Users/example/.bun/bin:/usr/local/bin:/usr/bin:/bin",
+      PATH: buildToolPath(),
     },
   });
   let timedOut = false;
@@ -120,8 +181,20 @@ async function collectCalendar(now: Date): Promise<{ summary: SourceSummary; ite
   return { summary: { source: "calendar", ok: true, count: items.length }, items };
 }
 
-async function collectMessages(now: Date, windowHours: number, filters: MessageFilter[]): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
-  const start = new Date(now.getTime() - windowHours * 3600_000);
+async function collectMessages(
+  now: Date,
+  windowHours: number,
+  filters: MessageFilter[],
+  urgentMentions: string[] = [],
+  sinceWatermark?: string,
+): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
+  const defaultStartMs = now.getTime() - windowHours * 3600_000;
+  const parsedCursor = sinceWatermark ? Date.parse(sinceWatermark) : Number.NaN;
+  const startMs =
+    Number.isFinite(parsedCursor) && parsedCursor > defaultStartMs && parsedCursor <= now.getTime()
+      ? Math.max(defaultStartMs, parsedCursor - 60_000)
+      : defaultStartMs;
+  const start = new Date(startMs);
   const res = await execCmd([
     LARK_CLI, "im", "+messages-search",
     "--start", rfc3339Local(start),
@@ -131,10 +204,14 @@ async function collectMessages(now: Date, windowHours: number, filters: MessageF
   if (!res.ok) return { summary: { source: "messages", ok: false, count: 0, error: clip(res.stderr || res.stdout, 160) }, items: [] };
   const parsed = parseJson(res.stdout) as Record<string, unknown>;
   const data = (parsed?.data ?? parsed) as Record<string, unknown>;
-  return parseMessageSignals(asArray(data?.messages ?? data?.items ?? parsed), filters);
+  return parseMessageSignals(asArray(data?.messages ?? data?.items ?? parsed), filters, urgentMentions);
 }
 
-export function parseMessageSignals(msgs: Record<string, unknown>[], filters: MessageFilter[] = []): { summary: SourceSummary; items: SignalItem[] } {
+export function parseMessageSignals(
+  msgs: Record<string, unknown>[],
+  filters: MessageFilter[] = [],
+  urgentMentions: string[] = [],
+): { summary: SourceSummary; items: SignalItem[] } {
   const items: SignalItem[] = [];
   let filteredOut = 0;
   for (const m of msgs) {
@@ -153,6 +230,7 @@ export function parseMessageSignals(msgs: Record<string, unknown>[], filters: Me
     const chat = clip(chatName ?? chatId ?? "", 60);
     const sender = clip((m.sender as Record<string, unknown> | undefined)?.name ?? m.sender_name ?? m.sender_id ?? "", 40);
     if (!text || text.includes("此会话尚未获得 Overload 执行授权") || text.includes("验证码通知") || chat.includes("虚拟账号用户群") || matchesMessageFilter(message, filters)) { filteredOut++; continue; }
+    const mentionHit = urgentMentions.some(token => token && text.toLowerCase().includes(token.toLowerCase()));
     items.push({
       id: `msg:${clip(m.message_id ?? m.id ?? items.length, 80)}`,
       source: "messages",
@@ -160,7 +238,7 @@ export function parseMessageSignals(msgs: Record<string, unknown>[], filters: Me
       title: `${chat || "飞书消息"}${sender ? ` (${sender})` : ""}`,
       summary: text.slice(0, 220),
       occurredAt: clip(m.create_time ?? m.created_at ?? "", 40) || undefined,
-      urgent: /@负责人|@operator|P0|P1|告警|阻塞|urgent|ASAP/i.test(text),
+      urgent: mentionHit || /P0|P1|告警|阻塞|urgent|ASAP/i.test(text),
     });
     if (items.length >= 25) break;
   }
@@ -204,7 +282,7 @@ async function collectTasks(): Promise<{ summary: SourceSummary; items: SignalIt
   return { summary: { source: "tasks", ok: true, count: items.length }, items };
 }
 
-async function collectGithub(): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
+async function collectGithub(ownedPrefixes: string[] = []): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
   const res = await execCmd([GH_CLI, "api", "notifications?all=false&per_page=50"], 20_000);
   if (!res.ok) return { summary: { source: "github", ok: false, count: 0, error: clip(res.stderr || res.stdout, 160) }, items: [] };
   const rows = asArray(parseJson(res.stdout));
@@ -214,7 +292,7 @@ async function collectGithub(): Promise<{ summary: SourceSummary; items: SignalI
     const reason = String(row.reason ?? "");
     const repo = String((row.repository as Record<string, unknown> | undefined)?.full_name ?? "");
     const subject = (row.subject as Record<string, unknown> | undefined) ?? {};
-    const keep = HIGH_SIGNAL_GH_REASONS.has(reason) || repo.startsWith(OWNED_GH_PREFIX);
+    const keep = HIGH_SIGNAL_GH_REASONS.has(reason) || ownedPrefixes.some(prefix => prefix && repo.startsWith(prefix));
     if (!keep) { filteredOut++; continue; }
     items.push({
       id: `gh:${clip(row.id ?? `${repo}:${subject.title}`, 80)}`,
@@ -259,7 +337,7 @@ export function collectOverloadLedger(options: { dbPath?: string; now?: number }
   if (!existsSync(dbPath)) {
     return { summary: { source: "overload", ok: false, count: 0, error: "ledger.db not found" }, items: [] };
   }
-  const db = new Database(dbPath, { readonly: true });
+  const db = openSqliteDb(dbPath, { readonly: true, caller: "collectSignals" });
   try {
     const items: SignalItem[] = [];
     // 1. Pending requests. Age alone must never hide an awaiting-human ask.
@@ -398,339 +476,30 @@ export async function collectDocuments(now: Date, windowHours = 48): Promise<{ s
   }
 }
 
-const INBOX_EXTS = new Set([".md", ".markdown", ".json"]);
 
-function readFileBounded(path: string, maxBytes = 65_536): string {
-  const fd = openSync(path, "r");
-  try {
-    const buf = Buffer.alloc(maxBytes);
-    const n = readSync(fd, buf, 0, maxBytes, 0);
-    return buf.subarray(0, n).toString("utf8");
-  } finally {
-    closeSync(fd);
-  }
-}
 
-function parseSimpleFrontMatter(text: string): { title?: string; date?: string; url?: string; id?: string; body: string } {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
-  if (!match) return { body: text };
-  const fm: { title?: string; date?: string; url?: string; id?: string } = {};
-  for (const line of match[1].split(/\r?\n/)) {
-    const kv = /^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$/.exec(line);
-    if (!kv) continue;
-    const key = kv[1].toLowerCase();
-    let val = kv[2].trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) val = val.slice(1, -1);
-    if (key === "title" || key === "date" || key === "url" || key === "id") fm[key] = val;
-  }
-  return { ...fm, body: text.slice(match[0].length) };
-}
-
-export function collectLocalInbox(inboxDir = join(homedir(), ".overload", "inbox")): { summary: SourceSummary; items: SignalItem[] } {
-  if (!existsSync(inboxDir)) {
-    return { summary: { source: "local-inbox", ok: true, count: 0 }, items: [] };
-  }
-  try {
-    const entries = readdirSync(inboxDir, { withFileTypes: true })
-      .filter(d => !d.name.startsWith(".") && d.isFile())
-      .map(d => {
-        const dot = d.name.lastIndexOf(".");
-        const ext = dot > 0 ? d.name.slice(dot).toLowerCase() : "";
-        if (!INBOX_EXTS.has(ext)) return null;
-        const fullPath = join(inboxDir, d.name);
-        try {
-          const st = statSync(fullPath);
-          return { name: d.name, ext, fullPath, mtimeMs: st.mtimeMs };
-        } catch {
-          return null;
-        }
-      })
-      .filter((x): x is { name: string; ext: string; fullPath: string; mtimeMs: number } => Boolean(x))
-      .sort((a, b) => b.mtimeMs - a.mtimeMs)
-      .slice(0, 20);
-
-    const items: SignalItem[] = [];
-    for (const file of entries) {
-      const text = readFileBounded(file.fullPath);
-      const occurredAt = new Date(file.mtimeMs).toISOString();
-      if (file.ext === ".json") {
-        try {
-          const parsed = JSON.parse(text) as unknown;
-          const list = Array.isArray(parsed)
-            ? parsed
-            : parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>).items)
-              ? ((parsed as Record<string, unknown>).items as unknown[])
-              : [parsed];
-          list.forEach((raw, idx) => {
-            if (!raw || typeof raw !== "object") return;
-            const rec = raw as Record<string, unknown>;
-            const title = clip(rec.title ?? rec.subject ?? rec.summary ?? "", 90);
-            if (!title) return;
-            const body = clip(rec.body ?? rec.description ?? rec.text ?? rec.details ?? "", 220);
-            const url = typeof rec.url === "string" && /^https?:\/\//i.test(rec.url) ? rec.url : undefined;
-            const id = rec.id ? `local-inbox:${String(rec.id)}` : `local-inbox:${file.name}#${idx}`;
-            items.push({ id, source: "local-inbox", title, summary: body || file.name, occurredAt: typeof rec.occurredAt === "string" ? rec.occurredAt : occurredAt, url, urgent: rec.urgent === true });
-          });
-        } catch {
-          // skip malformed JSON entry
-        }
-      } else {
-        const fm = parseSimpleFrontMatter(text);
-        const heading = fm.body.split("\n").map(l => /^#{1,3}\s+(.+)$/.exec(l.trim())?.[1]).find(Boolean);
-        const title = clip(fm.title || heading || file.name, 90);
-        items.push({
-          id: fm.id ? `local-inbox:${fm.id}` : `local-inbox:${file.name}`,
-          source: "local-inbox",
-          title,
-          summary: clip(fm.body, 220) || file.name,
-          occurredAt: fm.date || occurredAt,
-          url: fm.url && /^https?:\/\//i.test(fm.url) ? fm.url : undefined,
-        });
-      }
-    }
-    return { summary: { source: "local-inbox", ok: true, count: items.length }, items };
-  } catch (err) {
-    return { summary: { source: "local-inbox", ok: false, count: 0, error: clip(err, 120) }, items: [] };
-  }
-}
-
-const INVEST_PHASE_LABELS: Record<string, string> = {
-  premarket: "盘前研究",
-  opening: "开盘研究",
-  postclose: "盘后复盘",
-};
-
-function defaultInvestDbPath(baseDir: string): string {
-  const dotfileDb = join(homedir(), "dotfile", "_local", "share", "invest-tools", "invest.sqlite");
-  if (existsSync(dotfileDb)) return dotfileDb;
-  return join(baseDir, "invest.sqlite");
-}
-
-function readJsonFile(path: string): Record<string, unknown> | null {
-  try {
-    const parsed = JSON.parse(readFileSync(path, "utf8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
-}
-
-export function collectInvestSignals(options?: {
-  baseDir?: string;
-  dbPath?: string;
-  now?: number;
-  windowHours?: number;
-}): { summary: SourceSummary; items: SignalItem[] } {
-  const baseDir = options?.baseDir ?? join(homedir(), ".local", "share", "invest-tools");
-  const dbPath = options?.dbPath ?? defaultInvestDbPath(baseDir);
-  const now = options?.now ?? Date.now();
-  const windowHours = options?.windowHours ?? 24;
-  const items: SignalItem[] = [];
-
-  if (!existsSync(baseDir) && !existsSync(dbPath)) {
-    return { summary: { source: "invest", ok: true, count: 0 }, items };
-  }
-
-  try {
-    const dailyRoot = join(baseDir, "daily-runs");
-    if (existsSync(dailyRoot)) {
-      const dirs = readdirSync(dailyRoot)
-        .filter(name => /^\d{8}T\d{6}-/.test(name))
-        .sort()
-        .reverse()
-        .slice(0, 6);
-      const maxAgeMs = Math.max(windowHours, 36) * 3600_000;
-      let addedDaily = 0;
-      for (const name of dirs) {
-        if (addedDaily >= 2) break;
-        const dir = join(dailyRoot, name);
-        try {
-          if (!statSync(dir).isDirectory()) continue;
-        } catch {
-          continue;
-        }
-        const result = readJsonFile(join(dir, "result.json"));
-        if (!result) continue;
-        const tsRaw = String(result.finished_at ?? result.started_at ?? "");
-        const tsMs = Date.parse(tsRaw);
-        if (Number.isFinite(tsMs) && now - tsMs > maxAgeMs) continue;
-        const runId = clip(result.run_id ?? name, 80);
-        const phase = clip(result.phase ?? "daily", 24);
-        const phaseLabel = INVEST_PHASE_LABELS[phase] ?? phase;
-        const status = clip(result.status ?? "unknown", 32);
-        const day = clip(result.today_asia_shanghai ?? tsRaw.slice(0, 10), 16);
-        const gapCount = Number(result.gap_count ?? 0);
-        const manifest = readJsonFile(join(dir, "manifest.json"));
-        const planRef = (manifest?.plan_ref as Record<string, unknown> | undefined)?.id;
-        const recRef = (manifest?.recommendation_ref as Record<string, unknown> | undefined)?.id;
-        const reportPath = clip(result.report_path ?? manifest?.report_path ?? "", 180);
-        const isFailure = status !== "completed";
-        const isFreshPostclose = phase === "postclose" && (!Number.isFinite(tsMs) || now - tsMs <= 12 * 3600_000);
-        const details = [
-          `状态=${status}`,
-          Number.isFinite(gapCount) && gapCount > 0 ? `缺口=${gapCount}` : "",
-          planRef ? `计划=${clip(planRef, 48)}` : "",
-          recRef ? `建议=${clip(recRef, 48)}` : "",
-          reportPath ? `报告=${reportPath}` : "",
-        ].filter(Boolean).join(" | ");
-        items.push({
-          id: `invest-daily:${runId}`,
-          source: "invest",
-          title: isFailure ? `投研${phaseLabel}异常 (${day})` : `投研${phaseLabel}完成 (${day})`,
-          summary: clip(details, 220),
-          occurredAt: tsRaw || undefined,
-          urgent: isFailure || isFreshPostclose,
-        });
-        addedDaily++;
-      }
-    }
-
-    const weeklyRoot = join(baseDir, "weekly-runs");
-    if (existsSync(weeklyRoot)) {
-      const latestWeekly = readdirSync(weeklyRoot)
-        .filter(name => /^\d{8}T\d{6}-/.test(name))
-        .sort()
-        .reverse()
-        .find(name => {
-          try { return statSync(join(weeklyRoot, name)).isDirectory(); } catch { return false; }
-        });
-      if (latestWeekly) {
-        const result = readJsonFile(join(weeklyRoot, latestWeekly, "result.json"));
-        if (result) {
-          const tsRaw = String(result.finished_at ?? result.started_at ?? "");
-          const tsMs = Date.parse(tsRaw);
-          if (!Number.isFinite(tsMs) || now - tsMs <= 72 * 3600_000) {
-            const runId = clip(result.run_id ?? latestWeekly, 80);
-            const status = clip(result.status ?? "unknown", 32);
-            const day = clip(result.today_asia_shanghai ?? tsRaw.slice(0, 10), 16);
-            const gapCount = Number(result.gap_count ?? 0);
-            const snapCount = Number(result.snapshot_count ?? 0);
-            const reportPath = clip(result.report_path ?? "", 180);
-            const isFailure = status !== "completed";
-            items.push({
-              id: `invest-weekly:${runId}`,
-              source: "invest",
-              title: isFailure ? `每周观察池复盘异常 (${day})` : `每周观察池复盘完成 (${day})`,
-              summary: clip(`状态=${status} | 快照=${Number.isFinite(snapCount) ? snapCount : 0} | 缺口=${Number.isFinite(gapCount) ? gapCount : 0}${reportPath ? ` | 报告=${reportPath}` : ""}`, 220),
-              occurredAt: tsRaw || undefined,
-              urgent: isFailure,
-            });
-          }
-        }
-      }
-    }
-
-    if (existsSync(dbPath)) {
-      const db = new Database(dbPath, { readonly: true });
-      try {
-        const planRows = db.query(
-          "SELECT id, created_at, payload FROM documents WHERE kind = 'recommendation_plan' ORDER BY created_at DESC LIMIT 3",
-        ).all() as Array<{ id: string; created_at: string; payload: string }>;
-        for (const row of planRows) {
-          const tsMs = Date.parse(row.created_at);
-          if (Number.isFinite(tsMs) && now - tsMs > Math.max(windowHours, 36) * 3600_000) continue;
-          let payload: Record<string, unknown> = {};
-          try { payload = JSON.parse(row.payload) as Record<string, unknown>; } catch {}
-          const status = clip(payload.status ?? "unknown", 24);
-          const orders = Array.isArray(payload.orders) ? payload.orders.length : 0;
-          const blockers = Array.isArray(payload.blockers) ? payload.blockers.length : 0;
-          const asOf = clip(payload.as_of ?? row.created_at.slice(0, 10), 16);
-          items.push({
-            id: `invest-plan:${row.id}`,
-            source: "invest",
-            title: `投研调仓草案 [${status}] (${asOf})`,
-            summary: clip(`id=${row.id} | status=${status} | 建议指令=${orders} | 阻塞项=${blockers}（仅供研究与人工审阅，无自动下单）`, 220),
-            occurredAt: row.created_at,
-            urgent: status === "ready" && orders > 0 && (!Number.isFinite(tsMs) || now - tsMs <= 12 * 3600_000),
-          });
-          break;
-        }
-
-        const draftRows = db.query(
-          "SELECT id, created_at, payload FROM documents WHERE kind = 'screenshot_draft' ORDER BY created_at DESC LIMIT 10",
-        ).all() as Array<{ id: string; created_at: string; payload: string }>;
-        if (draftRows.length > 0) {
-          const snapRows = db.query(
-            "SELECT payload FROM documents WHERE kind = 'account_snapshot' ORDER BY created_at DESC LIMIT 30",
-          ).all() as Array<{ payload: string }>;
-          const confirmedDraftIds = new Set<string>();
-          for (const s of snapRows) {
-            try {
-              const p = JSON.parse(s.payload) as Record<string, unknown>;
-              if (typeof p.draft_id === "string") confirmedDraftIds.add(p.draft_id);
-            } catch {}
-          }
-          const pending = draftRows.find(d => {
-            const tsMs = Date.parse(d.created_at);
-            return !confirmedDraftIds.has(d.id) && (!Number.isFinite(tsMs) || now - tsMs <= 14 * 86400_000);
-          });
-          if (pending) {
-            let payload: Record<string, unknown> = {};
-            try { payload = JSON.parse(pending.payload) as Record<string, unknown>; } catch {}
-            const account = clip(payload.account ?? "未命名账户", 40);
-            const status = clip(payload.status ?? "needs_review", 24);
-            items.push({
-              id: `invest-draft:${pending.id}`,
-              source: "invest",
-              title: `待核对账户截图草稿: ${account}`,
-              summary: clip(`draft=${pending.id} | 状态=${status} | 创建=${pending.created_at}（需人工核对后再 screenshot.confirm）`, 220),
-              occurredAt: pending.created_at,
-              urgent: false,
-            });
-          }
-        }
-      } finally {
-        db.close();
-      }
-    }
-
-    const signalsEventsPath = join(baseDir, "signals-events.jsonl");
-    if (existsSync(signalsEventsPath)) {
-      const maxAgeMs = Math.max(windowHours, 24) * 3600_000;
-      const lines = readFileSync(signalsEventsPath, "utf8").split("\n").filter(Boolean).slice(-50).reverse();
-      const seenEventIds = new Set<string>();
-      for (const line of lines) {
-        try {
-          const ev = JSON.parse(line) as Record<string, unknown>;
-          const evId = clip(ev.event_id ?? "", 64);
-          if (!evId || seenEventIds.has(evId)) continue;
-          const tsRaw = String(ev.triggered_at ?? "");
-          const tsMs = Date.parse(tsRaw);
-          if (Number.isFinite(tsMs) && now - tsMs > maxAgeMs) continue;
-          seenEventIds.add(evId);
-          const dir = clip(ev.direction ?? "WATCH", 12).toUpperCase();
-          const daysRem = typeof ev.days_remaining === "number" ? ev.days_remaining : null;
-          const isUrgent = dir === "BUY" || dir === "SELL" || (daysRem !== null && daysRem <= 1);
-          items.unshift({
-            id: `invest-signal:${evId}`,
-            source: "invest",
-            title: clip(ev.title ?? `投研信号 [${dir}]`, 90),
-            summary: clip(`${ev.fact ?? ""}（仅研究提醒，不构成自动下单）`, 220),
-            occurredAt: tsRaw || undefined,
-            urgent: isUrgent,
-          });
-          if (seenEventIds.size >= 8) break;
-        } catch {}
-      }
-    }
-
-    return { summary: { source: "invest", ok: true, count: items.length }, items };
-  } catch (err) {
-    return { summary: { source: "invest", ok: false, count: 0, error: clip(err, 160) }, items: [] };
-  }
-}
-
-export function ingestSignalsToStore(signals: CollectedSignals, store: ProactiveStore): { inserted: number; sourcesRecorded: number } {
+export function ingestSignalsToStore(
+  signals: CollectedSignals,
+  store: ProactiveStore,
+): { inserted: number; sourcesRecorded: number; changedSources: number; zeroDelta: boolean } {
+  ensureSignalCursorSchema(store.database);
   let inserted = 0;
   let sourcesRecorded = 0;
+  let changedSources = 0;
+  const nowMs = Date.parse(signals.collectedAt) || Date.now();
   for (const s of signals.sources) {
     sourcesRecorded++;
     if (!s.ok) {
       store.recordSourceError(s.source, s.error || "collection failed");
       continue;
     }
-    const obs = signals.items
-      .filter(it => it.source === s.source)
+    const sourceItems = signals.items.filter(it => it.source === s.source);
+    const nextFingerprint = sourceItemsFingerprint(sourceItems);
+    const prevCursor = getSignalCursor(store.database, s.source);
+    if (!prevCursor || prevCursor.lastFingerprint !== nextFingerprint) {
+      if (sourceItems.length > 0) changedSources++;
+    }
+    const obs = sourceItems
       .map((it, idx) => ({
         id: it.id.trim() || `${s.source}:${idx}`,
         source: s.source,
@@ -752,22 +521,53 @@ export function ingestSignalsToStore(signals: CollectedSignals, store: Proactive
       details: `${s.count} item(s)${s.filteredOut ? ` (${s.filteredOut} filtered)` : ""}`,
     });
     inserted += res.inserted;
+    immediateTx(store.database, () => {
+      store.database
+        .query(
+          "INSERT INTO signal_cursors(source, watermark, last_fingerprint, updated_at) VALUES(?, ?, ?, ?) ON CONFLICT(source) DO UPDATE SET watermark=excluded.watermark, last_fingerprint=excluded.last_fingerprint, updated_at=excluded.updated_at",
+        )
+        .run(s.source, signals.collectedAt, nextFingerprint, nowMs);
+    });
   }
-  return { inserted, sourcesRecorded };
+  return { inserted, sourcesRecorded, changedSources, zeroDelta: inserted === 0 && changedSources === 0 };
 }
 
 export function filterCollectedMessages(signals: CollectedSignals, store?: ProactiveStore): CollectedSignals {
   if (!store) return signals;
   const filters = new MessageFilterStore(store.database).list();
-  let filteredOut = 0;
-  const items = signals.items.filter(item => {
+  let msgFilteredOut = 0;
+  const afterMessageFilters = signals.items.filter(item => {
     if (item.source !== "messages" || !matchesMessageFilter(item.message ?? { text: item.summary }, filters)) return true;
-    filteredOut++;
+    msgFilteredOut++;
     return false;
   });
-  return { ...signals, items, sources: signals.sources.map(source => source.source === "messages"
-    ? { ...source, count: items.filter(item => item.source === "messages").length, filteredOut: (source.filteredOut ?? 0) + filteredOut }
-    : source) };
+  const triage = new SignalTriageRuleStore(store.database).applyToSignals(afterMessageFilters);
+  const domains = loadDomains(store.stateDir);
+  const enriched = triage.items.map(it => {
+    if (it.domainId) return it;
+    const matched = matchDomainForSignal(it, domains);
+    return matched ? { ...it, domainId: matched.id } : it;
+  });
+  const mutedBySource = new Map<string, number>();
+  const keptIds = new Set(enriched.map(i => i.id));
+  for (const item of afterMessageFilters) {
+    if (!keptIds.has(item.id)) {
+      mutedBySource.set(item.source, (mutedBySource.get(item.source) ?? 0) + 1);
+    }
+  }
+  return {
+    ...signals,
+    items: enriched,
+    sources: signals.sources.map(source => {
+      const extraMuted = (source.source === "messages" ? msgFilteredOut : 0) + (mutedBySource.get(source.source) ?? 0);
+      if (!extraMuted) return source;
+      return {
+        ...source,
+        count: enriched.filter(item => item.source === source.source).length,
+        filteredOut: (source.filteredOut ?? 0) + extraMuted,
+      };
+    }),
+  };
 }
 
 export interface CollectHighSignalOptions {
@@ -795,6 +595,8 @@ export async function collectHighSignal(
   const now = options?.now ?? new Date();
   const src = options?.sources;
   const includeOverload = options?.includeOverloadContext ?? false;
+  const domains = loadDomains(options?.store?.stateDir ?? join(homedir(), ".overload"), src?.repositories ?? DEFAULT_REPOS);
+  const investDomain = findInvestDomain(domains);
   const syncResults: Array<{ summary: SourceSummary; items: SignalItem[] }> = [];
 
   if (includeOverload) {
@@ -802,8 +604,8 @@ export async function collectHighSignal(
   }
   syncResults.push(
     collectInvestSignals({
-      baseDir: options?.investBaseDir,
-      dbPath: options?.investDbPath,
+      baseDir: options?.investBaseDir ?? investDomain?.investBaseDir,
+      dbPath: options?.investDbPath ?? investDomain?.investDbPath,
       now: now.getTime(),
       windowHours,
     }),
@@ -811,14 +613,20 @@ export async function collectHighSignal(
   const inboxDir = options?.localInboxDir ?? src?.localInbox;
   syncResults.push(collectLocalInbox(inboxDir));
 
+  const urgentMentions = collectUrgentMentionPatterns(domains);
+  const ghPrefixes = [
+    ...(process.env.OVERLOAD_GITHUB_ACCOUNT ? [`${process.env.OVERLOAD_GITHUB_ACCOUNT.trim()}/`] : []),
+    ...domains.map(d => d.ghOwnerPrefix).filter((p): p is string => Boolean(p)),
+  ];
+  const msgWatermark = options?.store ? getSignalCursor(options.store.database, "messages")?.watermark : undefined;
   const asyncTasks: Array<Promise<{ summary: SourceSummary; items: SignalItem[] }>> = [];
   if (src?.calendar !== false) asyncTasks.push(collectCalendar(now));
-  if (src?.messages !== false) asyncTasks.push(collectMessages(now, windowHours, options?.store ? new MessageFilterStore(options.store.database).list() : []));
+  if (src?.messages !== false) asyncTasks.push(collectMessages(now, windowHours, options?.store ? new MessageFilterStore(options.store.database).list() : [], urgentMentions, msgWatermark));
   if (src?.mail !== false) asyncTasks.push(collectMail(now, windowHours));
   if (src?.tasks !== false) asyncTasks.push(collectTasks());
   if (src?.documents !== false) asyncTasks.push(collectDocuments(now, windowHours));
-  if (src?.github !== false) asyncTasks.push(collectGithub());
-  const repos = src?.repositories ?? DEFAULT_REPOS;
+  if (src?.github !== false) asyncTasks.push(collectGithub(ghPrefixes));
+  const repos = src?.repositories?.length ? src.repositories : domains.map(d => d.cwd);
   if (repos.length > 0) asyncTasks.push(collectGitRepos(repos));
 
   const externalResults = await Promise.all(asyncTasks);

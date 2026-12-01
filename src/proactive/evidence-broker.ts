@@ -7,6 +7,7 @@ import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
 import { collectInvestSignals } from "./collect";
+import { findInvestDomain, loadDomains } from "./domains";
 import type { ProactiveStore } from "./store";
 import { isRecord, type ProactiveConfig, type Run, type Task } from "./types";
 
@@ -149,7 +150,7 @@ async function runCli(argv: string[], signal: AbortSignal, tailBytes?: number): 
     stdout: "pipe",
     stderr: "pipe",
     env: {
-      PATH: "/Users/example/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+      PATH: [join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].join(":"),
       HOME: homedir(),
       LANG: "en_US.UTF-8",
     },
@@ -280,12 +281,24 @@ function parsePorcelainStatus(raw: string) {
   return { branch, detached, hasCommits, entries };
 }
 
-const INVEST_REPO = "/Users/example/plugins/invest";
-const INVEST_PYTHON =
-  [join(INVEST_REPO, ".venv", "bin", "python"), "/opt/homebrew/bin/python3", "/usr/local/bin/python3"].find(p => existsSync(p))
-  ?? "python3";
+function resolveInvestRepo(stateDir?: string): string {
+  const fromDomain = findInvestDomain(loadDomains(stateDir))?.cwd?.trim();
+  if (fromDomain) return fromDomain;
+  return process.env.INVEST_TOOLS_REPO?.trim() ?? "";
+}
 
-function resolveInvestDbPath(): string {
+function resolveInvestPython(investRepo: string): string {
+  const candidates = [
+    ...(investRepo ? [join(investRepo, ".venv", "bin", "python")] : []),
+    "/opt/homebrew/bin/python3",
+    "/usr/local/bin/python3",
+  ];
+  return candidates.find(p => existsSync(p)) ?? "python3";
+}
+
+function resolveInvestDbPath(stateDir?: string): string {
+  const fromDomain = findInvestDomain(loadDomains(stateDir))?.dbPath?.trim();
+  if (fromDomain) return fromDomain;
   const fromEnv = process.env.INVEST_TOOLS_DB?.trim();
   if (fromEnv) return fromEnv;
   const dotfileDb = join(homedir(), "dotfile", "_local", "share", "invest-tools", "invest.sqlite");
@@ -297,9 +310,11 @@ async function callInvestMcpReadOnly(
   tool: string,
   args: Record<string, unknown>,
   signal: AbortSignal,
+  stateDir?: string,
 ): Promise<unknown> {
-  if (!existsSync(INVEST_REPO)) throw new Error("invest-tools repository not found");
-  const dbPath = resolveInvestDbPath();
+  const investRepo = resolveInvestRepo(stateDir);
+  if (!investRepo || !existsSync(investRepo)) throw new Error("invest-tools repository not found");
+  const dbPath = resolveInvestDbPath(stateDir);
   const payload = JSON.stringify({
     jsonrpc: "2.0",
     id: 1,
@@ -307,9 +322,9 @@ async function callInvestMcpReadOnly(
     params: { name: tool, arguments: args },
   }) + "\n";
   const proc = Bun.spawn(
-    [INVEST_PYTHON, "-m", "invest_tools.mcp_server", "--db", dbPath, "--mode", "readonly"],
+    [resolveInvestPython(investRepo), "-m", "invest_tools.mcp_server", "--db", dbPath, "--mode", "readonly"],
     {
-      cwd: INVEST_REPO,
+      cwd: investRepo,
       stdin: new Response(payload),
       stdout: "pipe",
       stderr: "pipe",
@@ -590,7 +605,7 @@ export async function runReadTool(
         const tool = reqString(request.input.tool, "tool", 80);
         const args = request.input.args === undefined ? {} : request.input.args;
         if (!isRecord(args)) throw new Error("invest_query args must be a JSON object");
-        const data = await callInvestMcpReadOnly(tool, args, signal);
+        const data = await callInvestMcpReadOnly(tool, args, signal, config.stateDir);
         result = { tool, data, trust: "local-ledger" };
         break;
       }

@@ -6,16 +6,17 @@ generated with absolute paths by `scripts/install-launchd.sh`, which also
 creates the `app.overload.*` labels and writes them to
 `~/Library/LaunchAgents`.
 
-The four active jobs are:
+The four core jobs installed by default are:
 
-- `app.overload.ingest`: keepalive ingest loop.
-- `app.overload.maintenance`: 60-second recon + watchdog interval.
+- `app.overload.ingest`: keepalive ingest loop (`src/ingest/ingest.ts`).
+- `app.overload.maintenance`: 60-second recon + watchdog + notification interval (`scripts/maintenance.sh`).
 - `app.overload.pull`: 60-second remote spool pull (`src/pull/pull.ts --once`).
-- `app.overload.web`: keepalive web dashboard server (`src/web/server.ts`, binds `127.0.0.1`).
+- `app.overload.web`: keepalive web dashboard server (`src/web/server.ts`, binds `127.0.0.1` and mints a `0600` operator session token at `~/.overload/web.token`).
 
-The optional `app.overload.orchestrator` job is installed only with
-`scripts/install-launchd.sh --with-orchestrator`; it is not part of default
-setup.
+Optional jobs enabled via explicit flags:
+
+- `app.overload.orchestrator` (`--with-orchestrator`): keepalive git-worktree orchestrator (`src/orchestrator/orchestrator.ts`), sharing the unified control database (`~/.overload/orchestrator-answers.db` / `OVERLOAD_CONTROL_PATH`).
+- `app.overload.pulse` (`--with-pulse`): 900-second unified proactive pulse (`src/proactive/cli.ts pulse`), superseding legacy standalone `watch` and `brief` LaunchAgents (which the installer automatically unloads and removes). Logs for `orchestrator` and `pulse` are written to `~/.overload/logs/{orchestrator,pulse}.{log,err}`.
 
 When the Now zone (pending decisions + hung turns) transitions from empty to
 non-empty, the maintenance job emits one aggregated macOS notification via
@@ -27,14 +28,14 @@ The watchdog depends on the ingest loop touching
 
 ## Install
 
-Run from repository root:
+Run from repository root (`--actor NAME` or `OVERLOAD_ACTOR` in the environment is required so `web` and `pulse` carry a trusted operator `decision_owner` identity):
 
 ```sh
-scripts/install-launchd.sh --install
+scripts/install-launchd.sh --install --actor <your-owner-id>
 ```
 
 Pass `--project-dir /path/to/overload` if running from outside the checkout.
-Pass `--with-orchestrator` to include the optional orchestrator job. The
+Pass `--with-orchestrator` to include the optional orchestrator job, `--with-pulse` to include the unified proactive pulse job, and `--dry-run` to preview labels and paths without modifying LaunchAgents. The
 installer locates `bun` on `PATH` and writes absolute paths into the generated
 plists.
 

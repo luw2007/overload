@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { queryHung, queryQ1 } from "../shared/queries";
+import { openSqliteDb } from "../shared/sqlite";
 import { enqueueControlEvent, getAttention, listAttention, openControl } from "../control/store";
 import type { AttentionItem } from "../control/types";
 
@@ -381,7 +382,7 @@ export async function nudgeOnce(deps: NudgeDeps): Promise<{ count: number; notif
   if (modeValue !== "shadow" && modeValue !== "send") throw new Error("OVERLOAD_NOTIFICATION_MODE must be shadow or send");
   const cycleOwner = (deps.cycleOwner ?? DEFAULT_NOTIFICATION_OWNER).trim();
   if (!cycleOwner) throw new Error("notification cycle owner identity is required");
-  const ledger = new Database(deps.ledgerPath, { readonly: true, create: false });
+  const ledger = openSqliteDb(deps.ledgerPath, { readonly: true, create: false, caller: "nudgeOnce" });
   const control = openControl(deps.controlPath);
   try {
     const legacySubjects = collectLegacySubjects(ledger);

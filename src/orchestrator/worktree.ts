@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { realpathSync } from "node:fs";
 import type { Database } from "bun:sqlite";
-import { getTask, listTasks, type Task } from "./store";
+import { getTask, listTasks, type Task } from "../control/store";
 
 export type CommandExecutor = (cmd: string, args: string[], opts?: { cwd?: string }) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
 

@@ -6,13 +6,13 @@ import { tmpdir } from "node:os";
 import { mkdtempSync } from "node:fs";
 import { ControlError, ensureControlSchema, createWork, upsertAttention, getWork, resolveAttentionDecision } from "./store";
 import { openControl } from "./store";
-import { openStore } from "../orchestrator/store";
+import { openStore } from "../control/store";
 import { openMailbox } from "../decision-bot/mailbox";
 import { createObject, createProblem, linkProblemObject } from "./context-pool";
 import { fetchOnDemand } from "./on-demand-fetcher";
 import { collectFacts, collectAndSpool } from "../orchestrator/context-collector";
 import { ingestContextSpool } from "./context-ingest";
-import { openStore as openOrchStore } from "../orchestrator/store";
+import { openStore as openOrchStore } from "../control/store";
 import { mkdtempSync as mktmp } from "node:fs";
 import type { Contract } from "./types";
 

@@ -80,7 +80,7 @@ prefix=app.overload
 # Older installs used a reverse-DNS prefix ending in .overload; any leftover
 # plist matching this glob is unloaded and removed on install/uninstall.
 legacy_glob='works.*.overload.*.plist'
-retired_proactive_labels='watch brief'
+retired_proactive_labels='watch brief tasks'
 labels='ingest maintenance pull web'
 all_labels='ingest maintenance pull web orchestrator pulse'
 if [ "$with_orchestrator" -eq 1 ]; then labels="$labels orchestrator"; fi

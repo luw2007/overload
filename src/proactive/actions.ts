@@ -2,7 +2,10 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync } from "node:fs";
 import { link, mkdir, open, readFile, realpath, unlink } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { recordOutboundMessage } from "../adapters/store";
+import { computeScopeFingerprint, getTarget } from "../decision-bot/mailbox";
 import { executeGithubPullRequest, readGithubPolicy, validateGithubAction, type ActionExecutionResult } from "./github-action";
 import { submitAndReconcileOutboxDecision } from "./outbox-bridge";
 import { payloadDigest, type ProactiveStore } from "./store";
@@ -11,7 +14,9 @@ import { isRecord, type Approval, type ProactiveConfig } from "./types";
 type CommandResult = { stdout: string; stderr: string; code: number | null };
 
 const GH = "/opt/homebrew/bin/gh";
-const LARK = "/Users/example/.local/bin/lark-cli";
+const LARK = existsSync(join(homedir(), ".local", "bin", "lark-cli"))
+  ? join(homedir(), ".local", "bin", "lark-cli")
+  : "lark-cli";
 
 function failed(error: string): ActionExecutionResult {
   return { status: "failed", result: { error } };
@@ -27,7 +32,11 @@ async function runCommand(cmd: string, args: string[], input: string, env: Recor
   const deferred = Promise.withResolvers<CommandResult>();
   const child = spawn(cmd, args, {
     cwd: "/",
-    env: { PATH: "/Users/example/.local/bin:/opt/homebrew/bin:/usr/bin:/bin", HOME: process.env.HOME || "/", ...env },
+    env: {
+      PATH: [join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].join(":"),
+      HOME: process.env.HOME || homedir() || "/",
+      ...env,
+    },
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -179,6 +188,13 @@ async function larkMessage(
     if (!messageData || typeof messageData.message_id !== "string") {
       return uncertain("Lark accepted request but returned an unrecognizable receipt.");
     }
+    recordOutboundMessage(store.database, {
+      messageId: messageData.message_id,
+      chatId: data.receiveId,
+      workId: approval.taskId,
+      cardKind: "action_message",
+      identityMode: "bot",
+    });
     store.addEvent("lark_message", "Lark message dispatched with receipt.", approval.id, { messageId: messageData.message_id });
     return { status: "succeeded", result: { messageId: messageData.message_id } };
   } catch (error) {
@@ -238,6 +254,24 @@ export async function executeProactiveAction(
     || JSON.stringify(persisted.action) !== JSON.stringify(approval.action)
   ) {
     return failed("Claimed immutable approval envelope does not match store");
+  }
+  const target = getTarget(store.database, "proactive", approval.id);
+  if (target?.scopeFingerprint) {
+    const scopeDir =
+      typeof target.scope.worktree === "string" && target.scope.worktree
+        ? target.scope.worktree
+        : typeof target.scope.repo === "string" && target.scope.repo.startsWith("/")
+          ? target.scope.repo
+          : undefined;
+    if (scopeDir) {
+      const targetPaths = Array.isArray(target.scope.target_paths)
+        ? target.scope.target_paths.filter((p): p is string => typeof p === "string")
+        : undefined;
+      const liveFp = computeScopeFingerprint(scopeDir, targetPaths);
+      if (!liveFp || liveFp !== target.scopeFingerprint) {
+        return failed("Blocked: scope_fingerprint mismatch — repository HEAD or dirty state drifted since approval");
+      }
+    }
   }
   const data = isRecord(approval.action.payload) ? approval.action.payload : undefined;
   if (!data) return failed("Action payload must be an object");

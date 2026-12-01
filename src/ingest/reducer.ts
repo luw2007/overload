@@ -220,6 +220,16 @@ function applySessionEvent(db: Database, row: JournalRow, detail: Record<string,
 
 function applyRequestEvent(db: Database, row: JournalRow, detail: Record<string, unknown>): false | "orphaned" | "unrecognized_resolution" {
   if (row.kind === "emitter_drained") return orphanDrainedEmitter(db, row, detail) ? "orphaned" : false;
+  if (row.kind === "emitter_dead") {
+    const emitterId = stringDetail(detail, "emitter_id");
+    if (emitterId) {
+      const changed = db
+        .query("UPDATE requests SET state='orphaned', resolved_at=? WHERE (origin_emitter_id=? OR writer_id=?) AND state='pending'")
+        .run(row.at, emitterId, emitterId).changes;
+      if (changed > 0) return "orphaned";
+    }
+    return false;
+  }
   if (row.kind === "session_ended" || (row.kind === "settled" && platformFor(row.stable_id) === "cmux")) {
     db.query("UPDATE requests SET state='orphaned', resolved_at=? WHERE stable_id=? AND writer_id=? AND state='pending'").run(row.at, row.stable_id, row.writer_id);
     return false;
@@ -261,7 +271,7 @@ function applyRequestEvent(db: Database, row: JournalRow, detail: Record<string,
 function orphanDrainedEmitter(db: Database, row: JournalRow, detail: Record<string, unknown>): boolean {
   const emitterId = stringDetail(detail, "emitter_id"); if (!emitterId) return false;
   const stableId = stringDetail(detail, "stable_id") ?? null;
-  const orphaned = db.query("UPDATE requests SET state='orphaned', resolved_at=? WHERE origin_emitter_id=? AND state='pending'").run(row.at, emitterId).changes > 0;
+  const orphaned = db.query("UPDATE requests SET state='orphaned', resolved_at=? WHERE (origin_emitter_id=? OR writer_id=?) AND state='pending'").run(row.at, emitterId, emitterId).changes > 0;
   const last = db.query("SELECT seq, at FROM journal_all WHERE emitter_id=? AND ingest_seq<? ORDER BY ingest_seq DESC LIMIT 1").get(emitterId, row.ingest_seq) as { seq: number; at: number } | null;
   // Review P2 M3: duplicate emitter_drained findings (recon restart + ingest
   // lag) must not create duplicate tail gaps — one drained tail per emitter.

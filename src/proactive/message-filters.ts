@@ -51,7 +51,7 @@ function substantiveLength(text: string): number {
   return Array.from(normalizeVariables(text).replace(/<(?:date|time|id|n)>|[\s\p{P}\p{S}]/gu, "")).length;
 }
 function riskMarkers(text: string): string {
-  return [...new Set(text.normalize("NFKC").toLowerCase().match(/@负责人|@operator|\bp[0-5]\b|\burgent\b|\basap\b|\berror\b|\bfailed\b|告警|阻塞|失败|故障|紧急/g) ?? [])].sort().join(",");
+  return [...new Set(text.normalize("NFKC").toLowerCase().match(/(?<![\p{L}\p{N}._-])@[\p{L}\p{N}._-]{1,24}|\bp[0-5]\b|\burgent\b|\basap\b|\berror\b|\bfailed\b|告警|阻塞|失败|故障|紧急/gu) ?? [])].sort().join(",");
 }
 function bigrams(text: string): Set<string> {
   const chars = Array.from(text);

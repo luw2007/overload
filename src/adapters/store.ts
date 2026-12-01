@@ -1,15 +1,45 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import { isSchemaEnsured, markSchemaEnsured } from "../shared/sqlite";
 import type {
  ChannelEvent,
  ChannelAddress,
  ChannelMessage,
  SessionReference,
 } from "./types";
+
+export type OutboundCardKind =
+ | "brief"
+ | "watch"
+ | "decision"
+ | "progress"
+ | "turn_reply"
+ | "spawn_root"
+ | "action_message";
+
+export interface OutboundLedgerEntry {
+ messageId: string;
+ chatId: string;
+ rootMessageId?: string | null;
+ threadId?: string | null;
+ conversationId?: string | null;
+ workId?: string | null;
+ itemId?: string | null;
+ cardKind: OutboundCardKind;
+ identityMode?: "bot" | "user";
+ createdAt?: number;
+}
+
 export function ensureAdapterSchema(db: Database): void {
+ if (
+  isSchemaEnsured(db, "adapter") &&
+  db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_outbound_ledger'").get()
+ ) {
+  return;
+ }
  db.exec(`
 CREATE TABLE IF NOT EXISTS channel_inbound(instance_id TEXT NOT NULL,event_id TEXT NOT NULL,payload TEXT NOT NULL,received_at INTEGER NOT NULL,PRIMARY KEY(instance_id,event_id));
-CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,binding_key TEXT UNIQUE NOT NULL,address TEXT NOT NULL,owner_id TEXT NOT NULL,session_reference TEXT,work_id TEXT,coordinator_work_id TEXT,provider TEXT,model TEXT,created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,binding_key TEXT UNIQUE NOT NULL,address TEXT NOT NULL,owner_id TEXT NOT NULL,session_reference TEXT,work_id TEXT,coordinator_work_id TEXT,provider TEXT,model TEXT,cwd TEXT,created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS conversation_turns(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,sequence INTEGER NOT NULL,text TEXT NOT NULL,state TEXT NOT NULL,output TEXT,reason TEXT,created_at INTEGER NOT NULL,source_message_id TEXT,received_reaction_id TEXT,reaction_state TEXT NOT NULL DEFAULT 'pending',UNIQUE(conversation_id,sequence));
 CREATE TABLE IF NOT EXISTS channel_deliveries(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,business_key TEXT UNIQUE NOT NULL,payload TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',message_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0,reason TEXT);
 CREATE TABLE IF NOT EXISTS approval_channel_bindings(consumer_owner TEXT NOT NULL,approval_id TEXT NOT NULL,target_version TEXT NOT NULL,session_id TEXT NOT NULL,turn_id TEXT NOT NULL,tool_call_id TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'active',created_at INTEGER NOT NULL,PRIMARY KEY(consumer_owner,approval_id,target_version));
@@ -17,6 +47,20 @@ CREATE TABLE IF NOT EXISTS runtime_ownership(session_id TEXT PRIMARY KEY,owner_t
 CREATE TABLE IF NOT EXISTS channel_runtime_events(event_id TEXT NOT NULL,session_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(session_id,event_id));
 CREATE TABLE IF NOT EXISTS runtime_decisions(item_id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,turn_id TEXT NOT NULL,request_id TEXT NOT NULL,receipt_id TEXT,dispatch_state TEXT NOT NULL DEFAULT 'pending');
 CREATE TABLE IF NOT EXISTS channel_card_bindings(item_id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,message_id TEXT,last_revision INTEGER NOT NULL DEFAULT 0,last_state TEXT,material_fingerprint TEXT);
+CREATE TABLE IF NOT EXISTS channel_outbound_ledger(
+ message_id TEXT PRIMARY KEY,
+ chat_id TEXT NOT NULL,
+ root_message_id TEXT,
+ thread_id TEXT,
+ conversation_id TEXT,
+ work_id TEXT,
+ item_id TEXT,
+ card_kind TEXT NOT NULL CHECK(card_kind IN ('brief','watch','decision','progress','turn_reply','spawn_root','action_message')),
+ identity_mode TEXT NOT NULL DEFAULT 'bot' CHECK(identity_mode IN ('bot','user')),
+ created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbound_ledger_work ON channel_outbound_ledger(work_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_outbound_ledger_conv ON channel_outbound_ledger(conversation_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS channel_progress(
  turn_id TEXT PRIMARY KEY,
  conversation_id TEXT NOT NULL,
@@ -74,9 +118,67 @@ CREATE INDEX IF NOT EXISTS conversations_created_at_id ON conversations(created_
   db.exec("ALTER TABLE conversations ADD COLUMN model TEXT");
  if (!conversationColumns.has("coordinator_work_id"))
   db.exec("ALTER TABLE conversations ADD COLUMN coordinator_work_id TEXT");
+ if (!conversationColumns.has("cwd"))
+  db.exec("ALTER TABLE conversations ADD COLUMN cwd TEXT");
  const cardColumns = db.query("PRAGMA table_info(channel_card_bindings)").all() as { name: string }[];
  if (!cardColumns.some(column => column.name === "material_fingerprint"))
   db.exec("ALTER TABLE channel_card_bindings ADD COLUMN material_fingerprint TEXT");
+ markSchemaEnsured(db, "adapter");
+}
+
+export function recordOutboundMessage(db: Database, entry: OutboundLedgerEntry): void {
+ ensureAdapterSchema(db);
+ db.run(
+  `INSERT INTO channel_outbound_ledger(
+    message_id,chat_id,root_message_id,thread_id,conversation_id,work_id,item_id,card_kind,identity_mode,created_at
+  ) VALUES(?,?,?,?,?,?,?,?,?,?)
+  ON CONFLICT(message_id) DO UPDATE SET
+    root_message_id=COALESCE(excluded.root_message_id,channel_outbound_ledger.root_message_id),
+    thread_id=COALESCE(excluded.thread_id,channel_outbound_ledger.thread_id),
+    conversation_id=COALESCE(excluded.conversation_id,channel_outbound_ledger.conversation_id),
+    work_id=COALESCE(excluded.work_id,channel_outbound_ledger.work_id),
+    item_id=COALESCE(excluded.item_id,channel_outbound_ledger.item_id)`,
+  [
+   entry.messageId,
+   entry.chatId,
+   entry.rootMessageId ?? null,
+   entry.threadId ?? null,
+   entry.conversationId ?? null,
+   entry.workId ?? null,
+   entry.itemId ?? null,
+   entry.cardKind,
+   entry.identityMode ?? "bot",
+   entry.createdAt ?? Date.now(),
+  ],
+ );
+}
+
+export function lookupOutboundMessage(
+ db: Database,
+ messageId: string,
+): {
+ message_id: string;
+ chat_id: string;
+ root_message_id: string | null;
+ thread_id: string | null;
+ conversation_id: string | null;
+ work_id: string | null;
+ item_id: string | null;
+ card_kind: OutboundCardKind;
+} | null {
+ ensureAdapterSchema(db);
+ return db
+  .query("SELECT message_id,chat_id,root_message_id,thread_id,conversation_id,work_id,item_id,card_kind FROM channel_outbound_ledger WHERE message_id=?")
+  .get(messageId) as {
+  message_id: string;
+  chat_id: string;
+  root_message_id: string | null;
+  thread_id: string | null;
+  conversation_id: string | null;
+  work_id: string | null;
+  item_id: string | null;
+  card_kind: OutboundCardKind;
+ } | null;
 }
 // The root message is the conversation key, so a topic's first message and its follow-ups share one
 // conversation. Addresses without a root (other channels, rows written before the split) keep keying on
@@ -99,6 +201,7 @@ export type Conversation = {
  coordinator_work_id: string | null;
  provider: string | null;
  model: string | null;
+ cwd?: string | null;
  created_at: number;
 };
 export type StoredTurn = {
@@ -193,12 +296,26 @@ export function acceptMessage(
    if (!conversation) {
     const id = randomUUID();
     db.run(
-     "INSERT INTO conversations(id,binding_key,address,owner_id,work_id,coordinator_work_id,created_at) VALUES(?,?,?,?,?,?,?)",
-     [id, binding, JSON.stringify(event.address), ownerId, workId, workId, event.receivedAt],
+     "INSERT INTO conversations(id,binding_key,address,owner_id,work_id,coordinator_work_id,cwd,created_at) VALUES(?,?,?,?,?,?,?,?)",
+     [
+      id,
+      binding,
+      JSON.stringify(event.address),
+      ownerId,
+      workId ?? event.spawnedWorkId ?? null,
+      workId,
+      event.cwd ?? null,
+      event.receivedAt,
+     ],
     );
     conversation = db
      .query("SELECT * FROM conversations WHERE id=?")
      .get(id) as Conversation;
+   } else if (event.cwd && !conversation.cwd) {
+    db.run("UPDATE conversations SET cwd=? WHERE id=?", [event.cwd, conversation.id]);
+    conversation = db
+     .query("SELECT * FROM conversations WHERE id=?")
+     .get(conversation.id) as Conversation;
    }
    const row = db
     .query(

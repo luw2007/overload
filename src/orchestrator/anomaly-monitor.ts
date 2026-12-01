@@ -1,15 +1,14 @@
 import { Database } from "bun:sqlite";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { getTask, transition, type Task } from "./store";
+import { getTask, transition, type Task } from "../control/store";
 import { SpoolWriter } from "./spool";
 import { defaultPidAlive, type CommandExecutor } from "./worktree";
-import { probeRunnerLiveness, taskOrigin } from "./runner";
+import { probeRunnerLiveness } from "./runner";
 import {
   DEFAULT_THRESHOLDS,
   evaluateAnomaly,
-  normalizeFingerprint,
   THRESHOLD_VERSION,
   type AnomalyResult,
   type AnomalyThresholds,
@@ -29,134 +28,20 @@ import {
 } from "./anomaly-store";
 import { parseStructuredCheckOutput } from "./evidence";
 import { enqueueControlEvent, getAttention, getWork, reviseContract, upsertAttention } from "../control/store";
-import type { AttentionItem } from "../control/types";
-import { closeTarget, consumeDecision, getTarget, openMailbox, registerTarget, receipt } from "../decision-bot/mailbox";
+import { closeTarget, consumeDecision, getTarget, openMailbox, receipt } from "../decision-bot/mailbox";
 import { requestApproval } from "./approval";
-import { repairAttentionTargetBinding } from "./approval-binding";
+import {
+  buildAnomalyEvidenceOp,
+  computeChurnTotalOp,
+  detectWeakSignalsOp,
+  repairAnomalyIntents,
+  type CardIntentRow,
+  type WeakProbeState,
+} from "./anomaly-probes";
+
+export { repairAnomalyIntents };
 
 const STOP_CONFIRM_GRACE_MS = 5 * 60 * 1000;
-const CARD_TTL_MS = 24 * 60 * 60 * 1000;
-
-// §9：弱信号启发式跨窗状态。每条启发式独立计数，连续 N 窗命中才投 weak 卡。
-type WeakProbeState = {
-  windowAt: number; // 已评估过的最新采样窗 window_at（同窗不重复计数）
-  repeatTool: number;
-  errorFp: number;
-  noGrowth: number;
-  projected: boolean; // 已投过卡，避免同条 streak 重复投影
-};
-
-type CardIntentRow = {
-  item_id: string;
-  task_id: string;
-  work_id: string | null;
-  signal_kind: string;
-  fingerprint: string | null;
-  stop_state: string;
-  evidence: string;
-  threshold_version: string;
-  created_at: number;
-  repaired_at: number | null;
-  control_event_id: string | null;
-};
-
-// §8：与 approval_intents → repairApprovalIntents 同构。anomaly_card_intents 在 orchestrator DB
-// 事务内写入（与 stop_state/events/预算同提交）；本函数把它幂等投影到独立的 answers/control DB。
-// 崩溃后重跑不会重复建卡：同 item_id 已存在时用 expected_revision 原地更新，并重置 repaired_at。
-export function repairAnomalyIntents(db: Database, answers: Database, now: number = Date.now()): number {
-  let repaired = 0;
-  const rows = db.query("SELECT * FROM anomaly_card_intents WHERE repaired_at IS NULL").all() as CardIntentRow[];
-  // Only undecided versionless cards need an upgrade; historical repaired intents
-  // remain outside the normal tick's replay path.
-  const legacy = answers.query("SELECT item_id FROM control_attention WHERE consumer_owner='orchestrator' AND item_id LIKE 'anomaly:%' AND state='open' AND effect_state='not_started' AND json_type(evidence,'$.target_version') IS NULL").all() as { item_id: string }[];
-  const source = db.query("SELECT * FROM anomaly_card_intents WHERE item_id=? AND repaired_at IS NOT NULL");
-  for (const item of legacy) {
-    const row = source.get(item.item_id) as CardIntentRow | null;
-    if (row) rows.push(row);
-  }
-  for (const row of rows) {
-    const existing = getAttention(answers, row.item_id);
-    if (row.repaired_at !== null && (!existing || existing.evidence.target_version !== undefined || existing.state !== "open" || existing.effect_state !== "not_started")) continue;
-    let evidence: Record<string, unknown>;
-    try {
-      evidence = JSON.parse(row.evidence) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    if (!row.work_id) continue;
-    const work = getWork(answers, row.work_id);
-    if (!work || work.state !== "active") continue;
-    const task = getTask(db, row.task_id);
-    const owner = work.contract?.decision_owner ?? "operator";
-    const conclusion = typeof evidence.conclusion === "string" ? evidence.conclusion : `异常信号触发：${row.signal_kind}`;
-    const options = Array.isArray(evidence.options) ? (evidence.options as string[]) : ["stop"];
-    const urgency = row.stop_state === "stop_unconfirmed" ? "now" : "inbox";
-    const intent = {
-      consumerOwner: "orchestrator" as const,
-      approvalId: row.item_id,
-      question: conclusion,
-      options,
-      effect: "anomaly_decision",
-      scope: { task_id: row.task_id, work_id: row.work_id, signal_kind: row.signal_kind },
-      evidence,
-      expiresAt: row.repaired_at !== null ? existing!.expires_at ?? 0 : now + CARD_TTL_MS,
-      decisionMode: "human_only" as const,
-      workId: row.work_id,
-      contractRevision: work.revision,
-      attemptId: task?.attempt_id ?? undefined,
-    };
-    if (row.repaired_at !== null) {
-      const eventId = answers.transaction(() => repairAttentionTargetBinding(answers, getAttention(answers, row.item_id), intent, "conclusion", now)).immediate();
-      if (eventId) {
-        db.run("UPDATE anomaly_card_intents SET control_event_id=? WHERE item_id=?", [eventId, row.item_id]);
-        repaired++;
-      }
-      continue;
-    }
-    let item: AttentionItem;
-    let eventId: string | undefined;
-    answers.transaction(() => {
-      const existing = getAttention(answers, row.item_id);
-      const current = getTarget(answers, "orchestrator", row.item_id);
-      if ((current && current.state !== "active") || (existing && (existing.state !== "open" || existing.effect_state !== "not_started"))) return;
-      const target = registerTarget(answers, intent);
-      item = upsertAttention(
-        answers,
-        {
-          item_id: row.item_id,
-          work_id: row.work_id!,
-          state: "open",
-          effect_state: "not_started",
-          urgency,
-          conclusion,
-          trigger: `异常信号触发：${row.signal_kind}`,
-          impact: `继续运行预计持续消耗预算，现场可能继续偏离验收。stop_state=${row.stop_state}`,
-          recommendation: options.includes("clean_restart") ? "clean_restart" : options[0] ?? "stop",
-          options,
-          owner,
-          expires_at: intent.expiresAt,
-          source_link: `cmux://work/${row.work_id}/task/${row.task_id}`,
-          approval_id: row.item_id,
-          consumer_owner: "orchestrator",
-          contract_revision: work.revision,
-          decision_mode: "human_only",
-          evidence: { ...evidence, target_version: target.targetVersion },
-          ...(existing ? { expected_revision: existing.revision } : {}),
-        },
-        now,
-      );
-      eventId = enqueueControlEvent(
-        answers,
-        { entity_id: item.item_id, entity_version: item.revision, kind: "attention.opened", work_id: row.work_id!, item_id: item.item_id, payload: { attention: item } },
-        now,
-      );
-    }).immediate();
-    if (!eventId) continue;
-    db.run("UPDATE anomaly_card_intents SET repaired_at=?, control_event_id=? WHERE item_id=?", [now, eventId!, row.item_id]);
-    repaired++;
-  }
-  return repaired;
-}
 
 // 异常信号监视器：采样 git churn + 结构化检查，调用纯检测函数，
 // 对机器可验的信号围栏（请求 runner 停止并投影决策卡），对弱信号只投 Inbox。
@@ -324,119 +209,8 @@ export class AnomalyMonitor {
     await this.fence(task, result, now, result.kind);
   }
 
-  // ---- §9：弱信号三条启发式 ----
-  // 任一启发式连续 invariant_flat_windows 窗命中才返回命中的启发式名；否则返回 null。
-  // 所有探测只读；ledger 不可读/日志缺失时静默跳过该条。
   private async detectWeakSignals(task: Task, samples: SignalSample[], now: number): Promise<string | null> {
-    const latestWindowAt = samples.length ? samples[samples.length - 1].window_at : now;
-    const state = this.weakProbes.get(task.task_id) ?? { windowAt: -1, repeatTool: 0, errorFp: 0, noGrowth: 0, projected: false };
-    if (state.windowAt === latestWindowAt) return state.projected ? null : null; // 同窗不重复计数
-    state.windowAt = latestWindowAt;
-
-    let repeatTool = false;
-    try { repeatTool = this.probeRepeatedTool(task); } catch { repeatTool = false; }
-    let errorFp = false;
-    try { errorFp = this.probeRepeatedErrorFp(task); } catch { errorFp = false; }
-    let noGrowth = false;
-    try { noGrowth = this.probeNoGrowth(samples); } catch { noGrowth = false; }
-
-    state.repeatTool = repeatTool ? state.repeatTool + 1 : 0;
-    state.errorFp = errorFp ? state.errorFp + 1 : 0;
-    state.noGrowth = noGrowth ? state.noGrowth + 1 : 0;
-
-    const threshold = this.thresholds.invariant_flat_windows;
-    const fired: string | null =
-      state.repeatTool >= threshold ? "repeated_tool"
-      : state.errorFp >= threshold ? "repeated_error_fp"
-      : state.noGrowth >= threshold ? "no_growth"
-      : null;
-
-    if (fired) {
-      state.projected = true;
-    } else if (!repeatTool && !errorFp && !noGrowth) {
-      state.projected = false; // 出现进展，允许未来再次投卡
-    }
-    this.weakProbes.set(task.task_id, state);
-    return fired;
-  }
-
-  // 启发式 1：同一工具/命令在无状态变化下连续重复 ≥3 次。
-  // 优先读 ledger journal 的 tool_activity；结构不支持时退化为不命中（日志命令行提取与启发式2重叠）。
-  private probeRepeatedTool(task: Task): boolean {
-    if (!task.attempt_id) return false;
-    let db: Database | null = null;
-    try {
-      db = new Database(this.ledgerPath, { readonly: true });
-      const origin = taskOrigin(task.task_id, task.attempt_id);
-      const session = db.query("SELECT stable_id FROM sessions WHERE origin=? ORDER BY created_at DESC LIMIT 1").get(origin) as { stable_id: string } | undefined;
-      if (!session) return false;
-      const rows = db
-        .query("SELECT detail FROM journal_all WHERE stable_id=? AND kind='tool_activity' ORDER BY ingest_seq DESC LIMIT 20")
-        .all(session.stable_id) as { detail: string | null }[];
-      if (rows.length < 3) return false;
-      // rows DESC；转成时间正序，提取 tool 名，change=true 视为有状态变化（打断重复）。
-      const tools: string[] = [];
-      for (let i = rows.length - 1; i >= 0; i--) {
-        try {
-          const d = JSON.parse(rows[i].detail ?? "{}") as { tool?: string; tool_name?: string; change?: boolean };
-          if (d.change === true) { tools.push("__change__"); continue; }
-          const tool = d.tool ?? d.tool_name;
-          if (tool) tools.push(String(tool));
-        } catch { /* 跳过坏行 */ }
-      }
-      let run = 1;
-      for (let i = tools.length - 1; i > 0; i--) {
-        if (tools[i] === tools[i - 1] && tools[i] !== "__change__") run++;
-        else break;
-      }
-      return run >= 3;
-    } catch {
-      return false;
-    } finally {
-      db?.close();
-    }
-  }
-
-  // 启发式 2：最新 runner 日志中同一归一化错误指纹出现 ≥3 次。
-  private probeRepeatedErrorFp(task: Task): boolean {
-    const dir = join(this.artifactsDir, task.task_id);
-    let names: string[];
-    try {
-      names = readdirSync(dir).filter((f) => /^runner-.*\.log$/.test(f));
-    } catch {
-      return false;
-    }
-    if (names.length === 0) return false;
-    // 取修改时间最新的日志文件
-    let latest: string | null = null;
-    let latestMtime = -1;
-    for (const n of names) {
-      try {
-        const st = statSync(join(dir, n));
-        if (st.mtimeMs > latestMtime) { latestMtime = st.mtimeMs; latest = n; }
-      } catch { /* 跳过 */ }
-    }
-    if (!latest) return false;
-    let text: string;
-    try { text = readFileSync(join(dir, latest), "utf8"); } catch { return false; }
-    const counts = new Map<string, number>();
-    for (const line of text.split("\n")) {
-      if (!/error|fail|exception|traceback/i.test(line)) continue;
-      const fp = normalizeFingerprint(line);
-      counts.set(fp, (counts.get(fp) ?? 0) + 1);
-    }
-    for (const n of counts.values()) if (n >= 3) return true;
-    return false;
-  }
-
-  // 启发式 3：采样窗内无产物增长（commit_count 与 diff 近 3 窗均无上升）。
-  private probeNoGrowth(samples: SignalSample[]): boolean {
-    if (samples.length < 3) return false;
-    const last = samples.slice(-3);
-    const ccGrew = last[2].commit_count > last[0].commit_count;
-    const d0 = last[0].diff_added + last[0].diff_deleted;
-    const d2 = last[2].diff_added + last[2].diff_deleted;
-    return !ccGrew && d2 <= d0;
+    return detectWeakSignalsOp(this.weakProbes, this.thresholds, this.ledgerPath, this.artifactsDir, task, samples, now);
   }
 
   // ---- §7：信号解除自动清退 ----
@@ -538,48 +312,11 @@ export class AnomalyMonitor {
   }
 
   private computeChurnTotal(workId: string | null | undefined): number {
-    if (!workId) return 0;
-    const rows = getSignalSamples(this.db, workId, 100);
-    return rows.reduce((acc, s) => acc + s.diff_added + s.diff_deleted, 0);
+    return computeChurnTotalOp(this.db, workId);
   }
 
-  // §6.2/§4.2：churn_total 为该 work_id 全部采样窗 diff_added+diff_deleted 的累计，不得用 commit_count 代替。
-  private buildEvidence(task: Task, result: AnomalyResult, stopState: string, now: number, churnTotal: number): Record<string, unknown> {
-    const kind = result.kind ?? "weak";
-    let conclusion: string;
-    if (kind === "fix_loop_exhausted") {
-      conclusion = `同一检查连续 ${result.snapshot?.fix_rounds_same_fingerprint ?? 0} 轮未通过，改动未带来新进展`;
-    } else if (kind === "divergence_detected") {
-      conclusion = `近 ${result.snapshot?.sampled_windows ?? 0} 窗改动量上升至常态 ${(result.snapshot?.churn_rate ?? 0).toFixed(1)} 倍，无检查项转为通过`;
-    } else {
-      conclusion = "无机器可验结论，依据为行为重复";
-    }
-    // §6.3：weak 信号无机器预算，选项收敛为 stop；machine 信号保留完整选项。
-    const options = result.confidence === "machine"
-      ? ["clean_restart", "continue_with_budget", "narrow_or_redirect", "stop"]
-      : ["stop"];
-    const budgetNow = task.work_id ? getAnomalyBudget(this.db, task.work_id) : null;
-    const budgetConsumed = {
-      fix_rounds: result.snapshot?.fix_rounds_same_fingerprint ?? budgetNow?.fix_rounds_consumed ?? 0,
-      churn_total: churnTotal,
-      duration_ms: result.snapshot ? Math.max(0, result.snapshot.triggered_at - result.snapshot.first_seen_at) : 0,
-      trigger_count: budgetNow?.trigger_count ?? 0,
-    };
-    return {
-      signal_kind: result.kind,
-      signal_confidence: result.confidence,
-      fingerprint: result.fingerprint,
-      signal_snapshot: result.snapshot,
-      budget_consumed: budgetConsumed,
-      blocked_invariant: result.blocked_invariant,
-      task_id: task.task_id,
-      attempt_id: task.attempt_id,
-      stop_state: stopState,
-      resume_state: "stopped",
-      threshold_version: THRESHOLD_VERSION,
-      conclusion,
-      options,
-    };
+  private buildEvidence(task: Task, result: AnomalyResult, stopState: string, _now: number, churnTotal: number): Record<string, unknown> {
+    return buildAnomalyEvidenceOp(this.db, task, result, stopState, churnTotal);
   }
 
   private upsertCardIntent(task: Task, result: AnomalyResult, stopState: string, itemId: string, now: number, churnTotal: number, evidence?: Record<string, unknown>): void {

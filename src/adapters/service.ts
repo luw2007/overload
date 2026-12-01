@@ -6,6 +6,7 @@ import {
  getAttention,
  getAttentionMaterial,
  resolveAttention,
+ upsertAttention,
 } from "../control/store";
 import {
  endGrantsForSession,
@@ -575,13 +576,14 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
     .get(c.id) as StoredTurn | null;
    if (!turn && !c.session_reference) return;
    let handle = this.handles.get(c.id);
+   const effectiveCwd = c.cwd ?? this.config.cwd;
    const reference = c.session_reference
     ? (JSON.parse(c.session_reference) as SessionReference)
     : {
        runtimeKind: this.config.runtime.kind,
        sessionId: randomUUID(),
        ownerId: c.id,
-       cwd: this.config.cwd,
+       cwd: effectiveCwd,
       };
    const now = Date.now();
    const leased = this.db.run(
@@ -603,7 +605,7 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
      handle = await this.config.runtime.start({
       sessionId,
       ownerId: c.id,
-      cwd: this.config.cwd,
+      cwd: effectiveCwd,
       provider: c.provider ?? this.config.provider,
       model: c.model ?? this.config.model,
       coordinator: this.config.coordinator?.(c, reference),

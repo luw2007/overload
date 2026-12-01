@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeLedger, scanOnce } from "./ingest";
 import { archiveJournal, pruneJournalCapacity } from "./archive";
@@ -102,6 +102,33 @@ test("capacity pruning deletes at most one batch per call and converges across c
     expect(db.query("SELECT COUNT(*) n FROM journal_all").get()).toEqual({ n: 10 });
     expect(pruneJournalCapacity(db, 10, 8)).toBe(0);
   } finally {
+    db.close();
+  }
+});
+
+test("capacity pruning bounds count scans and candidate reads even after heartbeat noise is exhausted", () => {
+  const db = capacityLedger(Array.from({ length: 60 }, (_, index) => [
+    index < 3 ? "heartbeat" : "tool_activity",
+    ["journal_30d", "journal_7d", "journal"][index % 3],
+  ] as [string, string]), 58);
+  const query = spyOn(db, "query");
+  try {
+    expect(pruneJournalCapacity(db, 20, 8)).toBe(8);
+    expect(pruneJournalCapacity(db, 20, 8)).toBe(8);
+    // An unbounded COUNT under the writer lock is a lock-timeout regression,
+    // even though the subsequent DELETE still removes only one small batch.
+    for (const [sql] of query.mock.calls) {
+      if (/^SELECT (?:COUNT\(\*\)|ingest_seq)/i.test(sql)) expect(sql).toMatch(/LIMIT \?/);
+    }
+    query.mockRestore();
+    expect(db.query("SELECT ingest_seq FROM journal_all ORDER BY ingest_seq").all())
+      .toEqual(Array.from({ length: 44 }, (_, index) => ({ ingest_seq: index + 17 })));
+    let guard = 0;
+    while (pruneJournalCapacity(db, 20, 8) > 0) expect(++guard).toBeLessThan(10);
+    expect(db.query("SELECT COUNT(*) n FROM journal_all").get()).toEqual({ n: 20 });
+    expect(db.query("SELECT COUNT(*) n FROM journal_all WHERE ingest_seq>58").get()).toEqual({ n: 2 });
+  } finally {
+    query.mockRestore();
     db.close();
   }
 });

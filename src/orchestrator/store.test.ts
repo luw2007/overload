@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs"; import { tmpdir } from "node:os"; import { join } from "node:path";
-import { addTask, claim, getTask, openStore, transition } from "./store";
+import { addTask, claim, getTask, openStore, transition } from "../control/store";
 const BASE_REF="a".repeat(40);const dirs:string[]=[]; function store(){const d=mkdtempSync(join(tmpdir(),"orch-"));dirs.push(d);return openStore(join(d,"db"));}afterEach(()=>{for(const d of dirs.splice(0))rmSync(d,{recursive:true,force:true});});
 describe("orchestrator store",()=>{
  test("claim enforces repo lock while skipping to independent repo",()=>{const db=store();const a=addTask(db,"a","/a",BASE_REF,1),b=addTask(db,"b","/a",BASE_REF,2),c=addTask(db,"c","/b",BASE_REF,3);expect(claim(db,"owner",4,4).map(x=>x.task_id)).toEqual([a.task_id,c.task_id]);expect(getTask(db,b.task_id)?.state).toBe("queued");db.close();});

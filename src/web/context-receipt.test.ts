@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { actOnAttention, createWork, getAttentionMaterial, openControl, resolveAttention, upsertAttention } from "../control/store";
-import { openStore } from "../orchestrator/store";
+import { openStore } from "../control/store";
 import { contextRoute } from "./context-routes";
 import type { Contract } from "../control/types";
 

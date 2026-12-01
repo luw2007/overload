@@ -8,9 +8,16 @@ const now = () => new Date().toISOString();
  * Idempotent, read-only importer from a legacy standalone `proactive.sqlite` or Super-Intelligence `state.sqlite`
  * into the unified Control DB `proactive_*` tables. Safe to re-run; never mutates the source database.
  */
+export interface LegacyImportOptions {
+  freezeRunnableTasks?: boolean;
+  skipTools?: boolean;
+  settingsAllowlist?: string[];
+}
+
 export function importLegacyProactiveDb(
   target: ProactiveStore,
   legacySqlitePath: string,
+  options?: LegacyImportOptions,
 ): {
   imported: boolean;
   observations: number;
@@ -53,23 +60,32 @@ export function importLegacyProactiveDb(
         }
       }
       if (tables.has("settings")) {
+        const allowlist = options?.settingsAllowlist ? new Set(options.settingsAllowlist) : null;
         const rows = legacy.query("SELECT * FROM settings").all() as Array<Record<string, unknown>>;
         const ins = db.query("INSERT OR IGNORE INTO proactive_settings VALUES(?,?,?)");
         for (const r of rows) {
-          counts.settings += ins.run(String(r.key), String(r.value), String(r.updated_at ?? now())).changes;
+          const key = String(r.key);
+          if (allowlist && !allowlist.has(key)) continue;
+          counts.settings += ins.run(key, String(r.value), String(r.updated_at ?? now())).changes;
         }
       }
       if (tables.has("tasks")) {
         const rows = legacy.query("SELECT * FROM tasks ORDER BY CASE WHEN parent_id IS NULL THEN 0 ELSE 1 END, created_at").all() as Array<Record<string, unknown>>;
-        const ins = db.query("INSERT OR IGNORE INTO proactive_tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        const ins = db.query("INSERT OR IGNORE INTO proactive_tasks(id, title, description, category, level, priority, status, source_ids, parent_id, dependencies, created_at, updated_at, attempts, next_run_at, error, artifact, plan, dedupe_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         for (const r of rows) {
+          const rawStatus = String(r.status ?? "ready");
+          const freeze = options?.freezeRunnableTasks === true && (rawStatus === "ready" || rawStatus === "retry_wait" || rawStatus === "running");
+          const status = freeze ? "cancelled" : rawStatus;
+          const error = freeze
+            ? (r.error == null ? "archived from legacy super-intelligence (not auto-scheduled)" : String(r.error))
+            : (r.error == null ? null : String(r.error));
           counts.tasks += ins.run(
             String(r.id), String(r.title), String(r.description), String(r.category ?? "general"),
-            Number(r.level ?? 1), Number(r.priority ?? 3), String(r.status ?? "ready"),
+            Number(r.level ?? 1), Number(r.priority ?? 3), status,
             String(r.source_ids ?? "[]"), r.parent_id == null ? null : String(r.parent_id),
             String(r.dependencies ?? "[]"), String(r.created_at ?? now()), String(r.updated_at ?? now()),
             Number(r.attempts ?? 0), r.next_run_at == null ? null : String(r.next_run_at),
-            r.error == null ? null : String(r.error), r.artifact == null ? null : String(r.artifact),
+            error, r.artifact == null ? null : String(r.artifact),
             r.plan == null ? null : String(r.plan), r.dedupe_key == null ? null : String(r.dedupe_key),
           ).changes;
         }
@@ -87,7 +103,7 @@ export function importLegacyProactiveDb(
           ).changes;
         }
       }
-      if (tables.has("tools")) {
+      if (!options?.skipTools && tables.has("tools")) {
         const rows = legacy.query("SELECT * FROM tools").all() as Array<Record<string, unknown>>;
         const ins = db.query("INSERT OR IGNORE INTO proactive_tools VALUES(?,?,?,?,?,?,?)");
         for (const r of rows) {

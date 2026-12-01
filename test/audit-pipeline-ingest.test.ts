@@ -111,6 +111,29 @@ describe("ING-04 spool discovery rejects hostile names and symlinks", () => {
   });
 });
 
+describe("bounded parallel spool discovery", () => {
+  test("multiple metadata batches preserve filename order, reject symlinks, and remain idempotent", async () => {
+    const dir = await root("ov-ing-batched-");
+    const spool = join(dir, "spool");
+    const em = join(spool, "local", "em-one");
+    await mkdir(em, { recursive: true });
+    const names = Array.from({ length: 70 }, (_, i) => `seg-em-one-${i}.ndjson`);
+    await Promise.all(names.map((name, i) => writeFile(join(em, name), JSON.stringify(envelope({ seq: i + 1 })) + "\n")));
+    await symlink(join(em, names[0]!), join(em, "seg-em-one-999.ndjson"));
+    const db = new Database(join(dir, "ledger.db"));
+    try {
+      initializeLedger(db);
+      expect((await scanOnce(db, spool)).inserted).toBe(names.length);
+      const ordered = names.slice().sort((a, b) => a.localeCompare(b)).map((name) => ({ seq: names.indexOf(name) + 1 }));
+      expect(db.query("SELECT seq FROM journal ORDER BY ingest_seq").all()).toEqual(ordered);
+      expect((await scanOnce(db, spool)).inserted).toBe(0);
+      expect(db.query("SELECT COUNT(*) n FROM cursors").get()).toEqual({ n: names.length });
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("ING-06 truncation recovery restarts from 0 without double-insert", () => {
   test("cursor beyond new size restarts at 0 and dedups by (host,emitter,seq)", async () => {
     const dir = await root("ov-ing06-");

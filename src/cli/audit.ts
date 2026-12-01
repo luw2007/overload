@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
 import type { Handoff } from "../shared/queries";
 import { controlPayloadHash } from "../control/outbox";
+import { openSqliteDb, resolveControlDbPath } from "../shared/sqlite";
 
 type JournalRow = { ingest_seq: number; stable_id: string; at: number; kind: string; detail: string | null };
 type Detail = Record<string, unknown>;
@@ -8,7 +10,7 @@ type SessionRow = { stable_id: string; cwd: string | null };
 type RequestRow = { request_uid: string; stable_id: string; state: string; created_at: number | null; detail: string | null };
 type GatedRequest = { rule: string; requestedAt: number; terminal: boolean; resolved: boolean };
 
-export type AuditOptions = { sample: number; sinceMs: number; now: number };
+export type AuditOptions = { sample: number; sinceMs: number; now: number; controlDb?: Database };
 export type AuditDecisionCounts = { requested: number; resolved: number; cancelled: number; timed_out: number; orphaned: number };
 export type AuditSession = {
   stableId: string;
@@ -141,16 +143,32 @@ function inWindow(at: number, cutoff: number, now: number): boolean {
   return at >= cutoff && at <= now;
 }
 
-/** Flow uses historical applied journal envelopes; stock uses current SQL projection aggregates. */
-function controlMetrics(db: Database, cutoff: number, now: number): AuditControlMetrics {
+/** Flow uses historical applied journal envelopes; stock reads authoritative control.db first (with in-memory fixture fallback). */
+function controlMetrics(db: Database, cutoff: number, now: number, explicitControlDb?: Database): AuditControlMetrics {
   const empty = emptyControlMetrics();
-  const tables = new Set((db.query("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map(row => row.name));
-  if (!tables.has("applied_control_events") || !tables.has("control_attention")) return empty;
+  const ledgerTables = new Set((db.query("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map(row => row.name));
+  let stockDb: Database = explicitControlDb ?? db;
+  let ownsStockDb = false;
+  if (!explicitControlDb) {
+    const dbFile = (db.query("PRAGMA database_list").all() as Array<{ name: string; file: string }>).find(e => e.name === "main")?.file;
+    if (dbFile && dbFile !== ":memory:") {
+      const controlPath = resolveControlDbPath(undefined, { caller: "audit" });
+      if (existsSync(controlPath)) {
+        try {
+          stockDb = openSqliteDb(controlPath, { readonly: true, create: false, caller: "audit.stock" });
+          ownsStockDb = true;
+        } catch {}
+      }
+    }
+  }
+  try {
+  const stockTables = new Set((stockDb.query("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map(row => row.name));
+  if (!ledgerTables.has("applied_control_events") && !stockTables.has("control_attention")) return empty;
 
-  // Load each applied receipt and retained envelope once. An expression join on
-  // JSON event_id has no index and otherwise scans the journal for every receipt.
-  const receipts = db.query("SELECT event_id,payload_hash,applied_at FROM applied_control_events WHERE applied_at<=? ORDER BY event_id")
-    .all(now) as Array<{ event_id: string; payload_hash: string; applied_at: number }>;
+  const receipts = ledgerTables.has("applied_control_events")
+    ? (db.query("SELECT event_id,payload_hash,applied_at FROM applied_control_events WHERE applied_at<=? ORDER BY event_id")
+        .all(now) as Array<{ event_id: string; payload_hash: string; applied_at: number }>)
+    : [];
   const appliedIds = new Set(receipts.map(receipt => receipt.event_id));
   const envelopes = new Map<string, Detail[]>();
   if (receipts.length) for (const row of db.query("SELECT detail FROM journal_all WHERE kind='control_event'").all() as Array<{ detail: string | null }>) {
@@ -254,8 +272,10 @@ function controlMetrics(db: Database, cutoff: number, now: number): AuditControl
     }
   }
 
-  // --- 3. Current snapshot stock: state of every item as of `now` ---
-  const stock = db.query(`
+  if (!stockTables.has("control_attention")) return empty;
+
+  // --- 3. Current snapshot stock: state of every item as of `now` (authoritative control.db) ---
+  const stock = stockDb.query(`
     SELECT state, COUNT(*) AS n
     FROM control_attention
     WHERE updated_at <= ?
@@ -268,7 +288,7 @@ function controlMetrics(db: Database, cutoff: number, now: number): AuditControl
   }
 
   // --- 4. Current effect_state snapshot ---
-  const effects = db.query(`
+  const effects = stockDb.query(`
     SELECT effect_state, COUNT(*) AS n
     FROM control_attention
     WHERE updated_at <= ?
@@ -281,37 +301,38 @@ function controlMetrics(db: Database, cutoff: number, now: number): AuditControl
   }
 
   // --- 5. Acknowledged-only: items that are still open but have been acked ---
-  const ackOnly = db.query(`
+  const ackOnly = stockDb.query(`
     SELECT COUNT(*) AS n
     FROM control_attention
     WHERE state='open' AND acknowledged_at IS NOT NULL AND updated_at <= ?`).get(now) as { n: number };
   empty.acknowledgedOnly = ackOnly.n;
 
-  // A current snapshot is the item/revision eligible for feedback. Historical
-  // envelopes establish flow, not an obligation to rate superseded revisions.
-  const eligibleRow = db.query("SELECT COUNT(*) AS n FROM control_attention WHERE updated_at <= ?")
+  const eligibleRow = stockDb.query("SELECT COUNT(*) AS n FROM control_attention WHERE updated_at <= ?")
     .get(now) as { n: number };
   const eligibleFeedback = eligibleRow.n;
-  if (tables.has("control_attention_feedback")) {
-    const feedback = db.query(`SELECT ca.item_id, ca.revision, MIN(fb.useful) AS least, MAX(fb.useful) AS greatest
+  const feedbackTable = stockTables.has("control_feedback")
+    ? "control_feedback"
+    : stockTables.has("control_attention_feedback")
+      ? "control_attention_feedback"
+      : null;
+  if (feedbackTable) {
+    const feedback = stockDb.query(`SELECT ca.item_id, ca.revision, MIN(fb.useful) AS least, MAX(fb.useful) AS greatest
       FROM control_attention ca
-      JOIN control_attention_feedback fb ON fb.item_id=ca.item_id AND fb.revision=ca.revision
+      JOIN ${feedbackTable} fb ON fb.item_id=ca.item_id AND fb.revision=ca.revision
       WHERE ca.updated_at <= ? AND fb.created_at <= ?
       GROUP BY ca.item_id, ca.revision`).all(now, now) as Array<{
         item_id: string; revision: number; least: number; greatest: number;
       }>;
     for (const row of feedback) {
-      if (row.least !== row.greatest) continue; // contradictory evidence is unmeasured
+      if (row.least !== row.greatest) continue;
       if (row.least === 1) empty.feedbackUseful++;
       else if (row.least === 0) empty.feedbackNotUseful++;
     }
   }
   empty.feedbackUnmeasured = eligibleFeedback - empty.feedbackUseful - empty.feedbackNotUseful;
 
-  // --- 6. Recommendation scoring: the recommendation is the system's prediction and the
-  // recorded selected_option is the outcome. Only current-snapshot items a human decided
-  // are scored; the projection keeps no creation time, so dwell is not derivable here.
-  const decided = db.query(`SELECT
+  // --- 6. Recommendation scoring ---
+  const decided = stockDb.query(`SELECT
       SUM(recommendation IS NULL) AS absent,
       SUM(recommendation IS NOT NULL AND recommendation = json_extract(evidence,'$.selected_option')) AS adopted,
       SUM(recommendation IS NOT NULL AND recommendation <> json_extract(evidence,'$.selected_option')) AS overridden
@@ -322,6 +343,9 @@ function controlMetrics(db: Database, cutoff: number, now: number): AuditControl
   empty.recommendationOverridden = decided.overridden ?? 0;
 
   return empty;
+  } finally {
+    if (ownsStockDb) stockDb.close();
+  }
 }
 
 /** `flag` names the caller's own option so a typo is reported against the flag the operator typed. */
@@ -504,7 +528,7 @@ export function audit(db: Database, options: AuditOptions): AuditReport {
     gatedResolved,
     gatedTerminal,
     passRate: gatedTerminal ? gatedResolved / gatedTerminal : 0,
-    control: controlMetrics(db, cutoff, options.now),
+    control: controlMetrics(db, cutoff, options.now, options.controlDb),
     repeatedFailurePatterns,
     rulesToAdd,
   };

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { addTask, openStore, transition } from "./store";
+import { addTask, openStore, transition } from "../control/store";
 import { ensureWorktree, gcWorktree, gcCandidates, type CommandExecutor } from "./worktree";
 
 const dirs: string[] = [];

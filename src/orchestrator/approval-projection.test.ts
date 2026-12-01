@@ -8,7 +8,7 @@ import { startWebServer } from "../web/server";
 import { requestApproval, repairApprovalIntents, type ApprovalGate } from "./approval";
 import { AnomalyMonitor, repairAnomalyIntents } from "./anomaly-monitor";
 import { SpoolWriter } from "./spool";
-import { addTask, getTask, openStore } from "./store";
+import { addTask, getTask, openStore } from "../control/store";
 
 const producers = ["ready", "ci_anomaly", "confirm_stopped", "keep_held", "anomaly"] as const;
 function fixture(producer: typeof producers[number]) {

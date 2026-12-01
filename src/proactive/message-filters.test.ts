@@ -8,6 +8,7 @@ import { buildInteractiveBriefCard, runDailyBrief, runWatch } from "./brief";
 import { filterCollectedMessages, ingestSignalsToStore, parseMessageSignals, type CollectedSignals } from "./collect";
 import { MessageFilterStore, matchesMessageFilter, similarMessage } from "./message-filters";
 import { ProactiveStore } from "./store";
+import { ProactiveCardStore } from "./card-state";
 
 const roots: string[] = [];
 const stores: ProactiveStore[] = [];
@@ -120,6 +121,14 @@ describe("persistent message filtering", () => {
     let watchCard: Record<string, unknown> = {};
     await runWatch({ store, stateDir: store.stateDir, now: new Date(2026, 10, 30, 12), skipInvestScan: true, collectFn: async () => ({ ...signals, items: [{ ...signals.items[0]!, urgent: true }] }), sendCard: async card => { watchCard = card; return "watch-card"; } });
     expect(buttons(watchCard).filter(b => b.value.actionType === "filter_messages")).toHaveLength(2);
+    const cardStore = new ProactiveCardStore(store.database);
+    expect(cardStore.render("watch-card")).toEqual(watchCard);
+    let dailyCard: Record<string, unknown> = {};
+    await runDailyBrief({ store, stateDir: store.stateDir, collectFn: async () => signals,
+      synthesizeFn: async () => JSON.stringify({ items: [{ title: "每日构建", sourceId: "msg:m1" }] }),
+      sendCard: async card => { dailyCard = card; return "daily-card"; },
+    });
+    expect(cardStore.render("daily-card")).toEqual(dailyCard);
   });
 
   test("JSON API creates/removes evidence-based filters and immediately updates the aggregate observation list", async () => {

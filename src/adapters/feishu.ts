@@ -1,305 +1,57 @@
 import { createLarkChannel } from "@larksuiteoapi/node-sdk";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { ProactiveCardStore } from "../proactive/card-state";
+import { loadDomains, matchDomainForSignal } from "../proactive/domains";
 import { MessageFilterStore } from "../proactive/message-filters";
 import { ProactiveStore } from "../proactive/store";
+import { SignalTriageRuleStore } from "../proactive/triage-rules";
 import { loadProactiveConfig } from "../proactive/types";
+import { lookupOutboundMessage, recordOutboundMessage } from "./store";
+import {
+  actionValue,
+  assertValidFeishuReplyTo,
+  chunks,
+  classifyFeishuError,
+  decisionLines,
+  derivedUuid,
+  field,
+  GATE_LABELS,
+  missingAnchor,
+  post,
+  rawIdentity,
+  receipt,
+  receivedAt,
+  record,
+  replyAnchor,
+  requiredString,
+  type FeishuChannelConfig,
+  type FeishuChannelFactory,
+  type FeishuErrorKind,
+  type FeishuRawMessageApi,
+  type FeishuSdkAction,
+  type FeishuSdkChannel,
+  type FeishuSdkMessage,
+} from "./feishu-helpers";
 import type {
- CardActionEvent,
- NormalizedMessage,
-} from "@larksuiteoapi/node-sdk";
-import type {
- ChannelAdapter,
- ChannelAddress,
- ChannelEvent,
- ChannelMessage,
- DeliveryReceipt,
- ProgressMessage,
+  ChannelAdapter,
+  ChannelAddress,
+  ChannelEvent,
+  ChannelMessage,
+  DeliveryReceipt,
+  ProgressMessage,
 } from "./types";
 
-export type FeishuChannelConfig = {
- appId: string;
- appSecret: string;
- instanceId: string;
- createChannel?: FeishuChannelFactory;
- proactiveStateDir?: string;
- controlPath?: string;
+export {
+  assertValidFeishuReplyTo,
+  classifyFeishuError,
+  replyAnchor,
+  type FeishuChannelConfig,
+  type FeishuChannelFactory,
+  type FeishuErrorKind,
 };
-
-type FeishuSdkMessage = Pick<
- NormalizedMessage,
- | "messageId"
- | "chatId"
- | "chatType"
- | "senderId"
- | "content"
- | "threadId"
- | "rootId"
- | "createTime"
- | "mentionedBot"
- | "raw"
->;
-type FeishuSdkAction = Pick<
- CardActionEvent,
- "messageId" | "chatId" | "operator" | "action" | "raw"
->;
-type FeishuSdkChannel = {
- on(
-  name: "message",
-  handler: (message: FeishuSdkMessage) => void | Promise<void>,
- ): () => void;
- on(
-  name: "cardAction",
-  handler: (action: FeishuSdkAction) => void | Promise<void>,
- ): () => void;
- on(name: "error", handler: (error: unknown) => void): () => void;
- connect(): Promise<void>;
- disconnect(): Promise<void>;
- send(
-  to: string,
-  input: { markdown: string } | { card: Record<string, unknown> },
-  options?: { replyTo?: string; replyInThread?: boolean; uuid?: string },
- ): Promise<{ messageId: string }>;
- updateCard(messageId: string, card: Record<string, unknown>): Promise<void>;
- editMessage(messageId: string, text: string): Promise<void>;
- addReaction(messageId: string, emojiType: string): Promise<string>;
- removeReaction(messageId: string, reactionId: string): Promise<void>;
- // The SDK's send() drops `uuid` (1.73.3 SendOptions has no such field), so every new outbound delivery
- // goes through the raw open-platform message API instead, where Feishu dedupes on uuid for an hour.
- rawClient: { im: { v1: { message: FeishuRawMessageApi } } };
-};
-type FeishuRawMessageApi = {
- create(payload: {
-  params: { receive_id_type: "chat_id" };
-  data: { receive_id: string; msg_type: string; content: string; uuid?: string };
- }): Promise<unknown>;
- reply(payload: {
-  path: { message_id: string };
-  data: { msg_type: string; content: string; reply_in_thread: boolean; uuid?: string };
- }): Promise<unknown>;
- patch(payload: {
-  path: { message_id: string };
-  data: { content: string };
- }): Promise<unknown>;
-};
-type FeishuChannelFactory = (
- options: Parameters<typeof createLarkChannel>[0],
-) => FeishuSdkChannel;
-
-function record(value: unknown): Record<string, unknown> {
- if (!value || typeof value !== "object" || Array.isArray(value))
-  throw new Error("invalid_feishu_object");
- return value as Record<string, unknown>;
-}
-function requiredString(value: unknown, name: string): string {
- if (typeof value !== "string" || !value)
-  throw new Error("invalid_feishu_" + name);
- return value;
-}
-function rawField(raw: unknown, name: string): string | undefined {
- const value = record(raw);
- const field = value[name];
- if (typeof field === "string") return field;
- const header = value.header;
- const nested =
-  header && typeof header === "object" && !Array.isArray(header)
-   ? (header as Record<string, unknown>)[name]
-   : undefined;
- return typeof nested === "string" ? nested : undefined;
-}
-function rawIdentity(
- raw: unknown,
- fallbackEventId: string,
-): { eventId: string; tenantId: string } {
- return {
-  eventId: requiredString(
-   rawField(raw, "event_id") ?? fallbackEventId,
-   "event_id",
-  ),
-  tenantId: requiredString(rawField(raw, "tenant_key"), "tenant_key"),
- };
-}
-function receivedAt(value: number): number {
- if (!Number.isFinite(value) || value <= 0) return Date.now();
- return value < 1_000_000_000_000 ? value * 1000 : value;
-}
-// Machine answers stay "approve"/"deny"; only the visible button label is spelled out. A gate approval
-// authorises exactly one tool call, so the label says so.
-const GATE_LABELS: Record<string, string> = {
- approve: "Approve once",
- deny: "Deny",
- always: "Always（本会话内此规则与资源）",
- full_access: "Full access…（需二次确认）",
- confirm_full_access: "确认开启 Full access",
- cancel_full_access: "取消",
- revoke: "撤销授权",
-};
-function decisionLines(decision: NonNullable<ChannelMessage["decision"]>, labels: string[]): string[] {
- const lines = [decision.state, ...(decision.detail ? [decision.detail] : [])];
- // Beijing time with an explicit offset, so the deadline is unambiguous regardless of viewer locale.
- const deadline =
-  decision.expiresAt === undefined
-   ? undefined
-   : new Date(decision.expiresAt + 8 * 3_600_000).toISOString().slice(0, 19).replace("T", " ") + " (UTC+8)";
- if (labels.length) {
-  lines.push(`请点击下方按钮：${labels.map((label) => `「${label}」`).join(" 或 ")}。`);
-  if (deadline) lines.push(decision.itemId.startsWith("grant:") ? `授权有效期至 ${deadline}。` : `有效期至 ${deadline}；到期前未处理则不会执行，卡片将变为 Expired。`);
- } else if (decision.state === "Expired") {
-  lines.push(`审批已过期${deadline ? `（有效期至 ${deadline}）` : ""}，被拦截的操作没有执行。`);
- } else if (decision.state === "Denied") {
-  lines.push("已拒绝，被拦截的操作没有执行。");
- } else if (decision.state === "Cancelled") {
-  lines.push("审批已取消，被拦截的操作没有执行。");
- }
- lines.push("Owner: " + decision.owner);
- return lines;
-}
-function actionValue(value: unknown): Record<string, unknown> {
- if (typeof value === "string") {
-  try {
-   return record(JSON.parse(value));
-  } catch {
-   throw new Error("invalid_feishu_action_value");
-  }
- }
- return record(value);
-}
-export type FeishuErrorKind =
- | "rate_limited"
- | "not_connected"
- | "target_revoked"
- | "message_not_found"
- | "permission_denied"
- | "format_error"
- | "unknown";
-// Feishu business codes, from the open-platform im/v1 message reply and patch references. The SDK's own
-// inferCode() gets two of these wrong (230020 as target_revoked, 99991400 as permission_denied), so a
-// numeric code always wins over the SDK's string code.
-const FEISHU_CODES: Record<number, FeishuErrorKind> = {
- 99991400: "rate_limited",
- 230020: "rate_limited",
- 230011: "target_revoked",
- 230019: "target_revoked",
- 230110: "message_not_found",
- 230001: "format_error",
- 230025: "format_error",
- 230099: "format_error",
- 230002: "permission_denied",
- 230006: "permission_denied",
- 230013: "permission_denied",
- 230017: "permission_denied",
- 230027: "permission_denied",
- 230031: "permission_denied",
- 230035: "permission_denied",
- 232009: "permission_denied",
-};
-const SDK_CODES = new Set<string>([
- "rate_limited",
- "not_connected",
- "target_revoked",
- "message_not_found",
- "permission_denied",
- "format_error",
-]);
-const NETWORK_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH"]);
-function field(value: unknown, name: string): unknown {
- return value && typeof value === "object" ? (value as Record<string, unknown>)[name] : undefined;
-}
-function header(headers: unknown, name: string): number | undefined {
- const get = field(headers, "get");
- const value =
-  typeof get === "function" ? get.call(headers, name) : field(headers, name);
- const seconds = Number(value);
- return value !== undefined && value !== null && Number.isFinite(seconds) && seconds >= 0
-  ? seconds * 1000
-  : undefined;
-}
-/**
- * One classification for every Feishu failure shape: an SDK LarkChannelError (string `code`, raw error in
- * `cause`), an axios error (`response.status`, `response.data.code`, `response.headers`), or a 200 body with
- * a non-zero `code`. Anything unrecognised is `unknown`: the request may have landed, so callers must not
- * send a replacement.
- */
-export function classifyFeishuError(error: unknown): {
- kind: FeishuErrorKind;
- code: string;
- retryAfterMs?: number;
-} {
- const sources = [error, field(error, "cause")].filter(Boolean);
- let kind: FeishuErrorKind | undefined;
- let code = "";
- let retryAfterMs: number | undefined;
- for (const source of sources) {
-  const response = field(source, "response");
-  const numeric = [field(field(response, "data"), "code"), field(field(source, "data"), "code"), field(source, "code")].find(
-   (value) => typeof value === "number" && value !== 0,
-  ) as number | undefined;
-  const status = field(response, "status") ?? field(source, "status");
-  const headers = field(response, "headers") ?? field(source, "headers");
-  retryAfterMs ??= header(headers, "retry-after") ?? header(headers, "x-ogw-ratelimit-reset");
-  if (!kind && numeric !== undefined && FEISHU_CODES[numeric]) {
-   kind = FEISHU_CODES[numeric];
-   code = String(numeric);
-  } else if (!kind && status === 429) kind = "rate_limited";
-  else if (!kind && (status === 401 || status === 403)) kind = "permission_denied";
-  else if (!kind && status === 404) kind = "message_not_found";
-  if (!code && numeric !== undefined) code = String(numeric);
- }
- const named = field(error, "code");
- if (!kind && typeof named === "string") {
-  if (SDK_CODES.has(named)) kind = named as FeishuErrorKind;
-  else if (NETWORK_CODES.has(named)) kind = "not_connected";
- }
- if (!code && typeof named === "string") code = named;
- return {
-  kind: kind ?? "unknown",
-  code: code || "feishu_send_failed",
-  ...(kind === "rate_limited" && retryAfterMs !== undefined ? { retryAfterMs } : {}),
- };
-}
-function receipt(error: unknown): DeliveryReceipt {
- const { kind, code, retryAfterMs } = classifyFeishuError(error);
- const reason = kind === "unknown" ? code : kind;
- if (kind === "rate_limited" || kind === "not_connected")
-  return { state: "retryable", reason, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
- if (kind === "unknown") return { state: "unknown", reason };
- return { state: "failed", reason };
-}
-function missingAnchor(error: unknown): boolean {
- const { kind } = classifyFeishuError(error);
- return kind === "target_revoked" || kind === "message_not_found";
-}
-// Same per-message limit the SDK used; Feishu rejects post content over 30 KB.
-const CHUNK_LIMIT = 3500;
-function chunks(text: string): string[] {
- const out: string[] = [];
- let current = "";
- for (const line of text.split("\n")) {
-  const next = current ? current + "\n" + line : line;
-  if (next.length <= CHUNK_LIMIT) {
-   current = next;
-   continue;
-  }
-  if (current) out.push(current);
-  current = line;
-  while (current.length > CHUNK_LIMIT) {
-   out.push(current.slice(0, CHUNK_LIMIT));
-   current = current.slice(CHUNK_LIMIT);
-  }
- }
- out.push(current);
- return out;
-}
-function post(text: string): string {
- return JSON.stringify({ zh_cn: { title: "", content: [[{ tag: "md", text }]] } });
-}
-/** Feishu caps uuid at 50 characters; every derived uuid stays distinct and under the cap. */
-function derivedUuid(uuid: string | undefined, suffix: string): string | undefined {
- return uuid && uuid.slice(0, 50 - suffix.length) + suffix;
-}
-/** The message a reply must anchor to. A Feishu thread id (omt_*) is never a valid reply target. */
-export function replyAnchor(address: ChannelAddress): string | undefined {
- // Addresses stored before rootMessageId existed carried the root in threadId when it was a message id.
- return address.rootMessageId ?? (address.threadId?.startsWith("om_") ? address.threadId : undefined);
-}
 function rawMessageId(response: unknown): string {
  const code = field(response, "code");
  if (typeof code === "number" && code !== 0) throw response;
@@ -314,6 +66,7 @@ export class FeishuChannel implements ChannelAdapter {
  private accept: ((event: ChannelEvent) => Promise<void>) | null = null;
  private unsubscribe: () => void = () => {};
  private started = false;
+ private readonly proactiveCardQueues = new Map<string, Promise<void>>();
  constructor(readonly config: FeishuChannelConfig) {
   this.instanceId = config.instanceId;
   const factory =
@@ -348,6 +101,173 @@ export class FeishuChannel implements ChannelAdapter {
    throw error;
   }
  }
+ private async handleProactiveAction(action: FeishuSdkAction, requested: Record<string, unknown>): Promise<void> {
+  const identity = rawIdentity(action.raw, `card:${action.messageId}:${action.operator.openId}:${JSON.stringify(action.action.value)}`);
+  const chatId = requiredString(action.chatId, "chat");
+  const messageId = requiredString(action.messageId, "message");
+  const userId = requiredString(action.operator.openId, "operator");
+  const authFile = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+  const authorized = (() => {
+   if (!authFile) return false;
+   try {
+    const rows = JSON.parse(readFileSync(authFile, "utf8")) as Array<{ appId?: string; instanceId?: string; tenantId?: string; userId?: string; chatId?: string; role?: string }>;
+    return rows.some(r => r.appId === this.config.appId && r.instanceId === this.instanceId && r.tenantId === identity.tenantId && r.userId === userId && r.chatId === chatId && (r.role === undefined || r.role === "owner"));
+   } catch { return false; }
+  })();
+  if (!authorized) {
+   await this.channel.send(chatId, { markdown: "仅会话 Owner 可以操作此卡片。" }, { replyTo: messageId });
+   return;
+  }
+  const cfg = loadProactiveConfig(this.config.proactiveStateDir, { controlPath: this.config.controlPath });
+  const store = new ProactiveStore(cfg.stateDir, { controlPath: cfg.controlPath });
+  const cards = new ProactiveCardStore(store.database);
+  try {
+   if (!cards.has(messageId)) {
+    // Upgrade already-delivered cards from their actual message document, not a new
+    // summary card. If Feishu cannot return the document, fail without executing.
+    const response = await this.channel.rawClient.im.v1.message.get({ path: { message_id: messageId } });
+    const code = field(response, "code");
+    if (typeof code === "number" && code !== 0) throw response;
+    const items = field(field(response, "data"), "items");
+    const message = Array.isArray(items) ? items[0] : undefined;
+    if (field(message, "chat_id") !== chatId || field(message, "msg_type") !== "interactive") throw new Error("Original card message is unavailable");
+    const content = field(field(message, "body"), "content");
+    if (typeof content !== "string") throw new Error("Original card document is unavailable");
+    cards.register(messageId, record(JSON.parse(content)));
+   }
+   const choice = cards.select(messageId, requested);
+   const value = choice.action;
+   // A pending filter can safely recover after a crash (the rule has a dedupe key).
+   // Dispatch/profile writes never replay an uncertain first attempt.
+   if (choice.fresh || (choice.phase === "selected" && value.actionType === "filter_messages")) {
+    try {
+     if (value.actionType === "filter_messages") {
+      store.atomic(() => {
+       if (typeof value.observationId !== "string" || (value.filterKind !== "chat" && value.filterKind !== "similar")) throw new Error("无效的消息屏蔽选项");
+       const observation = store.getObservation(value.observationId);
+       if (!observation) throw new Error("原消息记录已不可用，请在 Pulse 中重新选择");
+       const rule = new MessageFilterStore(store.database).addFromObservation(observation, value.filterKind);
+       cards.finish(messageId, choice.key, "succeeded", rule.kind === "chat"
+        ? `已屏蔽群「${rule.chatName || rule.chatId}」的后续消息（含高优消息）；可在 Pulse 设置解除。`
+        : "已屏蔽各群中的相似内容；新增紧急风险标记不屏蔽，可在 Pulse 设置解除。");
+      });
+     } else if (value.actionType === "ignore" && typeof value.ignoreRule === "string" && value.ignoreRule.trim()) {
+      const rule = value.ignoreRule.trim().slice(0, 160);
+      const created = new SignalTriageRuleStore(store.database).addRule({
+       source: typeof value.source === "string" ? value.source : undefined,
+       pattern: rule,
+       effect: "mute",
+       createdBy: userId,
+       sourceMessageId: messageId,
+      });
+      cards.finish(messageId, choice.key, "succeeded", `已写入结构化忽略规则：${created.pattern}`, { ruleId: created.ruleId });
+     } else if (value.actionType === "revoke_triage_rule" && typeof value.ruleId === "string" && value.ruleId.trim()) {
+      const revoked = new SignalTriageRuleStore(store.database).revokeRule(value.ruleId.trim());
+      cards.revoke(messageId, choice.key, `已撤销忽略规则${revoked ? `：${revoked.pattern}` : ""}`);
+     } else if (value.actionType === "dispatch" && typeof value.prompt === "string" && value.prompt.trim()) {
+      const promptText = value.prompt.trim();
+      const label = typeof value.label === "string" && value.label.trim() ? value.label.trim() : "主动派发事项";
+      const domains = loadDomains(cfg.stateDir, cfg.sources.repositories);
+      const sourceStr = typeof value.source === "string" ? value.source : "proactive";
+      const matchedDomain =
+       (typeof value.domainId === "string" ? domains.find(d => d.id === value.domainId) : undefined)
+       ?? matchDomainForSignal({ source: sourceStr, title: label, summary: promptText }, domains);
+      const targetCwd =
+       (typeof value.cwd === "string" && value.cwd.trim() ? value.cwd.trim() : undefined)
+       ?? matchedDomain?.cwd;
+      const obs =
+       typeof value.sourceId === "string" && value.sourceId
+        ? store.getObservationByExternalId(sourceStr, value.sourceId) ?? store.getObservation(value.sourceId)
+        : undefined;
+      const spawnedTask = store.createTask({
+       title: label,
+       description: promptText,
+       category: "dispatch",
+       authority: "owner_instruction",
+       status: "inbox",
+       sourceIds: obs ? [obs.id] : [],
+       workspaceKey: matchedDomain?.id,
+       cwd: targetCwd,
+       origin: {
+        source_kind: sourceStr,
+        source_ids: obs ? [obs.id] : (typeof value.sourceId === "string" ? [value.sourceId] : []),
+        verbatim_text: obs ? `[${obs.source}:${obs.externalId}] ${obs.title}\n${obs.body}` : `${label}\n${promptText}`,
+        ...(matchedDomain?.id ? { workspace_key: matchedDomain.id } : {}),
+        ...(targetCwd ? { cwd: targetCwd } : {}),
+        created_by: userId,
+       },
+      });
+      const spawnUuid = "ovspawn-" + createHash("sha256").update(`${messageId}:${choice.key}`).digest("hex").slice(0, 32);
+      const spawnCard = {
+       schema: "2.0",
+       config: { wide_screen_mode: true, update_multi: true },
+       header: {
+        title: { tag: "plain_text", content: `事项专属话题 · ${label.slice(0, 40)}` },
+        template: "wathet",
+       },
+       body: {
+        elements: [
+         {
+          tag: "markdown",
+          content: [
+           `**来源简报**：\`${messageId.slice(0, 18)}…\``,
+           ...(targetCwd ? [`**绑定工作区**：\`${targetCwd}\``] : []),
+           `**执行指令**：\n${promptText}`,
+           "<font color='grey'>本话题为该事项独立隔离会话；后续进度、审批与追问均在此话题内闭环。</font>",
+          ].join("\n"),
+         },
+        ],
+       },
+      };
+      const spawnRes = await this.channel.rawClient.im.v1.message.create({
+       params: { receive_id_type: "chat_id" },
+       data: {
+        receive_id: chatId,
+        msg_type: "interactive",
+        content: JSON.stringify(spawnCard),
+        uuid: spawnUuid,
+       },
+      });
+      const spawnRootMessageId = rawMessageId(spawnRes);
+      recordOutboundMessage(store.database, {
+       messageId: spawnRootMessageId,
+       chatId,
+       rootMessageId: spawnRootMessageId,
+       workId: spawnedTask.id,
+       cardKind: "spawn_root",
+       identityMode: "bot",
+      });
+      await this.accept!({
+       kind: "message",
+       eventId: identity.eventId,
+       identity: { instanceId: this.instanceId, tenantId: identity.tenantId, userId },
+       address: { instanceId: this.instanceId, tenantId: identity.tenantId, chatId, rootMessageId: spawnRootMessageId },
+       messageId: spawnRootMessageId,
+       text: promptText,
+       receivedAt: Date.now(),
+       ...(targetCwd ? { cwd: targetCwd } : {}),
+       spawnedWorkId: spawnedTask.id,
+      });
+      cards.finish(
+       messageId,
+       choice.key,
+       "succeeded",
+       `已开启独立事项话题（${spawnRootMessageId.slice(0, 14)}…）并在目标工作区推进。`,
+      );
+     } else throw new Error("无效的卡片操作");
+    } catch (error) {
+     const detail = error instanceof Error ? error.message : String(error);
+     cards.finish(messageId, choice.key, "failed", `操作未完成或结果未确认：${detail}。不会自动重试，请在原现场核查。`);
+     store.addEvent("proactive_card_action_failed", detail, messageId);
+    }
+   }
+   // No new acknowledgement message, including when an old callback loses the race.
+   await this.channel.updateCard(messageId, cards.render(messageId));
+  } catch (error) {
+   store.addEvent("proactive_card_update_failed", error instanceof Error ? error.message : String(error), messageId);
+   throw error; // Never substitute a fresh message or replay the selected action.
+  } finally { store.close(); }
+ }
  async addReaction(messageId: string, emojiType: string): Promise<string> {
   return this.channel.addReaction(messageId, emojiType);
  }
@@ -369,8 +289,25 @@ export class FeishuChannel implements ChannelAdapter {
   const identity = rawIdentity(message.raw, message.messageId);
   // A group message with no root starts its own topic, so it is the root. A direct message with no root
   // stays keyed on the chat, as before.
+  const rawMsg = field(field(message.raw, "event"), "message");
+  const parentId = typeof field(rawMsg, "parent_id") === "string" ? String(field(rawMsg, "parent_id")) : undefined;
+  let ledgerRoot: string | undefined;
+  if (parentId || message.rootId) {
+   try {
+    const cfg = loadProactiveConfig(this.config.proactiveStateDir, { controlPath: this.config.controlPath });
+    const store = new ProactiveStore(cfg.stateDir, { controlPath: cfg.controlPath });
+    try {
+     const hit = (parentId && lookupOutboundMessage(store.database, parentId))
+      || (message.rootId && lookupOutboundMessage(store.database, message.rootId));
+     if (hit?.root_message_id) ledgerRoot = hit.root_message_id;
+     else if (hit?.card_kind === "spawn_root") ledgerRoot = hit.message_id;
+    } finally {
+     store.close();
+    }
+   } catch {}
+  }
   const rootMessageId =
-   message.rootId ?? (message.chatType === "group" ? message.messageId : undefined);
+   ledgerRoot ?? message.rootId ?? (message.chatType === "group" ? message.messageId : undefined);
   const threadId = message.threadId;
   const reply = { replyTo: rootMessageId ?? message.messageId };
   try {
@@ -423,66 +360,13 @@ export class FeishuChannel implements ChannelAdapter {
   if (!this.accept) return;
   const value = actionValue(action.action.value);
   if (value.kind === "proactive_action") {
-   const identity = rawIdentity(
-    action.raw,
-    `card:${action.messageId}:${action.operator.openId}:${JSON.stringify(action.action.value)}`,
-   );
-   const chatId = requiredString(action.chatId, "chat");
-   const messageId = requiredString(action.messageId, "message");
-   const userId = requiredString(action.operator.openId, "operator");
-   const actionType = typeof value.actionType === "string" ? value.actionType : "";
-   if (actionType === "filter_messages" || (actionType === "ignore" && typeof value.ignoreRule === "string" && value.ignoreRule.trim())) {
-    const authFile = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
-    const authorized = (() => {
-     if (!authFile) return false;
-     try {
-      const rows = JSON.parse(require("node:fs").readFileSync(authFile, "utf8")) as Array<{ appId?: string; instanceId?: string; tenantId?: string; userId?: string; chatId?: string; role?: string }>;
-      return rows.some((r) => r.appId === this.config.appId && r.instanceId === this.instanceId && r.tenantId === identity.tenantId && r.userId === userId && r.chatId === chatId && (r.role === undefined || r.role === "owner"));
-     } catch { return false; }
-    })();
-    if (!authorized) {
-     await this.channel.send(chatId, { markdown: "仅会话 Owner 可以修改个人忽略规则。" }, { replyTo: messageId });
-     return;
-    }
-    if (actionType === "filter_messages") {
-     const cfg = loadProactiveConfig(this.config.proactiveStateDir, { controlPath: this.config.controlPath });
-     const store = new ProactiveStore(cfg.stateDir, { controlPath: cfg.controlPath });
-     let responseText: string;
-     try {
-      if (typeof value.observationId !== "string" || (value.filterKind !== "chat" && value.filterKind !== "similar")) throw new Error("无效的消息屏蔽选项");
-      const observation = store.getObservation(value.observationId);
-      if (!observation) throw new Error("原消息记录已不可用，请在 Pulse 中重新选择");
-      const rule = new MessageFilterStore(store.database).addFromObservation(observation, value.filterKind);
-      responseText = rule.kind === "chat"
-       ? `🔕 已屏蔽群「${rule.chatName || rule.chatId}」的所有后续消息（含高优消息）。可在 Pulse 设置中解除。`
-       : "🔕 已屏蔽各群中的相似内容，时间、编号变化仍会匹配；新增紧急风险标记不屏蔽。可在 Pulse 设置中解除。";
-     } catch (error) {
-      responseText = `未添加屏蔽规则：${error instanceof Error ? error.message : String(error)}`;
-     } finally { store.close(); }
-     await this.channel.send(chatId, { markdown: responseText }, { replyTo: messageId });
-     return;
-    }
-    const rule = String(value.ignoreRule).trim().slice(0, 160);
-    const profilePath = require("node:path").join(require("node:os").homedir(), ".overload", "USER_PROFILE.md");
-    const stamp = new Date().toISOString().slice(0, 10);
-    require("node:fs").appendFileSync(profilePath, `\n- [${stamp} 卡片忽略] ${rule}\n`, "utf8");
-    await this.channel.send(chatId, { markdown: `🔕 已记住并写入 \`USER_PROFILE.md\`：**${rule}**` }, { replyTo: messageId });
-    return;
-   }
-   if (actionType === "dispatch" && typeof value.prompt === "string" && value.prompt.trim()) {
-    const label = typeof value.label === "string" && value.label ? value.label : "该事项";
-    await this.channel.send(chatId, { markdown: `🚀 已收到按钮指令，正在交给 Agent 推进：**${label}**` }, { replyTo: messageId });
-    await this.accept({
-     kind: "message",
-     eventId: identity.eventId,
-     identity: { instanceId: this.instanceId, tenantId: identity.tenantId, userId },
-     address: { instanceId: this.instanceId, tenantId: identity.tenantId, chatId, rootMessageId: messageId },
-     messageId,
-     text: value.prompt.trim(),
-     receivedAt: Date.now(),
-    });
-    return;
-   }
+   // Serialize the full read/choose/PATCH flow so two independent rows cannot overwrite
+   // one another with an older projection of this multi-item card.
+   const previous = this.proactiveCardQueues.get(action.messageId) ?? Promise.resolve();
+   const pending = previous.catch(() => {}).then(() => this.handleProactiveAction(action, value));
+   this.proactiveCardQueues.set(action.messageId, pending);
+   try { await pending; }
+   finally { if (this.proactiveCardQueues.get(action.messageId) === pending) this.proactiveCardQueues.delete(action.messageId); }
    return;
   }
   const itemId = requiredString(value.itemId, "item_id");
@@ -604,6 +488,7 @@ private card(message: ChannelMessage): object {
 }
  async send(message: ChannelMessage): Promise<DeliveryReceipt> {
   try {
+   assertValidFeishuReplyTo(message.replyTo);
    if (message.replaceMessageId) {
     try {
      if (message.decision)
@@ -671,6 +556,7 @@ private card(message: ChannelMessage): object {
   content: string,
   uuid: string | undefined,
  ): Promise<string> {
+  assertValidFeishuReplyTo(replyTo);
   const api = this.channel.rawClient.im.v1.message;
   const dedupe = uuid ? { uuid } : {};
   if (replyTo) {

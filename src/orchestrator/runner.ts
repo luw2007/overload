@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, writeFileSync, appendFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { Task } from "./store";
+import type { Task } from "../control/store";
 import { buildPiRunnerInvocation } from "../adapters/pi";
 
 export type RunnerExecutor = (command: string, args: string[]) => Promise<{ ok: boolean; error?: string; stdout?:string; stderr?:string }>;

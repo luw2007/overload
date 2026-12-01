@@ -4,12 +4,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { SpoolWriter } from "./spool";
-import { getTask, transition } from "./store";
-import type { Task } from "./store";
 import { closeTarget, consumeDecision, defaultMailboxPath, expireActiveTargets, getTarget, markReceipt, observeReceiptEffect, openMailbox, receipt, registerTarget } from "../decision-bot/mailbox";
 import type { EffectObservation } from "../decision-bot/mailbox";
 import { loadPolicy, policyAuthorizes } from "../decision-bot/policy";
-import { getWork, getAttention, projectAttentionEffect, supersedeAttentionById, upsertAttention, enqueueControlEvent } from "../control/store";
+import { getTask, transition, type Task, getWork, getAttention, projectAttentionEffect, supersedeAttentionById, upsertAttention, enqueueControlEvent } from "../control/store";
 import { repairAttentionTargetBinding, targetMatchesIntent } from "./approval-binding";
 
 export const defaultAnswersPath=defaultMailboxPath; export const openAnswersDb=openMailbox;

@@ -26,7 +26,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { openMailbox } from '../decision-bot/mailbox';
-import { openStore, transition, getTask } from '../orchestrator/store';
+import { openStore, transition, getTask } from '../control/store';
 import { createWork, getWork, getAttention } from '../control/store';
 import { ensureAdapterSchema } from './store';
 import { CoordinatorBridge } from './coordinator';

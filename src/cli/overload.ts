@@ -14,14 +14,14 @@ import { runProactiveCli } from "../proactive/cli";
 import { openMailbox, setBotDisabled, writeHumanAnswer } from "../decision-bot/mailbox";
 import { DecisionBotService } from "../decision-bot/service";
 import { approvePolicyCandidate, enablePolicyCandidate, getPolicyCandidate } from "../decision-bot/policy";
-import { actOnAttention, createWork, getAttention, getAttentionMaterial, getWork, listAttention, listWorks, openControl, recordAttentionFeedback, recordStopCondition, redirectWork, resolveAttention, reviseContract } from "../control/store";
+import { actOnAttention, createWork, getAttention, getAttentionMaterial, getWork, listAttention, listWorks, openControl, openStore, recordAttentionFeedback, recordStopCondition, redirectWork, resolveAttention, reviseContract } from "../control/store";
 import type { AttentionCardSnapshot, Contract } from "../control/types";
 import { getContextPackage } from "../control/context-assembler";
 import { purgeObjectContent } from "../control/context-pin";
 import { fetchOnDemand } from "../control/on-demand-fetcher";
 import { publishControlEvents } from "../control/outbox";
-import { openStore } from "../orchestrator/store";
 import { SpoolWriter } from "../orchestrator/spool";
+import { openSqliteDb } from "../shared/sqlite";
 
 const path = process.env.OVERLOAD_LEDGER_PATH ?? join(homedir(), ".overload", "ledger.db");
 type Output = (line: string) => void;
@@ -43,10 +43,11 @@ function jsonArg(value: string | undefined): Record<string, unknown> {
 }
 
 function publishControl(control: Database): void {
-  const orchestrator = openStore();
+  const separateOrch = Boolean(process.env.OVERLOAD_ORCHESTRATOR_PATH);
+  const orchestrator = separateOrch ? openStore() : control;
   const spool = new SpoolWriter(orchestrator, process.env.OVERLOAD_ROOT ?? join(homedir(), ".overload"));
   try { publishControlEvents(control, path, (event) => spool.emit(`control:${String(event.event_id)}`, "control_event", event)); }
-  finally { spool.close(); orchestrator.close(); }
+  finally { spool.close(); if (separateOrch) orchestrator.close(); }
 }
 
 function controlCommand(args: string[]): boolean {
@@ -314,7 +315,7 @@ export async function main(argv = Bun.argv.slice(2)): Promise<void> {
   if (command === "decision-bot") { const mailbox=openMailbox();const bot=new DecisionBotService(mailbox);try{if(rest[0]==="status"&&rest.length===1)console.log(JSON.stringify(bot.status(),null,2));else if(rest[0]==="once"&&rest.length===1)await bot.tick();else if(rest[0]==="disable"&&rest.length===1)setBotDisabled(mailbox,true,"cli");else if(rest[0]==="enable"&&rest.length===1)setBotDisabled(mailbox,false,"cli");else if(rest[0]==="takeover"&&rest.length===4){const owner=rest[1];if(owner!=="extension"&&owner!=="orchestrator"&&owner!=="proactive")usage();const result=writeHumanAnswer(mailbox,owner,rest[2]!,rest[3]!,"cli");if(!result.ok){console.error(result.reason);process.exitCode=1;}}else if(rest[0]==="run"&&rest.length===1){for(;;){await bot.tick();await Bun.sleep(2000);}}else usage();}finally{mailbox.close();}return; }
   if (simple.has(command)) { if (rest.length) usage(); } else if (!arity[command]?.(rest.length)) usage();
   if (command === "ack") {
-    const rw = new Database(path);
+    const rw = openSqliteDb(path, { caller: "overload.ack" });
     try { ackAll(rw, rest); } finally { rw.close(); }
     return;
   }
@@ -324,7 +325,7 @@ export async function main(argv = Bun.argv.slice(2)): Promise<void> {
     process.exitCode = exitCode;
     return;
   }
-  let db: Database; try { db = new Database(path, { readonly: true }); } catch (error) { console.error(`Unable to open ledger ${path}: ${(error as Error).message}`); process.exit(1); }
+  let db: Database; try { db = openSqliteDb(path, { readonly: true, caller: "overload.readonly" }); } catch (error) { console.error(`Unable to open ledger ${path}: ${(error as Error).message}`); process.exit(1); }
   try {
     if (command === "jump") await jumpTo(db, rest[0]!);
     else if (command === "sessions") listSessions(db); else if (command === "show") showSession(db, rest[0]!); else if (command === "q1") q1(db);

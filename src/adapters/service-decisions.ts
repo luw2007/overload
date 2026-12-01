@@ -6,7 +6,8 @@ import { reconcileProactiveOutbox } from "../proactive/outbox-bridge";
 import { ProactiveStore } from "../proactive/store";
 import { loadProactiveConfig } from "../proactive/types";
 import { GRANT_ITEM_PREFIX } from "./grant-cards";
-import type { Conversation } from "./store";
+import { replyAnchor } from "./feishu";
+import { recordOutboundMessage, type Conversation } from "./store";
 import type { ChannelAdapter, ChannelAddress, ChannelMessage, SessionHandle, SessionReference } from "./types";
 
 export async function consumeProactiveOutboxOp(
@@ -307,11 +308,11 @@ export async function flushDeliveriesOp(
   channels: ChannelAdapter[],
   isStopping: () => boolean,
 ): Promise<void> {
-  const rows = db
+    const rows = db
     .query(
       "SELECT * FROM channel_deliveries WHERE state IN ('pending','retryable') AND next_at<=? ORDER BY rowid LIMIT 25",
     )
-    .all(Date.now()) as { id: string; payload: string; attempts: number }[];
+    .all(Date.now()) as { id: string; conversation_id: string; payload: string; attempts: number }[];
   for (const row of rows) {
     if (isStopping()) break;
     const message = JSON.parse(row.payload) as ChannelMessage;
@@ -359,6 +360,20 @@ export async function flushDeliveriesOp(
             row.id,
           ],
         );
+        if (receipt.state === "sent") {
+          const conv = db.query("SELECT work_id FROM conversations WHERE id=?").get(row.conversation_id) as { work_id: string | null } | null;
+          recordOutboundMessage(db, {
+            messageId: receipt.messageId,
+            chatId: message.address.chatId,
+            rootMessageId: replyAnchor(message.address) ?? null,
+            threadId: message.address.threadId ?? null,
+            conversationId: row.conversation_id,
+            workId: conv?.work_id ?? null,
+            itemId: message.decision?.itemId ?? null,
+            cardKind: message.decision ? "decision" : "turn_reply",
+            identityMode: "bot",
+          });
+        }
         if (receipt.state === "sent" && message.decision)
           db.run(
             "UPDATE channel_card_bindings SET message_id=?,last_revision=?,last_state=?,material_fingerprint=? WHERE item_id=?",

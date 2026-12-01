@@ -2,7 +2,7 @@ import { expect,test } from "bun:test";
 import { mkdirSync,mkdtempSync,rmSync,writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openStore,addTask,transition,getTask } from "./store";
+import { openStore,addTask,transition,getTask } from "../control/store";
 import { openAnswersDb,requestApproval,consumeAnswers,replayAppliedReceipts,reconcileApprovalEffects,expireApprovals } from "./approval";
 import { SpoolWriter } from "./spool";
 import { registerTarget,writeHumanAnswer,getTarget,receipt,consumeDecision } from "../decision-bot/mailbox";

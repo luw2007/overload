@@ -3,7 +3,7 @@ import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {CoordinatorWorkers,type ManagedStartResult} from './worker-runtime';
-import {addTask,claim,getTask,openStore,setRecovery} from '../orchestrator/store';
+import {addTask,claim,getTask,openStore,setRecovery} from '../control/store';
 import type {AgentRuntime,CommandReceipt,RuntimeEvent,SessionHandle,StartRequest} from './types';
 import {Orchestrator} from '../orchestrator/orchestrator';
 import {SpoolWriter} from '../orchestrator/spool';

@@ -24,39 +24,35 @@ const NOISE_KIND = "heartbeat";
  * busy_timeout long before it commits. Callers re-arm while a batch comes back
  * full, exactly as they do for the archiver. */
 export function pruneJournalCapacity(db: Database, maxRows: number, batchSize = ARCHIVE_BATCH_SIZE): number {
-  const total = (db.query(`SELECT SUM(n) AS n FROM (${JOURNAL_TABLES
-    .map((table) => `SELECT COUNT(*) AS n FROM ${table}`).join(" UNION ALL ")})`)
-    .get() as { n: number }).n;
+  // Only the first maxRows + batchSize rows affect this pass. Counting the
+  // entire multi-GB journal on every backlog cycle stalls ingest; doing it
+  // again under the writer lock made other services exceed busy_timeout.
+  const total = (db.query("SELECT COUNT(*) AS n FROM (SELECT ingest_seq FROM journal_all LIMIT ?)")
+    .get(maxRows + batchSize) as { n: number }).n;
   let excess = Math.min(total - maxRows, batchSize);
   if (excess <= 0) return 0;
   const cursor = (db.query("SELECT journal_seq FROM reducer_cursor WHERE id=1").get() as { journal_seq: number } | null)?.journal_seq ?? 0;
 
   return db.transaction(() => {
     let removed = 0;
-    const noise = (db.query(`SELECT COUNT(*) AS n FROM (${JOURNAL_TABLES
-      .map((table) => `SELECT ingest_seq FROM ${table} WHERE kind=? AND ingest_seq <= ?`).join(" UNION ALL ")})`)
-      .get(...JOURNAL_TABLES.flatMap(() => [NOISE_KIND, cursor])) as { n: number }).n;
-    const noiseToRemove = Math.min(excess, noise);
-    if (noiseToRemove > 0) {
-      const cutoff = (db.query(`SELECT ingest_seq FROM (${JOURNAL_TABLES
-        .map((table) => `SELECT ingest_seq FROM ${table} WHERE kind=? AND ingest_seq <= ?`).join(" UNION ALL ")})
-        ORDER BY ingest_seq LIMIT 1 OFFSET ?`)
-        .get(...JOURNAL_TABLES.flatMap(() => [NOISE_KIND, cursor]), noiseToRemove - 1) as { ingest_seq: number }).ingest_seq;
+    const noise = db.query(`SELECT ingest_seq FROM (${JOURNAL_TABLES
+      .map((table) => `SELECT ingest_seq FROM ${table} WHERE kind=? AND ingest_seq <= ?`).join(" UNION ALL ")})
+      ORDER BY ingest_seq LIMIT ?`)
+      .all(...JOURNAL_TABLES.flatMap(() => [NOISE_KIND, cursor]), excess) as Array<{ ingest_seq: number }>;
+    if (noise.length > 0) {
+      const cutoff = noise[noise.length - 1]!.ingest_seq;
       for (const table of JOURNAL_TABLES) {
         removed += Number(db.query(`DELETE FROM ${table} WHERE kind=? AND ingest_seq <= ?`).run(NOISE_KIND, cutoff).changes);
       }
-      excess -= noiseToRemove;
+      excess -= noise.length;
     }
     if (excess > 0) {
-      const eligible = (db.query(`SELECT COUNT(*) AS n FROM (${JOURNAL_TABLES
-        .map((table) => `SELECT ingest_seq FROM ${table} WHERE ingest_seq <= ?`).join(" UNION ALL ")})`)
-        .get(...JOURNAL_TABLES.map(() => cursor)) as { n: number }).n;
-      const oldToRemove = Math.min(excess, eligible);
-      if (oldToRemove > 0) {
-        const cutoff = (db.query(`SELECT ingest_seq FROM (${JOURNAL_TABLES
-          .map((table) => `SELECT ingest_seq FROM ${table} WHERE ingest_seq <= ?`).join(" UNION ALL ")})
-          ORDER BY ingest_seq LIMIT 1 OFFSET ?`)
-          .get(...JOURNAL_TABLES.map(() => cursor), oldToRemove - 1) as { ingest_seq: number }).ingest_seq;
+      const oldest = db.query(`SELECT ingest_seq FROM (${JOURNAL_TABLES
+        .map((table) => `SELECT ingest_seq FROM ${table} WHERE ingest_seq <= ?`).join(" UNION ALL ")})
+        ORDER BY ingest_seq LIMIT ?`)
+        .all(...JOURNAL_TABLES.map(() => cursor), excess) as Array<{ ingest_seq: number }>;
+      if (oldest.length > 0) {
+        const cutoff = oldest[oldest.length - 1]!.ingest_seq;
         for (const table of JOURNAL_TABLES) {
           removed += Number(db.query(`DELETE FROM ${table} WHERE ingest_seq <= ?`).run(cutoff).changes);
         }

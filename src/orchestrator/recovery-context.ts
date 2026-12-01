@@ -7,8 +7,7 @@ import {
   type RecoveryPackage,
   type RecommendedAction,
 } from "../control/context-assembler";
-import { getTask, getRecovery, events } from "./store";
-import type { Task } from "./store";
+import { getTask, getRecovery, events, type Task } from "../control/store";
 
 // ========== 类型 ==========
 

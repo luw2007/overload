@@ -1,130 +1,24 @@
 import { expect, test } from "bun:test";
 import { createLarkChannel, LoggerLevel } from "@larksuiteoapi/node-sdk";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { MessageFilterStore } from "../proactive/message-filters";
-import { ProactiveStore } from "../proactive/store";
 import type { FeishuChannelConfig } from "./feishu";
 import { classifyFeishuError, FeishuChannel } from "./feishu";
+import { createFeishuTestHarness, raw, type FakeLarkChannel } from "./feishu-test-helpers";
 import type { ChannelEvent, ChannelMessage } from "./types";
 
-type Handler = (value: unknown) => void | Promise<void>;
-class FakeLarkChannel {
- readonly handlers = new Map<string, Handler>();
- readonly sent: Array<{ to: string; input: unknown; options: unknown }> = [];
- readonly updates: Array<{ messageId: string; card: object }> = [];
- readonly edits: Array<{ messageId: string; text: string }> = [];
- readonly reactions: Array<{ messageId: string; emojiType: string }> = [];
- readonly removedReactions: Array<{ messageId: string; reactionId: string }> =
-  [];
- connected = false;
- updateError: unknown = null;
- sendError: unknown = null;
- connectPromise: Promise<void> = Promise.resolve();
- on(name: string, handler: Handler) {
-  this.handlers.set(name, handler);
-  return () => {
-   if (this.handlers.get(name) === handler) this.handlers.delete(name);
-  };
- }
- async connect() {
-  await this.connectPromise;
-  this.connected = true;
- }
- async disconnect() {
-  this.connected = false;
- }
- async send(to: string, input: unknown, options?: unknown) {
-  this.sent.push({ to, input, options });
-  if (this.sendError) {
-   const error = this.sendError;
-   this.sendError = null;
-   throw error;
-  }
-  return { messageId: "sent-1" };
- }
- // The raw open-platform API the adapter now sends through. Each call is recorded in `sent` in the same
- // { to, input, options } shape as send(), so one list shows every outbound message whichever path made it.
- readonly rawClient = {
-  im: {
-   v1: {
-    message: {
-     reply: async (payload: {
-      path: { message_id: string };
-      data: { msg_type: string; content: string; reply_in_thread: boolean; uuid?: string };
-     }) =>
-      this.raw(undefined, payload.data, {
-       replyTo: payload.path.message_id,
-       replyInThread: payload.data.reply_in_thread,
-      }),
-     create: async (payload: {
-      data: { receive_id: string; msg_type: string; content: string; uuid?: string };
-     }) => this.raw(payload.data.receive_id, payload.data, {}),
-     patch: async () => ({ code: 0 }),
-    },
-   },
+const h = createFeishuTestHarness();
+let fake!: FakeLarkChannel;
+let factoryOptions: Record<string, unknown> = {};
+const config: FeishuChannelConfig = {
+  ...h.config,
+  createChannel: (options) => {
+    const ch = h.createChannel(options);
+    fake = h.getFake();
+    factoryOptions = h.getFactoryOptions();
+    return ch;
   },
- };
- private async raw(
-  to: string | undefined,
-  data: { msg_type: string; content: string; uuid?: string },
-  options: Record<string, unknown>,
- ) {
-  const content = JSON.parse(data.content);
-  const input =
-   data.msg_type === "interactive"
-    ? { card: content }
-    : data.msg_type === "post"
-      ? { markdown: content.zh_cn.content[0][0].text }
-      : { text: content.text };
-  const result = await this.send(to as string, input, {
-   ...options,
-   ...(data.uuid ? { uuid: data.uuid } : {}),
-  });
-  return { code: 0, data: { message_id: result.messageId } };
- }
- async updateCard(messageId: string, card: object) {
-  this.updates.push({ messageId, card });
-  if (this.updateError) throw this.updateError;
- }
- async editMessage(messageId: string, text: string) {
-  this.edits.push({ messageId, text });
- }
- async addReaction(messageId: string, emojiType: string) {
-  this.reactions.push({ messageId, emojiType });
-  return "reaction-1";
- }
- async removeReaction(messageId: string, reactionId: string) {
-  this.removedReactions.push({ messageId, reactionId });
- }
- async emit(name: string, value: unknown) {
-  await this.handlers.get(name)?.(value);
- }
-}
-
-let fake: FakeLarkChannel;
-let factoryOptions: Record<string, unknown>;
-const createChannel: NonNullable<FeishuChannelConfig["createChannel"]> = (
- options,
-) => {
- factoryOptions = options as unknown as Record<string, unknown>;
- fake = new FakeLarkChannel();
- return fake as unknown as ReturnType<
-  NonNullable<FeishuChannelConfig["createChannel"]>
- >;
-};
-const config = {
- appId: "cli_0123456789abcdef",
- appSecret: "secret",
- instanceId: "feishu-main",
- createChannel,
 };
 function channel() {
- return new FeishuChannel(config);
-}
-function raw(eventId = "event-1", tenantId = "tenant-1") {
- return { event_id: eventId, tenant_key: tenantId };
+  return new FeishuChannel(config);
 }
 
 test("uses the official websocket transport and does not report start before connect", async () => {
@@ -205,54 +99,7 @@ test("normalizes authenticated direct and mentioned group messages with thread i
  await instance.stop();
 });
 
-test("proactive message filters require the exact authenticated owner and persist original source evidence, not callback chat/sample fields", async () => {
- const root = mkdtempSync(join(tmpdir(), "overload-feishu-filters-"));
- const originalAuth = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
- const authFile = join(root, "auth.json");
- process.env.OVERLOAD_CHANNEL_AUTH_FILE = authFile;
- const store = new ProactiveStore(root);
- const filters = new MessageFilterStore(store.database);
- const observationId = store.ingest({ source: "messages", coverage: "complete", observations: [{
-  id: "seed", source: "messages", externalId: "msg:seed", title: "构建通知群",
-  body: "每日构建消息：所有测试均已通过，请按需查看详细报告。", occurredAt: "2026-11-30T12:00:00Z",
-  metadata: { chatId: "oc_source_group", chatName: "构建通知群", chatType: "group" },
- }] }).ids[0]!;
- const instance = new FeishuChannel({ ...config, proactiveStateDir: root });
- let accepted = 0;
- try {
-  await instance.start(async () => { accepted++; });
-  const owner = { appId: config.appId, instanceId: config.instanceId, tenantId: "tenant-1", userId: "owner", chatId: "owner-dm", role: "owner" };
-  const action = { messageId: "card-1", chatId: "owner-dm", operator: { openId: "owner" }, action: { tag: "button", value: {
-   kind: "proactive_action", actionType: "filter_messages", filterKind: "chat", observationId,
-   chatId: "oc_forged", sample: "forged",
-  } }, raw: raw("filter-event") };
-  for (const patch of [{ role: "requester" }, { tenantId: "other-tenant" }, { appId: "other-app" }, { instanceId: "other-instance" }, { userId: "other-user" }, { chatId: "other-chat" }]) {
-   writeFileSync(authFile, JSON.stringify([{ ...owner, ...patch }]));
-   await fake.emit("cardAction", action);
-   expect(filters.list()).toHaveLength(0);
-   expect((fake.sent.at(-1)!.input as any).markdown).toContain("仅会话 Owner");
-  }
-  writeFileSync(authFile, JSON.stringify([owner]));
-  await fake.emit("cardAction", action);
-  await fake.emit("cardAction", action);
-  expect(filters.list()).toHaveLength(1);
-  expect(filters.list()[0]!.chatId).toBe("oc_source_group");
-  expect((fake.sent.at(-1)!.input as any).markdown).toContain("已屏蔽群");
-  await fake.emit("cardAction", { ...action, action: { ...action.action, value: { ...action.action.value, filterKind: "similar" } } });
-  expect(filters.list()).toHaveLength(2);
-  expect(filters.list().find(rule => rule.kind === "similar")!.sample).toContain("每日构建消息");
-  await fake.emit("cardAction", { ...action, action: { ...action.action, value: { ...action.action.value, observationId: "missing" } } });
-  expect(filters.list()).toHaveLength(2);
-  expect((fake.sent.at(-1)!.input as any).markdown).toContain("未添加屏蔽规则");
-  expect(accepted).toBe(0);
- } finally {
-  await instance.stop();
-  store.close();
-  if (originalAuth === undefined) delete process.env.OVERLOAD_CHANNEL_AUTH_FILE;
-  else process.env.OVERLOAD_CHANNEL_AUTH_FILE = originalAuth;
-  rmSync(root, { recursive: true, force: true });
- }
-});
+
 
 test("exposes SDK reaction methods", async () => {
  const instance = channel();

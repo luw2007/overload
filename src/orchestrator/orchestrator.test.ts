@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";import { mkdtempSync,rmSync,writeFileSync } from "node:fs";import { tmpdir } from "node:os";import { join } from "node:path";import { Database } from "bun:sqlite";import { openLedger,scanOnce } from "../ingest/ingest";import { addTask,claim,getRecovery,getTask,openStore,setRecovery,type Task } from "./store";import { SpoolWriter } from "./spool";import { Orchestrator } from "./orchestrator";import { taskOrigin } from "./runner";
+import { afterEach, beforeEach, expect, test } from "bun:test";import { mkdtempSync,rmSync,writeFileSync } from "node:fs";import { tmpdir } from "node:os";import { join } from "node:path";import { Database } from "bun:sqlite";import { openLedger,scanOnce } from "../ingest/ingest";import { addTask,claim,getRecovery,getTask,openStore,setRecovery,type Task } from "../control/store";import { SpoolWriter } from "./spool";import { Orchestrator } from "./orchestrator";import { taskOrigin } from "./runner";
 const BASE_REF="a".repeat(40);
 const dirs:string[]=[];
 // The orchestrator resolves its control DB from the environment and otherwise

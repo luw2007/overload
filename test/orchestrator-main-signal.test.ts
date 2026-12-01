@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile, readFile, mkdir } from "node:fs/promises";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
-import { openStore, addTask } from "../src/orchestrator/store";
+import { openStore, addTask } from "../src/control/store";
 
 const dirs: string[] = [];
 afterAll(async () => {

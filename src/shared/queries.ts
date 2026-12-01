@@ -1,5 +1,16 @@
 import type { Database } from "bun:sqlite";
+import { hostname, uptime } from "node:os";
 import type { ResumeCapability } from "./resume";
+
+export type SessionLivenessAxis = "alive" | "dead" | "reaped_or_rebooted" | "unknown";
+export type TurnActivityAxis = "working" | "idle" | "hung" | "ended";
+export type HumanBlockAxis = "none" | "awaiting_human" | "orphaned_ask";
+
+export type SessionProjection = {
+  liveness: SessionLivenessAxis;
+  turn_activity: TurnActivityAxis;
+  human_block: HumanBlockAxis;
+};
 
 export type Handoff = { path: string; status: "complete" | "partial" | "blocked" | "unknown"; uncertainties: number; next_owner?: string; task?: string };
 export type SessionSummary = { stable_id: string; runtime: string | null; origin: string | null; created_at: number | null; state: string | null; queue: string | null; q5_reason: string | null; last_event_at: number | null; handoff: Handoff | null };
@@ -18,6 +29,7 @@ export type SessionDetail = {
   pending_requests: PendingRequestRow[];
   /** Newest first and heartbeat-free: the question is what the turn last did. */
   events: EventRow[];
+  axes?: SessionProjection;
 };
 export type Q1Row = { request_uid: string; stable_id: string; host: string | null; kind: string; created_at: number; detail: Record<string, unknown> | null; binding: string | null; platform: string | null; host_probe_error: string | null; summary: string | null; options: string[] | null };
 export type JumpTarget = { source: "host" | "attachment"; platform: string | null; binding: string | null; tty: string | null; host: string | null; host_probe_error: string | null };
@@ -97,6 +109,86 @@ function latestSettledHandoff(db: Database, stableId: string): Handoff | null {
   return row ? detailHandoff(parseDetail(row.detail)) : null;
 }
 
+function localPidAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+export function projectSessionAxes(
+  db: Database,
+  stableId: string,
+  options?: { now?: number; pidAlive?: (pid: number) => boolean },
+): SessionProjection {
+  const now = options?.now ?? Date.now();
+  const pidAlive = options?.pidAlive ?? localPidAlive;
+  const current = db
+    .query("SELECT state, queue, q5_reason FROM current WHERE stable_id=?")
+    .get(stableId) as { state: string | null; queue: string | null; q5_reason: string | null } | null;
+
+  let host: string | null = null;
+  try {
+    const sessCols = db.query("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
+    if (sessCols.some((c) => c.name === "host")) {
+      host = (db.query("SELECT host FROM sessions WHERE stable_id=?").get(stableId) as { host: string | null } | null)?.host ?? null;
+    }
+  } catch {}
+
+  const incarnations = db
+    .query("SELECT liveness_domain, pid, started_at FROM session_incarnations WHERE stable_id=? ORDER BY started_at DESC")
+    .all(stableId) as Array<{ liveness_domain: string; pid: number | null; started_at: number | null }>;
+
+  let liveness: SessionLivenessAxis = "unknown";
+  if (current?.state === "ended" || current?.q5_reason === "dead_incarnation" || current?.q5_reason === "session_vanished") {
+    liveness = "dead";
+  } else {
+    const procRows = incarnations.filter((r) => r.liveness_domain === "process" && r.pid != null && r.pid > 0);
+    const isLocalHost = host === null || host === "local" || host === hostname();
+    if (procRows.length > 0 && isLocalHost) {
+      const currentWall = Date.now();
+      const bootTime = Math.abs(now - currentWall) < 60_000 ? currentWall - uptime() * 1000 : null;
+      const anyRebooted =
+        bootTime !== null &&
+        procRows.every((r) => r.started_at != null && r.started_at >= 1_600_000_000_000 && r.started_at < bootTime - 15_000);
+      if (anyRebooted) {
+        liveness = "reaped_or_rebooted";
+      } else if (procRows.some((r) => pidAlive(r.pid!))) {
+        liveness = "alive";
+      } else {
+        liveness = "dead";
+      }
+    } else if (current) {
+      liveness = "alive";
+    }
+  }
+
+  let turn_activity: TurnActivityAxis = "idle";
+  if (current?.state === "ended" || current?.state === "done" || current?.state === "settled" || current?.queue === "q4") {
+    turn_activity = "ended";
+  } else if (current?.q5_reason === "turn_hung" || current?.q5_reason === "dead_connection") {
+    turn_activity = "hung";
+  } else if (current?.state === "working") {
+    turn_activity = "working";
+  }
+
+  const hasPendingReq = Boolean(
+    db.query("SELECT 1 FROM requests WHERE stable_id=? AND state='pending' LIMIT 1").get(stableId),
+  );
+  let human_block: HumanBlockAxis = "none";
+  if (hasPendingReq) {
+    human_block =
+      liveness === "dead" || liveness === "reaped_or_rebooted" || turn_activity === "ended" || current?.q5_reason === "orphaned_request"
+        ? "orphaned_ask"
+        : "awaiting_human";
+  }
+
+  return { liveness, turn_activity, human_block };
+}
+
 export function querySessions(db: Database, limit = -1, now = Date.now()): SessionSummary[] {
   const cutoff = sessionCutoff(now);
   const rows = db.query(`SELECT s.stable_id, s.runtime, s.origin, s.created_at,
@@ -143,10 +235,11 @@ export function querySession(db: Database, stableId: string, eventLimit = 200): 
     incarnations,
     pending_requests: pending.map(withParsedDetail),
     events: events.map(withParsedDetail),
+    axes: projectSessionAxes(db, stableId),
   };
 }
 
-export function queryQ1(db: Database): Q1Row[] {
+export function queryQ1(db: Database, options?: { pidAlive?: (pid: number) => boolean; now?: number }): Q1Row[] {
   const rows = db.query(`SELECT r.request_uid, r.stable_id, s.host, r.kind, r.created_at, r.detail,
     COALESCE((SELECT COALESCE(session_id, tty) FROM session_hosts h WHERE h.stable_id=r.stable_id AND (h.session_id IS NOT NULL OR h.tty IS NOT NULL)),
       (SELECT binding FROM attachments a WHERE a.stable_id=r.stable_id AND a.valid=1 ORDER BY observed_at DESC LIMIT 1)) binding,
@@ -156,12 +249,18 @@ export function queryQ1(db: Database): Q1Row[] {
       AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.stable_id=r.stable_id AND a.valid=1)
       THEN (SELECT json_extract(j.detail, '$.host_probe_error') FROM journal_all j
         WHERE j.stable_id=r.stable_id AND j.kind='session_started' ORDER BY j.ingest_seq DESC LIMIT 1) END host_probe_error
-    FROM requests r LEFT JOIN sessions s ON s.stable_id=r.stable_id
-    WHERE r.state='pending' ORDER BY r.created_at DESC, r.request_uid DESC`).all() as Array<Omit<Q1Row, "detail" | "summary" | "options"> & JsonRow>;
-  return rows.map((row) => {
-    const parsed = withParsedDetail(row);
-    return { ...parsed, summary: detailSummary(parsed.detail), options: detailOptions(parsed.detail) };
-  });
+    FROM requests r
+    LEFT JOIN sessions s ON s.stable_id=r.stable_id
+    LEFT JOIN current c ON c.stable_id=r.stable_id
+    WHERE r.state='pending'
+      AND (c.stable_id IS NULL OR (COALESCE(c.state,'')<>'ended' AND COALESCE(c.q5_reason,'') NOT IN ('dead_incarnation','orphaned_request','session_vanished')))
+    ORDER BY r.created_at DESC, r.request_uid DESC`).all() as Array<Omit<Q1Row, "detail" | "summary" | "options"> & JsonRow>;
+  return rows
+    .filter((row) => projectSessionAxes(db, row.stable_id, options).human_block === "awaiting_human")
+    .map((row) => {
+      const parsed = withParsedDetail(row);
+      return { ...parsed, summary: detailSummary(parsed.detail), options: detailOptions(parsed.detail) };
+    });
 }
 
 /** Keyed by session, not request: a hung turn has no pending request to jump from. */
@@ -191,7 +290,10 @@ export function requestSession(db: Database, requestUid: string): string | null 
 export function queryHung(db: Database, now = Date.now()): HungRow[] {
   const rows = db.query(`SELECT c.stable_id, c.q5_reason, c.state, s.host,
     COALESCE(c.last_progress_at, c.last_event_at) since,
-    (SELECT j.detail FROM journal_all j WHERE j.kind=c.q5_reason
+    -- A constant kind filter must be pushed into every journal tier. The
+    -- correlated equality alone builds a multi-GB automatic index over ALL
+    -- retained events before it can find even a single hung-session finding.
+    (SELECT j.detail FROM journal_all j WHERE j.kind IN ('turn_hung','dead_connection') AND j.kind=c.q5_reason
        AND json_extract(j.detail, '$.stable_id')=c.stable_id ORDER BY j.ingest_seq DESC LIMIT 1) detail,
     COALESCE((SELECT COALESCE(session_id, tty) FROM session_hosts h WHERE h.stable_id=c.stable_id AND (h.session_id IS NOT NULL OR h.tty IS NOT NULL)),
       (SELECT binding FROM attachments a WHERE a.stable_id=c.stable_id AND a.valid=1 ORDER BY observed_at DESC LIMIT 1)) binding,

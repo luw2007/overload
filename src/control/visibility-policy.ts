@@ -1,4 +1,6 @@
 import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import { ControlError, getWork } from "./store";
 import type { ContextCtype, ContextObject, ObjectVersion } from "./context-pool";
 
 // ========== 类型 ==========
@@ -78,6 +80,35 @@ export function hasValidGrant(
   return !!row;
 }
 
+/**
+ * Explicit same-work owner grant for a `confirmed_secret` object version.
+ * Breaks the cross-work shareable=0 deadlock while keeping `confirmed_secret` strictly confined to its own Work.
+ */
+export function grantSameWorkSecretAccess(
+  db: Database,
+  input: { object_id: string; revision: number; work_id: string; actor: string; now?: number },
+): void {
+  const work = getWork(db, input.work_id);
+  if (!work || work.contract?.decision_owner !== input.actor) {
+    throw new ControlError("forbidden", "only the work decision_owner may grant same-work secret access");
+  }
+  const obj = db
+    .query("SELECT work_id FROM control_context_objects WHERE object_id=?")
+    .get(input.object_id) as { work_id: string } | null;
+  if (!obj || obj.work_id !== input.work_id) {
+    throw new ControlError("forbidden", "confirmed_secret grant cannot cross work boundary");
+  }
+  const ver = db
+    .query("SELECT 1 FROM control_context_object_versions WHERE object_id=? AND revision=?")
+    .get(input.object_id, input.revision);
+  if (!ver) {
+    throw new ControlError("not_found", "object version not found");
+  }
+  db.query(
+    "INSERT OR IGNORE INTO control_context_shares(share_id,object_id,revision,shared_with_work,granted_by,granted_at) VALUES (?,?,?,?,?,?)",
+  ).run(`secret_grant_${randomUUID()}`, input.object_id, input.revision, input.work_id, input.actor, input.now ?? Date.now());
+}
+
 // ========== 默认可见性 ==========
 
 export function defaultVisibility(ctype: ContextCtype, _purpose: string): VisibilityLevel {
@@ -122,6 +153,9 @@ export function checkVisibility(input: {
   // 3. sensitivity 门控
   const sensitivity = input.version.sensitivity;
   if (sensitivity === "confirmed_secret") {
+    if (input.object.work_id !== input.work_id) {
+      return { allowed: false, code: "forbidden", reason: "confirmed_secret cannot cross work boundary" };
+    }
     if (!hasValidGrant(input.db, input.object.object_id, input.version.revision, input.work_id)) {
       return { allowed: false, code: "forbidden", reason: "confirmed_secret requires grant" };
     }

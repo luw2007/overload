@@ -1,7 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { WorkAuthority, WorkOrigin } from "../control/types";
 import { defaultMailboxPath } from "../decision-bot/mailbox";
+import { loadDomains } from "./domains";
 
 export type ModelRole = "routine" | "complex" | "review";
 export type ModelStage = "discover" | "plan" | "execute" | "verify" | "adjudicate";
@@ -123,6 +125,11 @@ export interface Task {
   artifact?: string;
   plan?: PlanNode[];
   dedupeKey?: string;
+  authority?: WorkAuthority;
+  origin?: WorkOrigin;
+  workspaceKey?: string;
+  cwd?: string;
+  goalDigest?: string;
 }
 
 export interface Run {
@@ -288,15 +295,14 @@ export function loadProactiveConfig(
       documents: true,
       tasks: true,
       github: true,
-      repositories: [
-        "/Users/example/go/src/example.com/lark_admin/project-repo",
-        "/Users/example/ai/overload",
-        "/Users/example/plugins/invest",
-      ],
+      repositories: loadDomains(overloadDir).map(d => d.cwd),
       localInbox: join(overloadDir, "inbox"),
     },
     paused: false,
-    github: { account: "luw2007", repository: "luw2007/overload" },
+    github: {
+      account: process.env.OVERLOAD_GITHUB_ACCOUNT?.trim() || "operator",
+      repository: process.env.OVERLOAD_GITHUB_REPO?.trim() || "operator/overload",
+    },
   };
 
   const configPath = join(stateDir, "config.json");

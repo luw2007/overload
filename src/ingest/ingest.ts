@@ -20,6 +20,7 @@ const DEFAULT_SPOOL_RETENTION_MS = 86_400_000;
 const DEFAULT_JOURNAL_MAX_ROWS = 1_000_000;
 const MAX_SPOOL_READ_BYTES = 4 * 1024 * 1024;
 const MAX_SPOOL_LINE_BYTES = 64 * 1024;
+const MAX_SPOOL_STAT_CONCURRENCY = 32;
 const SAFE_COMPONENT = /^[A-Za-z0-9._-]+$/;
 const SEGMENT_FILE = /^(?:active|seg)-[A-Za-z0-9._-]+-\d+(?:-recovered)?\.ndjson$/;
 
@@ -205,12 +206,24 @@ async function discoverSpoolFiles(root: string): Promise<SpoolFile[]> {
     for (const emitter of (await readdir(hostPath, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
       if (!emitter.isDirectory() || !SAFE_COMPONENT.test(emitter.name)) continue;
       const emitterPath = join(hostPath, emitter.name);
-      for (const entry of (await readdir(emitterPath, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
-        if (!entry.isFile() || !SEGMENT_FILE.test(entry.name)) continue;
-        const path = join(emitterPath, entry.name);
-        const stat = await lstat(path);
-        if (!stat.isFile() || stat.isSymbolicLink()) continue;
-        found.push({ path, size: stat.size });
+      const entries = (await readdir(emitterPath, { withFileTypes: true }))
+        .filter((entry) => entry.isFile() && SEGMENT_FILE.test(entry.name))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      // Pulled spools can contain 100k+ files. Bound parallel metadata reads
+      // without changing deterministic ingestion order or symlink checks.
+      for (let offset = 0; offset < entries.length; offset += MAX_SPOOL_STAT_CONCURRENCY) {
+        const files = await Promise.all(entries.slice(offset, offset + MAX_SPOOL_STAT_CONCURRENCY).map(async (entry) => {
+          const path = join(emitterPath, entry.name);
+          try {
+            const stat = await lstat(path);
+            return stat.isFile() && !stat.isSymbolicLink() ? { path, size: stat.size } : null;
+          } catch (error) {
+            // A writer can seal an active file while discovery is in progress.
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+            throw error;
+          }
+        }));
+        for (const file of files) if (file) found.push(file);
       }
     }
   }

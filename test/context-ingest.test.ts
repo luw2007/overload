@@ -22,7 +22,7 @@ import { ensureContextReducerSchema } from "../src/control/context-reducer";
 import { ingestContextSpool } from "../src/control/context-ingest";
 import type { Contract } from "../src/control/types";
 import { collectAndSpool, resetCollectorDedup } from "../src/orchestrator/context-collector";
-import { addTask } from "../src/orchestrator/store";
+import { addTask } from "../src/control/store";
 
 const ORCH_SCHEMA = readSchema(join(import.meta.dir, "..", "src", "orchestrator", "schema.sql"), "utf8");
 

@@ -9,7 +9,7 @@ import type { AgentRuntime, ChannelAdapter, ChannelMessage, RuntimeEvent } from 
 import { getContextPackage } from "../control/context-assembler";
 import { getAttention, listAttention } from "../control/store";
 import { writeHumanAnswer } from "../decision-bot/mailbox";
-import { openStore as openOrchestratorStore } from "../orchestrator/store";
+import { openStore as openOrchestratorStore } from "../control/store";
 import { decideAndExecuteApproval } from "./actions";
 import { collectLocalInbox, filterExternalUrgentSignals, ingestSignalsToStore, type CollectedSignals } from "./collect";
 import { assertLarkDocumentUrl, isPrivateAddress, parseLarkUrl, runReadTool } from "./evidence-broker";

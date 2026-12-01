@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { resolveControlDbPath } from "../shared/sqlite";
 import { conditionWaitsEnabled } from "./gate";
 import { createChildProcessRegistry, ObserveWaitsFailure, observeDueWaits } from "./runner";
 import { createCheckResultAdapter } from "./sources/check-result";
@@ -27,8 +28,8 @@ async function main(argv: string[]): Promise<number> {
     return 0;
   }
   const home = join(homedir(), ".overload");
-  const controlPath = process.env.OVERLOAD_ANSWERS_PATH ?? join(home, "orchestrator-answers.db");
-  const orchestratorPath = process.env.OVERLOAD_ORCHESTRATOR_PATH ?? join(home, "orchestrator.db");
+  const controlPath = resolveControlDbPath(undefined, { caller: "waits.cli" });
+  const orchestratorPath = process.env.OVERLOAD_ORCHESTRATOR_PATH ?? controlPath;
   const children = createChildProcessRegistry();
   try {
     const result = await observeDueWaits({
