@@ -314,7 +314,7 @@ describe("Personal-Agent core architecture (openmuse + open-muse synthesis)", ()
         now: new Date("2026-12-01T14:05:00+08:00"),
         skipInvestScan: true,
         skipDailyBrief: true,
-        collectFn: async () => ({ collectedAt: "2026-12-01T14:05:00+08:00", sources: {}, items: [] }),
+        collectFn: async () => ({ collectedAt: "2026-12-01T14:05:00+08:00", windowHours: 2, sources: [], items: [] }),
         invokeModel: async (prompt: string) => {
           if (prompt.includes("You are the planner")) {
             return JSON.stringify({ plan: [] });

@@ -148,6 +148,11 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
       sendCard: options?.sendCard,
     });
 
+    const personalAgent = runPersonalAgentTick(store, config, {
+      now,
+      dryRun: options?.dryRun,
+    });
+
     const runnableTasks = store
       .listTasks()
       .filter(t => t.status === "ready" || t.status === "retry_wait");
@@ -177,10 +182,6 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
       !briefCheck.due &&
       runnableTasks.length === 0
     ) {
-      const personalAgent = runPersonalAgentTick(store, config, {
-        now,
-        dryRun: options?.dryRun,
-      });
       if (!options?.dryRun) {
         const postOutcomes = new OutcomeReturnPath(store).reconcile(now.getTime());
         personalAgent.outcomesDelivered += postOutcomes.length;
@@ -243,11 +244,6 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
         dailyBrief = { triggered: false, reason: check.reason };
       }
     }
-
-    const personalAgent = runPersonalAgentTick(store, config, {
-      now,
-      dryRun: options?.dryRun,
-    });
 
     const scheduler = new ProactiveScheduler(
       store,
