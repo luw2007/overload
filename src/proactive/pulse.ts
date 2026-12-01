@@ -10,6 +10,7 @@ import {
   type StructuredBrief,
 } from "./brief";
 import type { CollectedSignals, CollectHighSignalOptions } from "./collect";
+import { OutcomeReturnPath, runPersonalAgentTick, type PersonalAgentTickSummary } from "../personal-agent";
 import { reconcileProactiveOutbox } from "./outbox-bridge";
 import type { PiCodeRunnerDeps } from "./pi-runner";
 import { executeProactiveTask } from "./runtime";
@@ -58,6 +59,7 @@ export interface PulseSummary {
     dailyRuns: number;
     pendingApprovals: number;
   };
+  personalAgent?: PersonalAgentTickSummary;
   heartbeatPath: string;
 }
 
@@ -185,6 +187,11 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
       }
     }
 
+    const personalAgent = runPersonalAgentTick(store, config, {
+      now,
+      dryRun: options?.dryRun,
+    });
+
     const scheduler = new ProactiveScheduler(
       store,
       config,
@@ -195,6 +202,11 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
 
     const finalReconcile = await reconcileProactiveOutbox(config, store);
     outboxReconciled += finalReconcile.length;
+
+    if (!options?.dryRun) {
+      const postOutcomes = new OutcomeReturnPath(store).reconcile(now.getTime());
+      personalAgent.outcomesDelivered += postOutcomes.length;
+    }
 
     const schedStatus = scheduler.status();
     const summary: PulseSummary = {
@@ -214,6 +226,7 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
         dailyRuns: schedStatus.dailyRunCount,
         pendingApprovals: store.listPendingApprovals().length,
       },
+      personalAgent,
       heartbeatPath,
     };
 

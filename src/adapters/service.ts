@@ -1,4 +1,5 @@
 import { GRANT_ANSWERS, GRANT_ITEM_PREFIX, answerGrantCard, grantAlways, requestFullAccess, revokeSessionGrants, syncGrantCards } from "./grant-cards";
+import { executePersonalAgentChannelCommand, isPersonalAgentCommand } from "./personal-commands";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
@@ -241,6 +242,15 @@ export class AdapterService {
     await this.commandConversation(event, owner, command, workId);
     return;
    }
+   if (isPersonalAgentCommand(command)) {
+    await executePersonalAgentChannelCommand(this.db, event, owner, command, workId, {
+     proactiveStateDir: this.config.proactiveStateDir,
+     onAsyncPulseCompleted: () => {
+      void this.flush().catch(() => {});
+     },
+    });
+    return;
+   }
   }
   if (event.kind === "message") {
    const accepted = acceptMessage(this.db, event, owner, workId);
@@ -402,6 +412,7 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
      "/model <provider>：列出该 provider 可用模型",
      "/model <provider>/<model>：设置下次全新运行时模型",
      "/cancel：取消当前运行",
+     "/pa：个人记忆、专题委派、目标、定时任务与回流指令（输入 /pa 查看详情）",
      `可用模型：${allowedModels.join("、") || "未配置"}`,
     ].join("\n"),
    );

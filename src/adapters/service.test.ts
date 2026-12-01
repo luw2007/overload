@@ -119,7 +119,7 @@ test("commands reply through delivery queue and do not create turns", async () =
    model: "gpt-5",
   });
   expect(h.sent.map((message) => message.text)).toEqual([
-   "/help：查看帮助\n/new：保留历史；下一条普通消息启动全新运行时\n/model、/model status：查看当前生效模型\n/model <provider>：列出该 provider 可用模型\n/model <provider>/<model>：设置下次全新运行时模型\n/cancel：取消当前运行\n可用模型：openai/gpt-5、anthropic/claude",
+   "/help：查看帮助\n/new：保留历史；下一条普通消息启动全新运行时\n/model、/model status：查看当前生效模型\n/model <provider>：列出该 provider 可用模型\n/model <provider>/<model>：设置下次全新运行时模型\n/cancel：取消当前运行\n/pa：个人记忆、专题委派、目标、定时任务与回流指令（输入 /pa 查看详情）\n可用模型：openai/gpt-5、anthropic/claude",
    "当前生效模型：default",
    "当前生效模型：default",
    "openai 可用模型：openai/gpt-5",

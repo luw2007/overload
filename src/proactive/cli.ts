@@ -1,4 +1,13 @@
 #!/usr/bin/env bun
+import {
+  OutcomeReturnPath,
+  parseGoalsDocument,
+  parseUpcomingDocument,
+  PersonalMemoryStore,
+  PersonalTopicService,
+  runPersonalAgentTick,
+  type MemoryResource,
+} from "../personal-agent";
 import { decideAndExecuteApproval } from "./actions";
 import { runDailyBrief, runWatch } from "./brief";
 import { discoverCapabilities } from "./capabilities";
@@ -219,8 +228,103 @@ export async function runProactiveCli(args = process.argv.slice(2)): Promise<voi
     return;
   }
 
+  if (cmd === "memory") {
+    const sub = args[1] ?? "get";
+    const resource = (args[2] ?? "profile") as MemoryResource;
+    const docId = args[3] ?? (resource === "profile" ? "owner" : "default");
+    const store = new ProactiveStore(config.stateDir, { controlPath: config.controlPath });
+    try {
+      const memory = new PersonalMemoryStore(store.database);
+      memory.ensureCoreDocuments(store.getContext());
+      if (sub === "list") {
+        console.log(JSON.stringify(memory.list(resource), null, 2));
+      } else if (sub === "get") {
+        console.log(JSON.stringify(memory.get(resource, docId), null, 2));
+      } else if (sub === "set") {
+        const text = argValue(args, "--text") ?? "";
+        const expectedRevision = argValue(args, "--rev") ?? memory.get(resource, docId)?.revision ?? "1";
+        const summary = argValue(args, "--summary");
+        console.log(JSON.stringify(memory.replace(resource, docId, { text, ...(summary ? { summary } : {}) }, expectedRevision), null, 2));
+      } else {
+        console.error("Usage: memory <list|get|set> <profile|soul|memory|goals|upcoming|topics> [id] [--text ... --rev ...]");
+        process.exit(2);
+      }
+    } finally {
+      store.close();
+    }
+    return;
+  }
+
+  if (cmd === "topics") {
+    const sub = args[1] ?? "list";
+    const store = new ProactiveStore(config.stateDir, { controlPath: config.controlPath });
+    try {
+      const topics = new PersonalTopicService(store);
+      if (sub === "list") {
+        console.log(JSON.stringify(topics.listTopics(), null, 2));
+      } else if (sub === "show") {
+        console.log(JSON.stringify(topics.getTopicDetail(args[2] ?? ""), null, 2));
+      } else if (sub === "start") {
+        const topicId = argValue(args, "--topic");
+        const title = argValue(args, "--title");
+        const task = argValue(args, "--task") ?? "";
+        const invocationId = argValue(args, "--invocation") ?? crypto.randomUUID();
+        console.log(JSON.stringify(topics.startTopic({ topicId, title, task, invocationId }), null, 2));
+      } else if (sub === "archive" || sub === "unarchive") {
+        const id = args[2] ?? "";
+        const detail = topics.getTopicDetail(id);
+        const rev = argValue(args, "--rev") ?? detail?.topic.revision ?? "";
+        console.log(JSON.stringify(topics.setArchived(id, sub === "archive", rev), null, 2));
+      } else {
+        console.error("Usage: topics <list|show <id>|start --title ... --task ...|archive <id>|unarchive <id>>");
+        process.exit(2);
+      }
+    } finally {
+      store.close();
+    }
+    return;
+  }
+
+  if (cmd === "goals" || cmd === "upcoming") {
+    const store = new ProactiveStore(config.stateDir, { controlPath: config.controlPath });
+    try {
+      const memory = new PersonalMemoryStore(store.database);
+      const core = memory.ensureCoreDocuments(store.getContext());
+      if (cmd === "goals") {
+        console.log(JSON.stringify({ revision: core.goals.revision, goals: parseGoalsDocument(core.goals.text) }, null, 2));
+      } else {
+        console.log(JSON.stringify({ revision: core.upcoming.revision, items: parseUpcomingDocument(core.upcoming.text) }, null, 2));
+      }
+    } finally {
+      store.close();
+    }
+    return;
+  }
+
+  if (cmd === "outcomes") {
+    const store = new ProactiveStore(config.stateDir, { controlPath: config.controlPath });
+    try {
+      const rp = new OutcomeReturnPath(store);
+      console.log(JSON.stringify({ outcomes: rp.listOutcomes(50), coordinatorEvents: rp.listCoordinatorEvents(50) }, null, 2));
+    } finally {
+      store.close();
+    }
+    return;
+  }
+
+  if (cmd === "personal-tick") {
+    const store = new ProactiveStore(config.stateDir, { controlPath: config.controlPath });
+    try {
+      const summary = runPersonalAgentTick(store, config, { dryRun });
+      console.log(JSON.stringify(summary, null, 2));
+    } finally {
+      store.close();
+    }
+    return;
+  }
+
   console.error(
-    "Usage: overload pulse [pulse|collect|brief|watch|status|capabilities|read|tasks|approvals|tick] [--dry-run]",
+    "Usage: overload pulse [pulse|collect|brief|watch|status|capabilities|read|tasks|approvals|tick|memory|topics|goals|upcoming|outcomes|personal-tick] [--dry-run]",
   );
   process.exit(2);
 }

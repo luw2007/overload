@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { MessageFilterStore, matchesMessageFilter, type MessageContext, type MessageFilter } from "./message-filters";
 import type { ProactiveStore } from "./store";
 import type { ProactiveConfig } from "./types";
 
@@ -13,6 +14,7 @@ export interface SignalItem {
   occurredAt?: string;
   url?: string;
   urgent?: boolean;
+  message?: MessageContext;
 }
 
 export interface SourceSummary {
@@ -118,7 +120,7 @@ async function collectCalendar(now: Date): Promise<{ summary: SourceSummary; ite
   return { summary: { source: "calendar", ok: true, count: items.length }, items };
 }
 
-async function collectMessages(now: Date, windowHours: number): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
+async function collectMessages(now: Date, windowHours: number, filters: MessageFilter[]): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
   const start = new Date(now.getTime() - windowHours * 3600_000);
   const res = await execCmd([
     LARK_CLI, "im", "+messages-search",
@@ -129,19 +131,34 @@ async function collectMessages(now: Date, windowHours: number): Promise<{ summar
   if (!res.ok) return { summary: { source: "messages", ok: false, count: 0, error: clip(res.stderr || res.stdout, 160) }, items: [] };
   const parsed = parseJson(res.stdout) as Record<string, unknown>;
   const data = (parsed?.data ?? parsed) as Record<string, unknown>;
-  const msgs = asArray(data?.messages ?? data?.items ?? parsed);
+  return parseMessageSignals(asArray(data?.messages ?? data?.items ?? parsed), filters);
+}
+
+export function parseMessageSignals(msgs: Record<string, unknown>[], filters: MessageFilter[] = []): { summary: SourceSummary; items: SignalItem[] } {
   const items: SignalItem[] = [];
   let filteredOut = 0;
   for (const m of msgs) {
-    const text = clip(m.content ?? m.text ?? m.body ?? "", 220);
-    const chat = clip(m.chat_name ?? m.chat_id ?? "", 60);
+    const body = m.body as Record<string, unknown> | undefined;
+    let content = m.content ?? m.text ?? body?.content ?? m.body ?? "";
+    if (typeof content === "string" && content.trim().startsWith("{")) {
+      try { content = JSON.parse(content); } catch {}
+    }
+    if (content && typeof content === "object") content = (content as Record<string, unknown>).text ?? "";
+    const text = clip(content, 4000);
+    const nestedChat = m.chat as Record<string, unknown> | undefined;
+    const chatId = typeof (m.chat_id ?? nestedChat?.chat_id ?? nestedChat?.id) === "string" ? String(m.chat_id ?? nestedChat?.chat_id ?? nestedChat?.id).trim() : undefined;
+    const chatName = clip(m.chat_name ?? nestedChat?.name ?? "", 120) || undefined;
+    const chatType = clip(m.chat_type ?? nestedChat?.chat_type ?? nestedChat?.type ?? "", 30) || undefined;
+    const message: MessageContext = { chatId, chatName, chatType, text };
+    const chat = clip(chatName ?? chatId ?? "", 60);
     const sender = clip((m.sender as Record<string, unknown> | undefined)?.name ?? m.sender_name ?? m.sender_id ?? "", 40);
-    if (!text || text.includes("此会话尚未获得 Overload 执行授权") || text.includes("验证码通知") || chat.includes("虚拟账号用户群")) { filteredOut++; continue; }
+    if (!text || text.includes("此会话尚未获得 Overload 执行授权") || text.includes("验证码通知") || chat.includes("虚拟账号用户群") || matchesMessageFilter(message, filters)) { filteredOut++; continue; }
     items.push({
       id: `msg:${clip(m.message_id ?? m.id ?? items.length, 80)}`,
       source: "messages",
+      message,
       title: `${chat || "飞书消息"}${sender ? ` (${sender})` : ""}`,
-      summary: text,
+      summary: text.slice(0, 220),
       occurredAt: clip(m.create_time ?? m.created_at ?? "", 40) || undefined,
       urgent: /@负责人|@operator|P0|P1|告警|阻塞|urgent|ASAP/i.test(text),
     });
@@ -725,6 +742,7 @@ export function ingestSignalsToStore(signals: CollectedSignals, store: Proactive
         metadata: {
           trust: s.source === "overload" || s.source === "invest" ? "local-ledger" : "untrusted-external",
           urgent: Boolean(it.urgent),
+          ...(it.message ? { chatId: it.message.chatId, chatName: it.message.chatName, chatType: it.message.chatType, messageText: it.message.text } : {}),
         },
       }));
     const res = store.ingest({
@@ -736,6 +754,20 @@ export function ingestSignalsToStore(signals: CollectedSignals, store: Proactive
     inserted += res.inserted;
   }
   return { inserted, sourcesRecorded };
+}
+
+export function filterCollectedMessages(signals: CollectedSignals, store?: ProactiveStore): CollectedSignals {
+  if (!store) return signals;
+  const filters = new MessageFilterStore(store.database).list();
+  let filteredOut = 0;
+  const items = signals.items.filter(item => {
+    if (item.source !== "messages" || !matchesMessageFilter(item.message ?? { text: item.summary }, filters)) return true;
+    filteredOut++;
+    return false;
+  });
+  return { ...signals, items, sources: signals.sources.map(source => source.source === "messages"
+    ? { ...source, count: items.filter(item => item.source === "messages").length, filteredOut: (source.filteredOut ?? 0) + filteredOut }
+    : source) };
 }
 
 export interface CollectHighSignalOptions {
@@ -781,7 +813,7 @@ export async function collectHighSignal(
 
   const asyncTasks: Array<Promise<{ summary: SourceSummary; items: SignalItem[] }>> = [];
   if (src?.calendar !== false) asyncTasks.push(collectCalendar(now));
-  if (src?.messages !== false) asyncTasks.push(collectMessages(now, windowHours));
+  if (src?.messages !== false) asyncTasks.push(collectMessages(now, windowHours, options?.store ? new MessageFilterStore(options.store.database).list() : []));
   if (src?.mail !== false) asyncTasks.push(collectMail(now, windowHours));
   if (src?.tasks !== false) asyncTasks.push(collectTasks());
   if (src?.documents !== false) asyncTasks.push(collectDocuments(now, windowHours));
@@ -791,12 +823,12 @@ export async function collectHighSignal(
 
   const externalResults = await Promise.all(asyncTasks);
   const results = [...syncResults, ...externalResults];
-  const collected: CollectedSignals = {
+  const collected = filterCollectedMessages({
     collectedAt: now.toISOString(),
     windowHours,
     sources: results.map(r => r.summary),
     items: results.flatMap(r => r.items),
-  };
+  }, options?.store);
   if (options?.store) {
     ingestSignalsToStore(collected, options.store);
   }

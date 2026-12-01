@@ -3,6 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openMailbox } from "../decision-bot/mailbox";
+import { ensurePersonalAgentSchema } from "../personal-agent/schema";
+import { MESSAGE_FILTER_SCHEMA, MessageFilterStore, matchesMessageFilter, messageContext } from "./message-filters";
 import {
   defaultProactiveControlPath,
   isRecord,
@@ -137,6 +139,7 @@ const VALID_ACTION_KINDS = new Set([
 ]);
 
 export const PROACTIVE_SCHEMA = `
+  ${MESSAGE_FILTER_SCHEMA}
   CREATE TABLE IF NOT EXISTS proactive_observations(
     id TEXT PRIMARY KEY,
     source TEXT NOT NULL,
@@ -233,6 +236,7 @@ export const PROACTIVE_SCHEMA = `
 export function ensureProactiveSchema(db: Database): void {
   db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
   db.exec(PROACTIVE_SCHEMA);
+  ensurePersonalAgentSchema(db);
 }
 
 export interface ProactiveStoreOptions {
@@ -342,8 +346,11 @@ export class ProactiveStore {
     const ids: string[] = [];
     let inserted = 0;
     this.atomic(() => {
+      const filters = new MessageFilterStore(this.db).list();
       for (const o of result.observations) {
         required(o.source === result.source && o.externalId && o.title, "invalid observation");
+        const message = messageContext(o);
+        if (message && matchesMessageFilter(message, filters)) continue;
         const fingerprint = payloadDigest({
           title: o.title,
           body: o.body,
@@ -384,19 +391,22 @@ export class ProactiveStore {
   }
 
   listObservations(limit = 100): Observation[] {
-    return this.db
-      .query<ObservationRow, SQLQueryBindings[]>("SELECT * FROM proactive_observations ORDER BY occurred_at DESC LIMIT ?")
-      .all(Math.max(1, Math.min(limit, 1000)))
-      .map(row => ({
-        id: row.id,
-        source: row.source,
-        externalId: row.external_id,
-        title: row.title,
-        body: row.body,
-        url: row.url ?? undefined,
-        occurredAt: row.occurred_at,
+    const filters = new MessageFilterStore(this.db).list();
+    const observations: Observation[] = [];
+    const max = Math.max(1, Math.min(limit, 1000));
+    // Apply rules before the display limit so muted history cannot starve other sources.
+    for (const row of this.db.query<ObservationRow, []>("SELECT * FROM proactive_observations ORDER BY occurred_at DESC").iterate()) {
+      const observation: Observation = {
+        id: row.id, source: row.source, externalId: row.external_id, title: row.title,
+        body: row.body, url: row.url ?? undefined, occurredAt: row.occurred_at,
         metadata: parse<Record<string, unknown>>(row.metadata, {}),
-      }));
+      };
+      const message = messageContext(observation);
+      if (message && matchesMessageFilter(message, filters)) continue;
+      observations.push(observation);
+      if (observations.length >= max) break;
+    }
+    return observations;
   }
 
   getObservation(id: string): Observation | undefined {
@@ -413,6 +423,11 @@ export class ProactiveStore {
           metadata: parse<Record<string, unknown>>(row.metadata, {}),
         }
       : undefined;
+  }
+
+  getObservationByExternalId(source: string, externalId: string): Observation | undefined {
+    const row = this.db.query<{ id: string }, [string, string]>("SELECT id FROM proactive_observations WHERE source=? AND external_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(source, externalId);
+    return row ? this.getObservation(row.id) : undefined;
   }
 
   sourceHealth(): SourceHealthRecord[] {

@@ -1,4 +1,7 @@
 import { createLarkChannel } from "@larksuiteoapi/node-sdk";
+import { MessageFilterStore } from "../proactive/message-filters";
+import { ProactiveStore } from "../proactive/store";
+import { loadProactiveConfig } from "../proactive/types";
 import type {
  CardActionEvent,
  NormalizedMessage,
@@ -17,6 +20,8 @@ export type FeishuChannelConfig = {
  appSecret: string;
  instanceId: string;
  createChannel?: FeishuChannelFactory;
+ proactiveStateDir?: string;
+ controlPath?: string;
 };
 
 type FeishuSdkMessage = Pick<
@@ -426,20 +431,38 @@ export class FeishuChannel implements ChannelAdapter {
    const messageId = requiredString(action.messageId, "message");
    const userId = requiredString(action.operator.openId, "operator");
    const actionType = typeof value.actionType === "string" ? value.actionType : "";
-   if (actionType === "ignore" && typeof value.ignoreRule === "string" && value.ignoreRule.trim()) {
-    const rule = value.ignoreRule.trim().slice(0, 160);
+   if (actionType === "filter_messages" || (actionType === "ignore" && typeof value.ignoreRule === "string" && value.ignoreRule.trim())) {
     const authFile = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
     const authorized = (() => {
      if (!authFile) return false;
      try {
-      const rows = JSON.parse(require("node:fs").readFileSync(authFile, "utf8")) as Array<{ userId?: string; chatId?: string; role?: string }>;
-      return rows.some((r) => r.userId === userId && r.chatId === chatId && (r.role === undefined || r.role === "owner"));
+      const rows = JSON.parse(require("node:fs").readFileSync(authFile, "utf8")) as Array<{ appId?: string; instanceId?: string; tenantId?: string; userId?: string; chatId?: string; role?: string }>;
+      return rows.some((r) => r.appId === this.config.appId && r.instanceId === this.instanceId && r.tenantId === identity.tenantId && r.userId === userId && r.chatId === chatId && (r.role === undefined || r.role === "owner"));
      } catch { return false; }
     })();
     if (!authorized) {
      await this.channel.send(chatId, { markdown: "仅会话 Owner 可以修改个人忽略规则。" }, { replyTo: messageId });
      return;
     }
+    if (actionType === "filter_messages") {
+     const cfg = loadProactiveConfig(this.config.proactiveStateDir, { controlPath: this.config.controlPath });
+     const store = new ProactiveStore(cfg.stateDir, { controlPath: cfg.controlPath });
+     let responseText: string;
+     try {
+      if (typeof value.observationId !== "string" || (value.filterKind !== "chat" && value.filterKind !== "similar")) throw new Error("无效的消息屏蔽选项");
+      const observation = store.getObservation(value.observationId);
+      if (!observation) throw new Error("原消息记录已不可用，请在 Pulse 中重新选择");
+      const rule = new MessageFilterStore(store.database).addFromObservation(observation, value.filterKind);
+      responseText = rule.kind === "chat"
+       ? `🔕 已屏蔽群「${rule.chatName || rule.chatId}」的所有后续消息（含高优消息）。可在 Pulse 设置中解除。`
+       : "🔕 已屏蔽各群中的相似内容，时间、编号变化仍会匹配；新增紧急风险标记不屏蔽。可在 Pulse 设置中解除。";
+     } catch (error) {
+      responseText = `未添加屏蔽规则：${error instanceof Error ? error.message : String(error)}`;
+     } finally { store.close(); }
+     await this.channel.send(chatId, { markdown: responseText }, { replyTo: messageId });
+     return;
+    }
+    const rule = String(value.ignoreRule).trim().slice(0, 160);
     const profilePath = require("node:path").join(require("node:os").homedir(), ".overload", "USER_PROFILE.md");
     const stamp = new Date().toISOString().slice(0, 10);
     require("node:fs").appendFileSync(profilePath, `\n- [${stamp} 卡片忽略] ${rule}\n`, "utf8");

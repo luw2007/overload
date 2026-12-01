@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { PersonalTopicService } from "../personal-agent/topics";
 import { READ_TOOL_CATALOG, runReadTool, type ReadToolRequest } from "./evidence-broker";
 import { ModelSemanticError, ModelSession, relevantContext } from "./model-routing";
 import { delegateTaskToOrchestrator, executeCodeTaskWithPiBroker, type PiCodeRunnerDeps } from "./pi-runner";
@@ -289,6 +290,37 @@ export async function executeProactiveTask(
     if (review.approved !== true) {
       const reason = typeof review.reason === "string" ? review.reason : "Verifier rejected artifact";
       return { status: "blocked", summary: `Verifier rejected: ${reason}` };
+    }
+
+    // Persist continuing topic knowledge via revision-checked CAS if bound to a topic
+    const topicService = new PersonalTopicService(store);
+    const boundTopic = topicService.topicForTask(task.id);
+    if (boundTopic && isRecord(draft.topicNoteUpdate) && typeof draft.topicNoteUpdate.text === "string") {
+      const currentDoc = topicService.memory.get("topics", boundTopic.topicId);
+      if (currentDoc) {
+        const expectedRev =
+          typeof draft.topicNoteUpdate.expectedRevision === "string" && draft.topicNoteUpdate.expectedRevision.trim()
+            ? draft.topicNoteUpdate.expectedRevision.trim()
+            : currentDoc.revision;
+        const saved = topicService.saveWorkerNotes(
+          task.id,
+          boundTopic.topicId,
+          {
+            text: draft.topicNoteUpdate.text,
+            ...(typeof draft.topicNoteUpdate.summary === "string"
+              ? { summary: draft.topicNoteUpdate.summary.slice(0, 240) }
+              : {}),
+          },
+          expectedRev,
+        );
+        store.recordTool({
+          runId: run.id,
+          name: "topic_memory_save",
+          input: { topicId: boundTopic.topicId, expectedRevision: expectedRev },
+          output: { status: saved.status, ...(saved.status === "saved" ? { revision: saved.revision } : {}) },
+          status: saved.status === "saved" ? "succeeded" : "failed",
+        });
+      }
     }
 
     const artifact = writeArtifact(config.stateDir, task.id, run.id, markdown);

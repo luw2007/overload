@@ -46,4 +46,27 @@ body{background:var(--bg);color:var(--fg)}header{background:var(--surface);borde
 .pulse-role-row{display:grid;grid-template-columns:90px minmax(0,1fr) 130px;gap:10px;align-items:center}
 .pulse-form-foot{display:flex;align-items:center;gap:14px;margin-top:16px}
 .pulse-drawer-block{border-top:1px solid var(--border);padding-top:10px;margin-top:10px}
+.pulse-notice{padding:10px 14px;border-radius:8px;background:var(--accent-soft);border:1px solid var(--accent);font-size:13px;margin:8px 0 16px}
+.pulse-tab-count{display:inline-block;margin-left:5px;padding:1px 6px;border-radius:999px;font-size:11px;background:var(--elevated);color:var(--fg)}
+button.primary .pulse-tab-count{background:rgba(255,255,255,.24);color:inherit}
+.pulse-pa-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:16px;margin-top:14px}
+.pulse-doc-card,.pulse-goal-card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:18px;margin-bottom:16px}
+.pulse-doc-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px;flex-wrap:wrap}
+.pulse-doc-card textarea,.pulse-drawer-form textarea{width:100%;min-height:170px;margin-top:8px;padding:11px;border-radius:8px;border:1px solid var(--border);background:var(--bg);font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;resize:vertical}
+.pulse-doc-card input[type=text],.pulse-drawer-form input[type=text]{width:100%;margin-top:6px;padding:8px 10px}
+.pulse-stack-form{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:18px;margin:12px 0 18px;display:grid;gap:12px}
+.pulse-form-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;align-items:end}
+.pulse-form-row label,.pulse-stack-form label{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted)}
+.pulse-form-row input,.pulse-form-row select,.pulse-stack-form textarea{color:var(--fg);background:var(--bg)}
+.pulse-weekdays{display:flex;gap:8px;flex-wrap:wrap;padding:6px 0}
+.pulse-weekdays label{flex-direction:row;align-items:center;gap:4px;color:var(--fg);cursor:pointer}
+.pulse-steps{margin:10px 0;display:grid;gap:6px}
+.pulse-step-row{display:flex;align-items:center;gap:8px;padding:6px 10px;border-radius:7px;background:var(--bg);border:1px solid var(--border)}
+.pulse-step-toggle{border:0;background:none;padding:2px 6px;text-align:left;flex:1;display:flex;align-items:center;gap:8px;cursor:pointer}
+.pulse-step-toggle:hover{background:transparent;text-decoration:underline}
+.pulse-step-done{text-decoration:line-through;color:var(--muted)}
+.pulse-inline-step-form{display:flex;gap:8px;margin-top:10px}
+.pulse-inline-step-form input{flex:1;padding:7px 10px;background:var(--bg)}
+.pulse-progress{height:6px;border-radius:999px;background:var(--elevated);overflow:hidden;margin:8px 0 12px}
+.pulse-progress>span{display:block;height:100%;background:var(--accent)}
 @media(max-width:850px){.pulse-create-form{grid-template-columns:1fr}.pulse-row{grid-template-columns:16px minmax(0,1fr)}.pulse-row .actions{grid-column:2}}

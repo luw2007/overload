@@ -4,11 +4,13 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   collectHighSignal,
+  filterCollectedMessages,
   filterExternalUrgentSignals,
   type CollectedSignals,
   type CollectHighSignalOptions,
   type SignalItem,
 } from "./collect";
+import { canBlockChat, messageContext } from "./message-filters";
 import { ProactiveStore } from "./store";
 import { defaultProactiveStateDir, loadProactiveConfig } from "./types";
 
@@ -53,6 +55,8 @@ export interface BriefCardItem {
   actionLabel: string;
   actionPrompt: string;
   ignoreRule: string;
+  sourceId?: string;
+  messageObservation?: { id: string; canBlockChat: boolean };
 }
 
 export interface StructuredBrief {
@@ -162,6 +166,29 @@ export async function sendFeishuInteractiveCard(card: Record<string, unknown>): 
   return msgData.data.message_id;
 }
 
+function messageFilterColumn(item: BriefCardItem, kind: "chat" | "similar"): Record<string, unknown> {
+  return {
+    tag: "column", width: "auto", elements: [{
+      tag: "button", type: "default", size: "small",
+      text: { tag: "plain_text", content: kind === "chat" ? "🔕 屏蔽此群" : "🔕 屏蔽相似内容" },
+      confirm: {
+        title: { tag: "plain_text", content: kind === "chat" ? "屏蔽此群所有后续消息？" : "屏蔽各群中的相似内容？" },
+        text: { tag: "plain_text", content: kind === "chat" ? "包括高优消息；历史保留，可在 Pulse 设置解除。" : "按原消息模板匹配，允许时间、编号变化；新增紧急风险标记不屏蔽。可在 Pulse 设置解除。" },
+      },
+      value: { kind: "proactive_action", actionType: "filter_messages", filterKind: kind, observationId: item.messageObservation!.id },
+    }],
+  };
+}
+
+function attachMessageEvidence(brief: StructuredBrief, signals: CollectedSignals, store: ProactiveStore): StructuredBrief {
+  return { ...brief, items: brief.items.map(item => {
+    const signal = signals.items.find(signal => signal.id === item.sourceId && signal.source === "messages");
+    const observation = signal ? store.getObservationByExternalId("messages", signal.id) : undefined;
+    const message = observation && messageContext(observation);
+    return { ...item, messageObservation: observation && message ? { id: observation.id, canBlockChat: canBlockChat(message) } : undefined };
+  }) };
+}
+
 export function buildInteractiveBriefCard(
   title: string,
   brief: StructuredBrief,
@@ -202,7 +229,9 @@ export function buildInteractiveBriefCard(
             },
           ],
         },
-        {
+        ...(item.messageObservation
+          ? [messageFilterColumn(item, "similar"), ...(item.messageObservation.canBlockChat ? [messageFilterColumn(item, "chat")] : [])]
+          : [{
           tag: "column",
           width: "auto",
           elements: [
@@ -219,7 +248,7 @@ export function buildInteractiveBriefCard(
               },
             },
           ],
-        },
+        }]),
       ],
     });
   }
@@ -293,6 +322,7 @@ function parseStructuredBrief(raw: string): StructuredBrief {
       actionLabel: String(it.actionLabel ?? "立即推进").slice(0, 12),
       actionPrompt: String(it.actionPrompt ?? `请推进处理：${it.title}`).slice(0, 480),
       ignoreRule: String(it.ignoreRule ?? `忽略类似「${it.title}」的提醒`).slice(0, 100),
+      sourceId: typeof it.sourceId === "string" ? it.sourceId : undefined,
     })),
     agenda: Array.isArray(parsed.agenda) ? parsed.agenda.map(String).slice(0, 6) : [],
   };
@@ -316,6 +346,7 @@ function buildFallbackBrief(signals: CollectedSignals): StructuredBrief {
           ? `请在 /Users/example/plugins/invest 目录按 AGENTS.md 契约只读核查以下投研事项（不自动下单、不静默确认账户）：\n标题：${it.title}\n摘要：${it.summary}`
           : `请帮我深入核查并推进以下事项：\n标题：${it.title}\n来源：${it.source}\n摘要：${it.summary}`,
         ignoreRule: `忽略来自 ${it.source} 的类似通知：${it.title.slice(0, 40)}`,
+        sourceId: it.id,
       };
     }),
     agenda: [],
@@ -346,13 +377,13 @@ export async function runDailyBrief(
   const send = options?.sendCard ?? sendFeishuInteractiveCard;
 
   try {
-    const signals = await collect(options?.windowHours ?? 24, {
+    const signals = filterCollectedMessages(await collect(options?.windowHours ?? 24, {
       store,
       includeOverloadContext: true,
       sources: cfg.sources,
       localInboxDir: cfg.sources.localInbox,
       now,
-    });
+    }), store);
     const sourceLine = signals.sources
       .map(s => `${s.source}:${s.ok ? s.count : "ERR"}${s.filteredOut ? `(已滤${s.filteredOut})` : ""}`)
       .join(" · ");
@@ -371,7 +402,8 @@ export async function runDailyBrief(
       '      "suggestion": "一句话建议动作（<=50字）",',
       '      "actionLabel": "按钮短文案（4~6字，如：检查会话、排查根因、起草回复、查看待办）",',
       '      "actionPrompt": "点击按钮后发给本地 Overload Pi Agent 执行的清晰指令（<=200字，带上具体 session_id/仓库/任务背景，要求先核查再给方案或执行）",',
-      '      "ignoreRule": "点击忽略后写入 USER_PROFILE.md 的一句话规则（<=50字）"',
+      '      "ignoreRule": "点击忽略后写入 USER_PROFILE.md 的一句话规则（<=50字）",',
+      '      "sourceId": "对应信号的完整 id，必须原样使用；不要编造（用于定位原消息与屏蔽规则）"',
       '    }',
       '  ],',
       '  "agenda": ["如有今日日程则列出，否则空数组"]',
@@ -395,6 +427,7 @@ export async function runDailyBrief(
       brief = buildFallbackBrief(signals);
     }
 
+    brief = attachMessageEvidence(brief, signals, store);
     const dateLabel = now.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit", weekday: "short" });
     const title = `Overload 主动工作台 · ${dateLabel}`;
     const card = buildInteractiveBriefCard(title, brief, sourceLine, "blue");
@@ -447,20 +480,20 @@ export async function runWatch(
   const send = options?.sendCard ?? sendFeishuInteractiveCard;
 
   try {
-    const signals = await collect(2, {
+    const signals = filterCollectedMessages(await collect(2, {
       store,
       includeOverloadContext: false,
       sources: cfg.sources,
       localInboxDir: cfg.sources.localInbox,
       now,
-    });
+    }), store);
     const allowLegacy = cfg.stateDir === defaultProactiveStateDir();
     const state = loadPulseNotifyState(store, allowLegacy);
     const freshUrgent: SignalItem[] = filterExternalUrgentSignals(signals.items, state.notifiedIds);
     if (!freshUrgent.length) {
       return { pushed: false, count: 0, reason: "no_new_urgent_signals", signals };
     }
-    const brief: StructuredBrief = {
+    const brief = attachMessageEvidence({
       overview: `检测到 ${freshUrgent.length} 条新的外部高优先信号，可一键交给 Agent 接手处理：`,
       items: freshUrgent.slice(0, 4).map(it => {
         const isInvest = it.source === "invest";
@@ -476,9 +509,10 @@ export async function runWatch(
             ? `请在 /Users/example/plugins/invest 按 AGENTS.md 契约核查这条投研强信号（严禁自动下单或未经确认入库）：\n标题：${it.title}\n详情：${it.summary}`
             : `请立即接手处理这条高优先信号：\n标题：${it.title}\n来源：${it.source}\n详情：${it.summary}`,
           ignoreRule: `忽略来自 ${it.source} 的类似提醒：${it.title.slice(0, 40)}`,
+          sourceId: it.id,
         };
       }),
-    };
+    }, signals, store);
     const sourceLine = signals.sources.map(s => `${s.source}:${s.ok ? s.count : "ERR"}`).join(" · ");
     const card = buildInteractiveBriefCard("Overload 外部强信号提醒", brief, sourceLine, "orange");
 

@@ -14,6 +14,14 @@ If a runtime event stream fails or startup finds an ownerless in-flight turn, th
 
 If the turn had already consumed a decision, its original Attention item also records the unknown result and directs the owner back to the session to verify effects. Feishu rate-limit responses respect the server's retry delay within the existing finite delivery budget.
 
+## Pulse message filtering
+
+In `/pulse`, message observations offer **屏蔽此群** (block this group) and **屏蔽相似内容** (block similar content). Source-linked Feishu brief/watch cards offer the same choices with a scope confirmation; only the exact authorized channel owner can add a rule. Rules are persisted in the authoritative Control database and applied before observation display, daily-brief synthesis, and external urgent notifications. They do not mute Agent approvals or change the original Feishu conversation.
+
+Group rules match the original chat ID, not the group name or an individual message ID; renames remain blocked and namesake groups remain unaffected. A known direct message or a historical observation without a chat ID cannot create a group rule—collect a new message or use similar-content filtering. Similar-content rules match highly similar templates across groups, normalizing dates, times, and numeric IDs. Short/generic samples are rejected; new urgency/risk markers are not silently muted. This is deterministic template matching, not unrestricted semantic similarity.
+
+View and remove rules under **频率与路由 → 消息屏蔽规则** (`/pulse?tab=settings`). Group blocking includes high-priority messages from that group. Retained historical observations are hidden, not deleted, and become visible again when no remaining rule matches; messages skipped while a rule was active are not automatically backfilled. Legacy **忽略此类** buttons remain profile preferences, not migrated group-blocking rules.
+
 ## Recovery inspection and Done receipts
 
 Context review cards expose the original task, current attempt, recovery evidence, checkpoint, and remaining budget. The inspection endpoint is read-only: opening it neither consumes an answer nor starts a process. Live sessions return to the original blocking surface; checkpoint recovery still requires the existing owner and termination checks. Missing checkpoint or unsupported-runtime outcomes show their actual blocking reason, not a liveness-reconciliation recommendation.

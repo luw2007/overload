@@ -515,7 +515,7 @@
     // A refresh never re-renders over a message being composed; the draft is re-captured on the next refresh.
     if(state.page==='conversations'&&(state.conversationPosting||document.activeElement?.id==='conversation-text'))return;
     if(state.page==='manager'&&(state.managerPosting||document.activeElement?.id==='manager-text'))return;
-    if(state.page==='pulse'&&(state.pulseBusy||document.activeElement?.closest?.('#pulse-task-form,#pulse-cfg-form')))return;
+    if(state.page==='pulse'&&(state.pulseBusy||document.activeElement?.closest?.('form[id^="pulse-"]')))return;
     render();
   }
   /** The current view's sections. `scope` names the exact view (page, range, session) a result is fetched for. */
@@ -649,7 +649,9 @@
     state.page = LEGACY_ZONE[original] || original || "decide";
     if (!pages.includes(state.page)) state.page = "decide";
     if (state.page === "pulse") {
-      state.pulseTab = (parts[1] === "settings" || query.get("tab") === "settings") ? "settings" : "overview";
+      const pulseTabs = new Set(["overview", "memory", "topics", "goals", "upcoming", "outcomes", "settings"]);
+      const rawTab = parts[1] || query.get("tab") || "overview";
+      state.pulseTab = pulseTabs.has(rawTab) ? rawTab : "overview";
     }
     state.attentionItem = state.page === "decide" ? query.get("item") : null;
     if (state.attentionItem) { expanded.add(state.attentionItem); revealed.add(state.attentionItem); }
@@ -671,7 +673,7 @@
       history.replaceState(
         null,
         "",
-        `/${state.page}${state.page === "conversations" && state.conversationId ? "/" + encodeURIComponent(state.conversationId) : state.session ? "/" + encodeURIComponent(state.session) : ""}${state.attentionItem ? '?item=' + encodeURIComponent(state.attentionItem) : state.page === 'pulse' && state.pulseTab === 'settings' ? '?tab=settings' : ''}`,
+        `/${state.page}${state.page === "conversations" && state.conversationId ? "/" + encodeURIComponent(state.conversationId) : state.session ? "/" + encodeURIComponent(state.session) : ""}${state.attentionItem ? '?item=' + encodeURIComponent(state.attentionItem) : state.page === 'pulse' && state.pulseTab !== 'overview' ? '?tab=' + encodeURIComponent(state.pulseTab) : ''}`,
       );
     resetSlices();
     $("main").innerHTML = empty("Loading…");
@@ -1104,7 +1106,7 @@
     if (target.id === "detail-back") return navigate("agents");
   }
   function exportCsv() {const rows=[['Work','Asked','Decided','Waited','Chose','Effect'],...state.ledger.slowest.map(r=>[r.title,r.asked_at,r.decided_at??'—',r.waited_ms,r.chose??'—',r.effect_state??'—'])];const csv=rows.map(row=>row.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(',')).join('\r\n');const url=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));const a=document.createElement('a');a.href=url;a.download='overload-ledger.csv';a.click();URL.revokeObjectURL(url);}
-  document.addEventListener('submit',event=>{if(event.target.id==='manager-ask'){event.preventDefault();void submitManagerQuestion(event.target);}if(event.target.id==='conversation-message'){event.preventDefault();void submitConversationMessage(event.target);}if(event.target.id==='task-handoff'){event.preventDefault();void submitTaskHandoff(event.target);}if((event.target.id==='pulse-task-form'||event.target.id==='pulse-cfg-form')&&window.OverloadPulse){event.preventDefault();window.OverloadPulse.handleSubmit(event.target,pulseCtx()).catch(showError);}});
+  document.addEventListener('submit',event=>{if(event.target.id==='manager-ask'){event.preventDefault();void submitManagerQuestion(event.target);}if(event.target.id==='conversation-message'){event.preventDefault();void submitConversationMessage(event.target);}if(event.target.id==='task-handoff'){event.preventDefault();void submitTaskHandoff(event.target);}if(event.target.id?.startsWith('pulse-')&&window.OverloadPulse){event.preventDefault();window.OverloadPulse.handleSubmit(event.target,pulseCtx()).catch(showError);}});
   document.addEventListener('input',event=>{if(event.target.id==='conversation-text'){state.conversationDraft=event.target.value;state.conversationDrafts[state.conversationId]=event.target.value;event.target.form.querySelector('button[type="submit"]').disabled=state.conversationPosting||!event.target.value.trim();}});
   document.addEventListener('input',event=>{if(event.target.id==='manager-text')state.managerDraft=event.target.value;});
   document.addEventListener('submit',async event=>{const form=event.target;if(form.id!=='capture'&&!form.matches('form.promote'))return;event.preventDefault();const submit=form.querySelector('button');submit.disabled=true;try {if(form.id==='capture')await post('/api/works',{title:form.elements.idea.value.trim(),source:'operator',candidate:true});else {const work=state.works.find(w=>w.work_id===form.dataset.id);await post(`/api/works/${encodeURIComponent(work.work_id)}/promote`,{expected_revision:work.revision,reason:'promoted from candidates',contract:{objective:form.elements.objective.value.trim(),acceptance:[{id:'a1',kind:'human',description:form.elements.acceptance.value.trim()}],non_goals:[],scope:{cwd:'.'},budget:{},stop_conditions:[{id:'s1',kind:'judgment',description:'operator review'}],decision_owner:'operator'}});}await refresh();}catch(error){showError(error);}finally{submit.disabled=false;}});

@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
 import { createLarkChannel, LoggerLevel } from "@larksuiteoapi/node-sdk";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MessageFilterStore } from "../proactive/message-filters";
+import { ProactiveStore } from "../proactive/store";
 import type { FeishuChannelConfig } from "./feishu";
 import { classifyFeishuError, FeishuChannel } from "./feishu";
 import type { ChannelEvent, ChannelMessage } from "./types";
@@ -198,6 +203,55 @@ test("normalizes authenticated direct and mentioned group messages with thread i
   text: "direct",
  });
  await instance.stop();
+});
+
+test("proactive message filters require the exact authenticated owner and persist original source evidence, not callback chat/sample fields", async () => {
+ const root = mkdtempSync(join(tmpdir(), "overload-feishu-filters-"));
+ const originalAuth = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+ const authFile = join(root, "auth.json");
+ process.env.OVERLOAD_CHANNEL_AUTH_FILE = authFile;
+ const store = new ProactiveStore(root);
+ const filters = new MessageFilterStore(store.database);
+ const observationId = store.ingest({ source: "messages", coverage: "complete", observations: [{
+  id: "seed", source: "messages", externalId: "msg:seed", title: "构建通知群",
+  body: "每日构建消息：所有测试均已通过，请按需查看详细报告。", occurredAt: "2026-11-30T12:00:00Z",
+  metadata: { chatId: "oc_source_group", chatName: "构建通知群", chatType: "group" },
+ }] }).ids[0]!;
+ const instance = new FeishuChannel({ ...config, proactiveStateDir: root });
+ let accepted = 0;
+ try {
+  await instance.start(async () => { accepted++; });
+  const owner = { appId: config.appId, instanceId: config.instanceId, tenantId: "tenant-1", userId: "owner", chatId: "owner-dm", role: "owner" };
+  const action = { messageId: "card-1", chatId: "owner-dm", operator: { openId: "owner" }, action: { tag: "button", value: {
+   kind: "proactive_action", actionType: "filter_messages", filterKind: "chat", observationId,
+   chatId: "oc_forged", sample: "forged",
+  } }, raw: raw("filter-event") };
+  for (const patch of [{ role: "requester" }, { tenantId: "other-tenant" }, { appId: "other-app" }, { instanceId: "other-instance" }, { userId: "other-user" }, { chatId: "other-chat" }]) {
+   writeFileSync(authFile, JSON.stringify([{ ...owner, ...patch }]));
+   await fake.emit("cardAction", action);
+   expect(filters.list()).toHaveLength(0);
+   expect((fake.sent.at(-1)!.input as any).markdown).toContain("仅会话 Owner");
+  }
+  writeFileSync(authFile, JSON.stringify([owner]));
+  await fake.emit("cardAction", action);
+  await fake.emit("cardAction", action);
+  expect(filters.list()).toHaveLength(1);
+  expect(filters.list()[0]!.chatId).toBe("oc_source_group");
+  expect((fake.sent.at(-1)!.input as any).markdown).toContain("已屏蔽群");
+  await fake.emit("cardAction", { ...action, action: { ...action.action, value: { ...action.action.value, filterKind: "similar" } } });
+  expect(filters.list()).toHaveLength(2);
+  expect(filters.list().find(rule => rule.kind === "similar")!.sample).toContain("每日构建消息");
+  await fake.emit("cardAction", { ...action, action: { ...action.action, value: { ...action.action.value, observationId: "missing" } } });
+  expect(filters.list()).toHaveLength(2);
+  expect((fake.sent.at(-1)!.input as any).markdown).toContain("未添加屏蔽规则");
+  expect(accepted).toBe(0);
+ } finally {
+  await instance.stop();
+  store.close();
+  if (originalAuth === undefined) delete process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+  else process.env.OVERLOAD_CHANNEL_AUTH_FILE = originalAuth;
+  rmSync(root, { recursive: true, force: true });
+ }
 });
 
 test("exposes SDK reaction methods", async () => {

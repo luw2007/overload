@@ -1,9 +1,21 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
+import {
+  OutcomeReturnPath,
+  parseGoalsDocument,
+  parseUpcomingDocument,
+  PersonalMemoryStore,
+  PersonalTopicService,
+  runPersonalAgentTick,
+  serializeGoalsDocument,
+  serializeUpcomingDocument,
+  type MemoryResource,
+} from "../personal-agent";
 import { decideAndExecuteApproval } from "../proactive/actions";
 import { discoverCapabilities } from "../proactive/capabilities";
 import { collectHighSignal } from "../proactive/collect";
+import { MessageFilterStore } from "../proactive/message-filters";
 import { rememberTaskRoute, resolveTaskRoute, routingStatus } from "../proactive/model-routing";
 import { PULSE_LAST_TICK_KEY, runProactivePulse } from "../proactive/pulse";
 import { executeProactiveTask } from "../proactive/runtime";
@@ -137,6 +149,16 @@ export async function proactiveRoute(
       } else if (isRecord(lastTickRaw)) {
         lastPulse = lastTickRaw;
       }
+      const memoryStore = new PersonalMemoryStore(store.database);
+      const core = memoryStore.ensureCoreDocuments(store.getContext());
+      let goalsList: unknown[] = [];
+      let goalsError: string | null = null;
+      try { goalsList = parseGoalsDocument(core.goals.text); } catch (err) { goalsError = err instanceof Error ? err.message : String(err); }
+      let upcomingList: unknown[] = [];
+      let upcomingError: string | null = null;
+      try { upcomingList = parseUpcomingDocument(core.upcoming.text); } catch (err) { upcomingError = err instanceof Error ? err.message : String(err); }
+      const topicsService = new PersonalTopicService(store);
+      const returnPath = new OutcomeReturnPath(store);
       return jsonNoStore({
         stateDir: config.stateDir,
         controlPath: config.controlPath,
@@ -147,8 +169,29 @@ export async function proactiveRoute(
         runs,
         approvals,
         observations: store.listObservations(50),
+        messageFilters: new MessageFilterStore(store.database).list(),
         events: store.listEvents(50),
         context: store.getContext(),
+        personalAgent: {
+          coreMemory: {
+            profile: core.profile,
+            soul: core.soul,
+            memory: core.memory,
+          },
+          goals: {
+            revision: core.goals.revision,
+            items: goalsList,
+            error: goalsError,
+          },
+          upcoming: {
+            revision: core.upcoming.revision,
+            items: upcomingList,
+            error: upcomingError,
+          },
+          topics: topicsService.listTopics(),
+          outcomes: returnPath.listOutcomes(40),
+          coordinatorEvents: returnPath.listCoordinatorEvents(40),
+        },
         modelRouting: routingStatus(config.routing, store),
         dailyRuns: store.dailyRunCount(),
       });
@@ -180,6 +223,25 @@ export async function proactiveRoute(
       }
       store.saveContext(body.value, "user");
       return jsonNoStore({ ok: true, context: store.getContext() });
+    }
+
+    if (url.pathname === "/api/proactive/message-filters") {
+      const filters = new MessageFilterStore(store.database);
+      if (request.method === "GET") return jsonNoStore({ items: filters.list() });
+      if (request.method === "POST") {
+        const body = await readJsonBody(request);
+        if (typeof body.observationId !== "string" || (body.kind !== "chat" && body.kind !== "similar")) {
+          return jsonNoStore({ error: "observationId and kind (chat|similar) are required" }, { status: 400 });
+        }
+        const observation = store.getObservation(body.observationId);
+        if (!observation) return jsonNoStore({ error: "observation not found" }, { status: 404 });
+        return jsonNoStore({ item: filters.addFromObservation(observation, body.kind) }, { status: 201 });
+      }
+    }
+    const messageFilterMatch = url.pathname.match(/^\/api\/proactive\/message-filters\/([^/]+)$/);
+    if (request.method === "DELETE" && messageFilterMatch) {
+      const removed = new MessageFilterStore(store.database).remove(decodeURIComponent(messageFilterMatch[1]!));
+      return jsonNoStore(removed ? { ok: true } : { error: "message filter not found" }, { status: removed ? 200 : 404 });
     }
 
     const artifactMatch = url.pathname.match(/^\/api\/proactive\/artifacts\/([^/]+)$/);
@@ -375,6 +437,176 @@ export async function proactiveRoute(
       }
       const result = await decideAndExecuteApproval(id, decision, digest, config, store);
       return jsonNoStore(result);
+    }
+
+    const VALID_MEMORY_RESOURCES = new Set<MemoryResource>(["profile", "soul", "memory", "goals", "upcoming", "topics"]);
+    const memoryMatch = url.pathname.match(/^\/api\/proactive\/memory\/([^/]+)\/([^/]+)$/);
+    if (memoryMatch) {
+      const resource = decodeURIComponent(memoryMatch[1]!) as MemoryResource;
+      const docId = decodeURIComponent(memoryMatch[2]!);
+      if (!VALID_MEMORY_RESOURCES.has(resource)) {
+        return jsonNoStore({ error: "invalid memory resource" }, { status: 400 });
+      }
+      const memory = new PersonalMemoryStore(store.database);
+      memory.ensureCoreDocuments(store.getContext());
+      if (request.method === "GET") {
+        const doc = memory.get(resource, docId);
+        return doc ? jsonNoStore(doc) : jsonNoStore({ error: "memory document not found" }, { status: 404 });
+      }
+      if (request.method === "PUT") {
+        const body = await readJsonBody(request);
+        const text = typeof body.text === "string" ? body.text : null;
+        const expectedRevision = typeof body.expectedRevision === "string" ? body.expectedRevision : "";
+        if (text === null || !expectedRevision) {
+          return jsonNoStore({ error: "text and expectedRevision are required" }, { status: 400 });
+        }
+        const saved = memory.replace(
+          resource,
+          docId,
+          { text, ...(typeof body.summary === "string" ? { summary: body.summary } : {}) },
+          expectedRevision,
+          { actor: "owner" },
+        );
+        if (saved.status === "conflict") return jsonNoStore(saved, { status: 409 });
+        if (saved.status === "rejected") {
+          return jsonNoStore(saved, { status: saved.reason === "not_found" ? 404 : saved.reason === "too_large" ? 413 : 400 });
+        }
+        return jsonNoStore(saved);
+      }
+      if (request.method === "PATCH") {
+        const body = await readJsonBody(request);
+        const expectedRevision = typeof body.expectedRevision === "string" ? body.expectedRevision : "";
+        const agentWrites = body.agentWrites === "enabled" || body.agentWrites === "disabled" ? body.agentWrites : undefined;
+        const title = typeof body.title === "string" ? body.title : undefined;
+        if (!expectedRevision || (!agentWrites && title === undefined)) {
+          return jsonNoStore({ error: "expectedRevision and patch fields (agentWrites|title) are required" }, { status: 400 });
+        }
+        const patched = memory.patch(resource, docId, { agentWrites, title }, expectedRevision);
+        if (patched.status === "conflict") return jsonNoStore(patched, { status: 409 });
+        if (patched.status === "rejected") {
+          return jsonNoStore(patched, { status: patched.reason === "not_found" ? 404 : 400 });
+        }
+        return jsonNoStore(patched);
+      }
+    }
+
+    if (request.method === "GET" && url.pathname === "/api/proactive/topics") {
+      const topics = new PersonalTopicService(store);
+      return jsonNoStore({ topics: topics.listTopics() });
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/proactive/topics/start") {
+      const body = await readJsonBody(request);
+      const topics = new PersonalTopicService(store);
+      const result = topics.startTopic({
+        topicId: typeof body.topicId === "string" ? body.topicId : undefined,
+        title: typeof body.title === "string" ? body.title : undefined,
+        task: typeof body.task === "string" ? body.task : "",
+        invocationId: typeof body.invocationId === "string" && body.invocationId.trim()
+          ? body.invocationId.trim()
+          : crypto.randomUUID(),
+        category: typeof body.category === "string" ? body.category : undefined,
+        priority: typeof body.priority === "number" ? body.priority : undefined,
+      });
+      if (result.status === "refused") {
+        return jsonNoStore(result, { status: result.reason === "archived" ? 409 : result.reason === "not_found" ? 404 : 400 });
+      }
+      return jsonNoStore(result, { status: result.duplicate ? 200 : 201 });
+    }
+
+    const topicDetailMatch = url.pathname.match(/^\/api\/proactive\/topics\/([^/]+)$/);
+    if (request.method === "GET" && topicDetailMatch) {
+      const topicId = decodeURIComponent(topicDetailMatch[1]!);
+      const topics = new PersonalTopicService(store);
+      const detail = topics.getTopicDetail(topicId);
+      return detail ? jsonNoStore(detail) : jsonNoStore({ error: "topic not found" }, { status: 404 });
+    }
+
+    const topicArchiveMatch = url.pathname.match(/^\/api\/proactive\/topics\/([^/]+)\/archive$/);
+    if (request.method === "POST" && topicArchiveMatch) {
+      const topicId = decodeURIComponent(topicArchiveMatch[1]!);
+      const body = await readJsonBody(request);
+      const archived = body.archived !== false;
+      const expectedRevision = typeof body.expectedRevision === "string" ? body.expectedRevision : "";
+      if (!expectedRevision) return jsonNoStore({ error: "expectedRevision is required" }, { status: 400 });
+      const topics = new PersonalTopicService(store);
+      const result = topics.setArchived(topicId, archived, expectedRevision);
+      if (result.status === "conflict") return jsonNoStore(result, { status: 409 });
+      if (result.status === "rejected") return jsonNoStore(result, { status: 404 });
+      return jsonNoStore(result);
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/proactive/outcomes/ack") {
+      let body: Record<string, unknown> = {};
+      try { body = await readJsonBody(request); } catch {}
+      const returnPath = new OutcomeReturnPath(store);
+      if (body.all === true) {
+        const count = returnPath.acknowledgeAllCoordinatorEvents();
+        return jsonNoStore({ ok: true, count });
+      }
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      if (!id) return jsonNoStore({ error: "id or all:true is required" }, { status: 400 });
+      const ok = returnPath.acknowledgeCoordinatorEvent(id);
+      return jsonNoStore({ ok }, { status: ok ? 200 : 404 });
+    }
+
+    if (url.pathname === "/api/proactive/goals") {
+      const memory = new PersonalMemoryStore(store.database);
+      const core = memory.ensureCoreDocuments(store.getContext());
+      if (request.method === "GET") {
+        const goals = parseGoalsDocument(core.goals.text);
+        return jsonNoStore({ revision: core.goals.revision, goals });
+      }
+      if (request.method === "PUT") {
+        const body = await readJsonBody(request);
+        const expectedRevision = typeof body.expectedRevision === "string" ? body.expectedRevision : "";
+        if (!expectedRevision || !Array.isArray(body.goals)) {
+          return jsonNoStore({ error: "expectedRevision and goals array are required" }, { status: 400 });
+        }
+        const validated = parseGoalsDocument(JSON.stringify({ version: 1, goals: body.goals }));
+        const saved = memory.replace("goals", "default", { text: serializeGoalsDocument(validated) }, expectedRevision, { actor: "owner" });
+        if (saved.status === "conflict") return jsonNoStore(saved, { status: 409 });
+        return jsonNoStore({ ...saved, goals: validated });
+      }
+    }
+
+    if (url.pathname === "/api/proactive/upcoming") {
+      const memory = new PersonalMemoryStore(store.database);
+      const core = memory.ensureCoreDocuments(store.getContext());
+      if (request.method === "GET") {
+        const items = parseUpcomingDocument(core.upcoming.text);
+        return jsonNoStore({ revision: core.upcoming.revision, items });
+      }
+      if (request.method === "PUT") {
+        const body = await readJsonBody(request);
+        const expectedRevision = typeof body.expectedRevision === "string" ? body.expectedRevision : "";
+        if (!expectedRevision || !Array.isArray(body.items)) {
+          return jsonNoStore({ error: "expectedRevision and items array are required" }, { status: 400 });
+        }
+        const validated = parseUpcomingDocument(JSON.stringify({ version: 1, items: body.items }));
+        const saved = memory.replace("upcoming", "default", { text: serializeUpcomingDocument(validated) }, expectedRevision, { actor: "owner" });
+        if (saved.status === "conflict") return jsonNoStore(saved, { status: 409 });
+        return jsonNoStore({ ...saved, items: validated });
+      }
+    }
+
+    if (request.method === "GET" && url.pathname === "/api/proactive/outcomes") {
+      const returnPath = new OutcomeReturnPath(store);
+      return jsonNoStore({
+        outcomes: returnPath.listOutcomes(50),
+        coordinatorEvents: returnPath.listCoordinatorEvents(50),
+      });
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/proactive/personal-tick") {
+      let body: Record<string, unknown> = {};
+      try { body = await readJsonBody(request); } catch {}
+      const summary = runPersonalAgentTick(store, config, {
+        enableCheckins: body.enableCheckins === true,
+        enableGoalFollowUps: body.enableGoalFollowUps !== false,
+        dryRun: body.dryRun === true,
+      });
+      return jsonNoStore({ ok: true, summary });
     }
 
     return jsonNoStore({ error: "not found" }, { status: 404 });
