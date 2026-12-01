@@ -41,7 +41,7 @@ describe("persistent message filtering", () => {
     expect(similarMessage(sample, sample.replace("：", ":").replace("，", ","))).toBeTrue();
     expect(similarMessage("通知", "通知")).toBeFalse();
     expect(similarMessage(sample, "需要审批新的生产发布，请核实变更范围与回滚预算")).toBeFalse();
-    for (const marker of ["P0", "P1", "告警", "阻塞", "urgent", "@负责人", "@operator"]) {
+    for (const marker of ["P0", "P1", "Ｐ０", "告警", "阻塞", "urgent", "@负责人", "@operator"]) {
       expect(similarMessage(sample, `${marker} ${nextSample}`)).toBeFalse();
     }
     expect(similarMessage(`P1 ${sample}`, `P0 ${nextSample}`)).toBeFalse();
