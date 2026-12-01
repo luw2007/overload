@@ -306,6 +306,23 @@ describe("proactive × overload unified architecture: single DB, outbox->decide+
       expect(finalCardB.replaceMessageId).toBe("om_card_2");
       expect(finalCardB.decision?.state).toBe("Denied");
 
+      // Case C: Cancelling a waiting_approval task retires its Decide card and updates Feishu card to Cancelled
+      const taskCancel = store.createTask({ title: "Cancelled Outbox Task", description: "Test cancel retirement" });
+      store.updateTask(taskCancel.id, { status: "waiting_approval" });
+      const approvalCancel = store.createApproval(taskCancel.id, {
+        kind: "deliver_local",
+        payload: { target: "reports/cancelled.md", body: "Never written" },
+      });
+      const itemCancel = projectOutboxApproval(store, approvalCancel, taskCancel, { actor: "operator" });
+      await adapter.tick();
+      const schedCancel = new ProactiveScheduler(store, config, async () => ({ status: "done", summary: "noop" }));
+      await schedCancel.cancel(taskCancel.id);
+      await adapter.tick();
+      expect(store.getApproval(approvalCancel.id)?.status).toBe("rejected");
+      expect(getAttention(db, itemCancel.item_id)?.state).toBe("superseded");
+      const finalCardCancel = sentCards.filter(c => c.decision?.itemId === itemCancel.item_id).at(-1)!;
+      expect(finalCardCancel.decision?.state).toBe("Cancelled");
+
       // Exact digest mismatch is still strictly rejected on direct helper calls
       const approvalC = store.createApproval(taskA.id, { kind: "deliver_local", payload: { target: "x.txt", body: "x" } });
       await expect(decideAndExecuteApproval(approvalC.id, "approve", "wrong-digest", config, store)).rejects.toThrow();
@@ -497,6 +514,9 @@ describe("proactive × overload unified architecture: single DB, outbox->decide+
           },
         });
 
+        expect(firstPulse.recoveredRuns).toBe(0);
+        expect(firstPulse.scheduler.dailyRuns).toBe(1);
+        expect(firstPulse.scheduler.running).toBe(0);
         expect(firstPulse.watch.pushed).toBe(true);
         expect(firstPulse.watch.count).toBe(1); // Only gh:pr-review-42, NOT ov-req:q1-dup!
         expect(firstPulse.dailyBrief.triggered).toBe(true);

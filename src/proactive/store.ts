@@ -531,18 +531,19 @@ export class ProactiveStore {
     });
   }
 
-  recoverInterrupted(): void {
+  recoverInterrupted(): number {
     const time = now();
-    this.atomic(() => {
+    return this.atomic(() => {
       this.db
         .query("UPDATE proactive_tasks SET status='retry_wait',next_run_at=?,error='interrupted by process restart',updated_at=? WHERE status='running'")
         .run(time, time);
-      this.db
+      const runs = this.db
         .query("UPDATE proactive_runs SET status='interrupted',ended_at=?,error=COALESCE(error,'process restarted') WHERE status='running'")
         .run(time);
       this.db
         .query("UPDATE proactive_approvals SET status='uncertain',result=?,updated_at=? WHERE status='executing'")
         .run(json({ error: "process restarted during action execution" }), time);
+      return runs.changes;
     });
   }
 

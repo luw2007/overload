@@ -5,10 +5,13 @@ import { ensureAdapterSchema } from "../adapters/store";
 import type { ChannelAddress } from "../adapters/types";
 import { createWork, getAttention, getWork, upsertAttention, type AttentionItem, type Work } from "../control/store";
 import {
+  cancelTarget,
   consumeDecision,
+  expireActiveTargets,
   getTarget,
   observeAndProjectReceiptEffect,
   receipt,
+  reconcileExtensionGateClosures,
   registerTarget,
   writeHumanAnswer,
 } from "../decision-bot/mailbox";
@@ -293,6 +296,29 @@ export interface ReconcileOutboxItemResult {
 let activeOutboxPass: Promise<ReconcileOutboxItemResult[]> | null = null;
 
 /**
+ * Atomically cancels all open Outbox approval targets and retires their Decide / Feishu cards when a task is cancelled.
+ */
+export function cancelTaskOutboxApprovals(store: ProactiveStore, taskId: string, now = Date.now()): number {
+  const db = store.database;
+  return store.atomic(() => {
+    let retired = 0;
+    const pending = store.listApprovals().filter(a => a.taskId === taskId && a.status === "pending");
+    for (const approval of pending) {
+      const target = getTarget(db, "proactive", approval.id);
+      if (target && target.state === "active") {
+        cancelTarget(db, "proactive", approval.id, target.targetVersion);
+      }
+      store.decideApproval(approval.id, "reject", approval.digest);
+      retired++;
+    }
+    if (retired > 0) {
+      reconcileExtensionGateClosures(db, now);
+    }
+    return retired;
+  });
+}
+
+/**
  * Consumes human answers recorded via Web (`/decide`) or Feishu interactive cards for `consumer_owner = 'proactive'`,
  * atomically claims & executes approved exact-digest Outbox actions, and projects outcomes back onto `control_attention`
  * (driving automatic in-place Feishu card updates via `AdapterService.projectCards()`).
@@ -310,6 +336,9 @@ export async function reconcileProactiveOutbox(
   }
   const runPass = async (): Promise<ReconcileOutboxItemResult[]> => {
     const db = store.database;
+    const passNow = options?.now ?? Date.now();
+    expireActiveTargets(db, passNow);
+    reconcileExtensionGateClosures(db, passNow);
     const execAction = options?.executeAction ?? executeProactiveAction;
     const results: ReconcileOutboxItemResult[] = [];
 
@@ -326,6 +355,19 @@ export async function reconcileProactiveOutbox(
 
       let consumed = receipt(db, "proactive", candidate.id);
       if (!consumed && candidate.status === "pending") {
+        if (target.state === "closed") {
+          const closedApproval = store.atomic(() => {
+            const updated = store.decideApproval(candidate.id, "reject", candidate.digest);
+            const freshTask = store.getTask(updated.taskId);
+            if (freshTask && freshTask.status === "waiting_approval") {
+              store.updateTask(freshTask.id, { status: "blocked", error: "Outbox 门禁已过期或取消；未执行任何外部动作。" });
+            }
+            if (freshTask?.parentId) store.refreshParent(freshTask.parentId);
+            return updated;
+          });
+          results.push({ approval: closedApproval, decision: "deny" });
+          continue;
+        }
         consumed = consumeDecision(db, {
           consumerOwner: "proactive",
           approvalId: candidate.id,

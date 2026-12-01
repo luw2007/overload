@@ -1,5 +1,5 @@
 import { ModelWaitError, rememberTaskRoute, routeAdmission, routingStatus } from "./model-routing";
-import { projectOutboxApproval } from "./outbox-bridge";
+import { cancelTaskOutboxApprovals, projectOutboxApproval } from "./outbox-bridge";
 import { POLICY_BLOCKED_PREFIX, policyBlockedMessage } from "./runtime-state";
 import type { ProactiveStore } from "./store";
 import type { Approval, ExecutionResult, ProactiveConfig, Run, Task } from "./types";
@@ -88,6 +88,7 @@ export class ProactiveScheduler {
     if (!task) throw new Error("task not found");
     this.active.get(taskId)?.abort();
     this.store.updateTask(taskId, { status: "cancelled", error: "cancelled by operator", nextRunAt: undefined });
+    cancelTaskOutboxApprovals(this.store, taskId);
     for (const child of this.store.listTasks().filter(c => c.parentId === taskId && c.status !== "done")) {
       await this.cancel(child.id);
     }

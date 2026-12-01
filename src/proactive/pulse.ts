@@ -210,9 +210,9 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
       },
       dailyBrief,
       scheduler: {
-        running: schedStatus.running,
-        dailyRuns: schedStatus.dailyRuns,
-        pendingApprovals: schedStatus.pendingApprovals,
+        running: schedStatus.running.length,
+        dailyRuns: schedStatus.dailyRunCount,
+        pendingApprovals: store.listPendingApprovals().length,
       },
       heartbeatPath,
     };
