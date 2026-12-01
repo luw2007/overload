@@ -244,12 +244,17 @@ export function acceptCommand(
   if (!conversation) {
    const id = randomUUID();
    db.run(
-    "INSERT INTO conversations(id,binding_key,address,owner_id,work_id,coordinator_work_id,created_at) VALUES(?,?,?,?,?,?,?)",
-    [id, binding, JSON.stringify(event.address), ownerId, workId, workId, event.receivedAt],
+    "INSERT INTO conversations(id,binding_key,address,owner_id,work_id,coordinator_work_id,cwd,created_at) VALUES(?,?,?,?,?,?,?,?)",
+    [id, binding, JSON.stringify(event.address), ownerId, workId ?? event.spawnedWorkId ?? null, workId, event.cwd ?? null, event.receivedAt],
    );
    conversation = db
     .query("SELECT * FROM conversations WHERE id=?")
     .get(id) as Conversation;
+  } else if (event.cwd && !conversation.cwd) {
+   db.run("UPDATE conversations SET cwd=? WHERE id=?", [event.cwd, conversation.id]);
+   conversation = db
+    .query("SELECT * FROM conversations WHERE id=?")
+    .get(conversation.id) as Conversation;
   }
   return { duplicate: !inserted.changes, conversation };
  })();

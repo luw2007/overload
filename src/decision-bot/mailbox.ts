@@ -37,12 +37,16 @@ export function computeScopeFingerprint(repoOrCwd?: string, targetPaths?: string
     const root = new TextDecoder().decode(top.stdout).trim();
     const headRes = Bun.spawnSync(["git", "-C", root, "rev-parse", "HEAD"], { stdout: "pipe", stderr: "ignore" });
     const head = headRes.exitCode === 0 ? new TextDecoder().decode(headRes.stdout).trim() : "UNBORN";
-    const statusArgs = ["git", "-C", root, "status", "--porcelain=v1", "-uall"];
     const scopedPaths = Array.isArray(targetPaths) ? targetPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0) : [];
-    if (scopedPaths.length > 0) statusArgs.push("--", ...scopedPaths);
-    const statusRes = Bun.spawnSync(statusArgs, { stdout: "pipe", stderr: "ignore" });
+    const pathTail = scopedPaths.length > 0 ? ["--", ...scopedPaths] : [];
+    const statusRes = Bun.spawnSync(["git", "-C", root, "status", "--porcelain=v1", "-uall", ...pathTail], { stdout: "pipe", stderr: "ignore" });
     const porcelain = statusRes.exitCode === 0 ? new TextDecoder().decode(statusRes.stdout).trim() : "";
-    return `git:${digest({ root, head, porcelain, paths: scopedPaths })}`;
+    const diffArgs = head !== "UNBORN"
+      ? ["git", "-C", root, "diff", "--binary", "HEAD", ...pathTail]
+      : ["git", "-C", root, "diff", "--binary", "--cached", ...pathTail];
+    const diffRes = Bun.spawnSync(diffArgs, { stdout: "pipe", stderr: "ignore" });
+    const diffHash = diffRes.exitCode === 0 ? createHash("sha256").update(diffRes.stdout).digest("hex") : "";
+    return `git:${digest({ root, head, porcelain, diffHash, paths: scopedPaths })}`;
   } catch {
     return undefined;
   }

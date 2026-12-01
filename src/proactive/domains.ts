@@ -87,6 +87,13 @@ export function parseSimpleYamlOrJson(text: string): Record<string, unknown> {
 }
 
 function asStringArray(value: unknown): string[] | undefined {
+  if (typeof value === "string") {
+    const parts = value
+      .split(",")
+      .map((entry) => unquote(entry).trim())
+      .filter((entry) => entry.length > 0);
+    return parts.length ? parts : undefined;
+  }
   if (!Array.isArray(value)) return undefined;
   const items = value
     .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
