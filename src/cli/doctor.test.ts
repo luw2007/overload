@@ -156,4 +156,42 @@ describe("runDoctor", () => {
     expect(checks.find((check) => check.label === "permissions:db")?.status).toBe("WARN");
     expect(exitCode).toBe(0);
   });
+
+  test("checks unified pulse launchd/heartbeat, warns on retired watch/brief jobs, and reports degraded proactive sources", async () => {
+    const root = mkdtempSync(join(tmpdir(), "overload-doctor-pulse-"));
+    roots.push(root);
+    const controlPath = join(root, "control.db");
+    const cdb = new Database(controlPath);
+    cdb.exec("CREATE TABLE proactive_source_health (source TEXT PRIMARY KEY, status TEXT NOT NULL, error TEXT)");
+    cdb.run("INSERT INTO proactive_source_health VALUES ('github','healthy',NULL), ('mail','error','auth expired')");
+    cdb.close();
+
+    const deps: DoctorDeps = {
+      ...baseDeps({
+        exec: launchctlOf({
+          ingest: { state: "running" },
+          web: { state: "running" },
+          maintenance: { state: "not running", lastExit: 0 },
+          pull: { state: "not running", lastExit: 0 },
+          pulse: { state: "not running", lastExit: 0 },
+          watch: { state: "not running", lastExit: 0 },
+        }),
+        extraFiles: {
+          [join(OVERLOAD_ROOT, "pulse.heartbeat")]: { mtimeMs: NOW - 60_000, mode: 0o100600 },
+          [controlPath]: { mtimeMs: NOW, mode: 0o100600 },
+        },
+      }),
+      controlPath,
+    };
+    const { checks, exitCode } = await runDoctor(deps);
+    expect(exitCode).toBe(0);
+    expect(checks.find((c) => c.label === "launchd:pulse")).toEqual({ status: "OK", label: "launchd:pulse", detail: "last run succeeded" });
+    expect(checks.find((c) => c.label === "heartbeat:pulse")?.status).toBe("OK");
+    expect(checks.find((c) => c.label === "launchd:legacy-proactive")?.status).toBe("WARN");
+    expect(checks.find((c) => c.label === "proactive:sources")).toEqual({
+      status: "WARN",
+      label: "proactive:sources",
+      detail: "1/2 degraded (mail)",
+    });
+  });
 });

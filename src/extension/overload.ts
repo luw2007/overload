@@ -3,7 +3,7 @@
 // for bash/write/edit calls while still warning once during session startup.
 // Intentionally has no package imports: pi, omp, and prime-agent expose compatible
 // extension APIs under different package names.
-import { constants, readFileSync, statSync, lstatSync, realpathSync } from "node:fs"
+import { constants, readFileSync, statSync, lstatSync, realpathSync, unlinkSync } from "node:fs"
 import { chmod, mkdir, open, readFile, rename } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join, resolve, dirname, isAbsolute, relative, sep } from "node:path"
@@ -115,6 +115,7 @@ const ASK_SCHEMA = {
   required: ["questions"],
 }
 
+const BOUNDARY_RULE = "outside allowed_write_roots"
 type GateRule = { kind: "block" | "require"; rule: string }
 
 type ApprovalGate = {
@@ -657,6 +658,52 @@ export default function overload(pi: ExtensionApi): void {
   const askWebConflicts = new Map<string, ConsumeConflict>()
   const isAskTool = (name: unknown) => name === "ask" || name === "ask_user"
   let askToolRegistered = false
+  // Only a channel-owned runtime is stamped with a session id; grants and boundary approvals exist only there.
+  const channelSessionId = process.env.OVERLOAD_RUNTIME_SESSION_ID || undefined
+  // One-shot runtime credential: read from a 0600 file the broker wrote, then unlinked and dropped from env so
+  // neither the model's bash nor child processes can recover it.
+  const permissionSecret = (() => {
+    const file = process.env.OVERLOAD_PERMISSION_SECRET_FILE
+    delete process.env.OVERLOAD_PERMISSION_SECRET_FILE
+    if (!file) return undefined
+    try { const value = readFileSync(file, "utf8").trim(); unlinkSync(file); return value || undefined } catch { return undefined }
+  })()
+  const grantUses = new Map<string, { useId: string; token: string }>()
+  const SEALED_RULES: Record<string, true> = { misconfigured: true, "unresolvable write path": true }
+  function safeTarget(path: string | undefined, cwd: string): string | undefined {
+    try { return canonicalWriteTarget(path || "", cwd) } catch { return undefined }
+  }
+  /** Rebinds the call to the authorized canonical target. Re-resolves first: a path that now resolves elsewhere is refused. */
+  function pinWritePath(event: { input?: { path?: string } }, authorized: string, cwd: string): boolean {
+    try {
+      if (!event.input || canonicalWriteTarget(event.input.path || "", cwd) !== authorized) return false
+      event.input.path = authorized
+      return true
+    } catch { return false }
+  }
+  function reportGrantUse(toolCallId: string, state: "failed" | "unknown", evidence: Record<string, unknown>): void {
+    const use = grantUses.get(toolCallId)
+    grantUses.delete(toolCallId)
+    if (!use) return
+    void globalThis.fetch(`http://127.0.0.1:${approvalGate?.webPort ?? DEFAULT_WEB_PORT}/api/permission/effect`, { method: "POST", headers: controlPlaneHeaders, body: JSON.stringify({ use_id: use.useId, token: use.token, state, evidence }) }).catch(() => {})
+  }
+  async function checkGrant(event: { toolCallId?: string; toolName?: string; input?: { command?: string; path?: string } }, rule: GateRule, cwd: string): Promise<"allowed" | "blocked" | "none"> {
+    if (!channelSessionId || !permissionSecret || typeof event?.toolCallId !== "string" || SEALED_RULES[rule.rule] || approvalGate?.misconfigured) return "none"
+    const ruleClass = rule.kind === "require" ? "require" : rule.rule === BOUNDARY_RULE ? "boundary" : "block"
+    try {
+      const response = await globalThis.fetch(`http://127.0.0.1:${approvalGate?.webPort ?? DEFAULT_WEB_PORT}/api/permission/check`, { method: "POST", signal: AbortSignal.timeout(2000), headers: controlPlaneHeaders, body: JSON.stringify({ secret: permissionSecret, session_id: channelSessionId, tool_call_id: event.toolCallId, tool: String(event.toolName), path: event.input?.path, command: event.input?.command, cwd, rule: rule.rule, rule_class: ruleClass }) })
+      if (!response.ok) return "none"
+      const payload = await response.json() as { allowed?: unknown; useId?: unknown; token?: unknown; kind?: unknown; grantId?: unknown; target?: unknown }
+      if (payload.allowed !== true || typeof payload.useId !== "string" || typeof payload.token !== "string") return "none"
+      grantUses.set(event.toolCallId, { useId: payload.useId, token: payload.token })
+      // The server authorized exactly this canonical target; the tool must act on it, not on a path that can be re-pointed.
+      if (/^(write|edit)$/i.test(String(event.toolName))) {
+        if (typeof payload.target !== "string" || !pinWritePath(event, payload.target, cwd)) { reportGrantUse(event.toolCallId, "failed", { reason: "path_changed_before_tool" }); return "blocked" }
+      }
+      emit("decision_resolved", { request_id: event.toolCallId, gated: true, state: "resolved", selected: "approve", actor: `grant:${String(payload.kind)}`, grant_id: payload.grantId })
+      return "allowed"
+    } catch { return "none" } // fail closed: the normal approval wait runs
+  }
   let controlPlanePort = DEFAULT_WEB_PORT
   const headByCwd = new Map<string, string>()
   let session = safeComponent(randomUUID(), "session")
@@ -762,8 +809,9 @@ export default function overload(pi: ExtensionApi): void {
     if (/^(write|edit)$/i.test(String(event?.toolName || "")) && gate.allowedWriteRoots !== undefined) {
       try {
         const target = canonicalWriteTarget(event.input?.path || "", cwd || "")
-        if (!gate.allowedWriteRoots.some((root) => isWithinWriteRoot(target, root))) return { kind: "block", rule: "outside allowed_write_roots" }
-        if (gate.writePaths.some((path) => (event.input?.path || "").startsWith(path) || target.startsWith(path))) return { kind: "block", rule: "block_write_paths" }
+        const hardBlocked = gate.writePaths.some((path) => (event.input?.path || "").startsWith(path) || target.startsWith(path))
+        if (!gate.allowedWriteRoots.some((root) => isWithinWriteRoot(target, root))) return hardBlocked ? { kind: "block", rule: "block_write_paths" } : { kind: "block", rule: BOUNDARY_RULE }
+        if (hardBlocked) return { kind: "block", rule: "block_write_paths" }
         return { kind: "require", rule: "allowed_write_roots" }
       } catch {
         return { kind: "block", rule: "unresolvable write path" }
@@ -818,7 +866,8 @@ export default function overload(pi: ExtensionApi): void {
   async function waitForApproval(event: { toolCallId: string; toolName: string; input?: Record<string, unknown> }, rule: GateRule, signal?: AbortSignal): Promise<{ block: true; reason: string } | undefined> {
     const gate = approvalGate
     if (!gate || typeof event?.toolCallId !== "string") return { block: true, reason: `overload approval gate: ${rule.rule}` }
-    if (rule.kind === "block") {
+    // A write outside allowed_write_roots is a boundary block: in a channel-owned session the owner may still approve it.
+    if (rule.kind === "block" && !(rule.rule === BOUNDARY_RULE && channelSessionId)) {
       // A denial is already terminal: it carries no options and no expiry, so the
       // dashboard never renders approve buttons for a request nobody can answer.
       const detail = { request_id: String(event.toolCallId), gated: true, rule: gate.misconfigured ? "misconfigured" : rule.rule, tool: String(event?.toolName || "unknown") }
@@ -830,7 +879,7 @@ export default function overload(pi: ExtensionApi): void {
     const detail = approvalDetail(event, rule.rule, expiresAt)
     const approvalId = String(detail.approval_id)
     const base = `http://127.0.0.1:${gate.webPort}`
-    const evidence = { tool: detail.tool, command: typeof event?.input?.command === "string" ? event.input.command : undefined, path: typeof event?.input?.path === "string" ? event.input.path : undefined, input: event?.input, cwd: sessionCwd, rule: rule.rule, class: detail.class, toolCallId: event.toolCallId,session_id:process.env.OVERLOAD_RUNTIME_SESSION_ID }
+    const evidence = { tool: detail.tool, command: typeof event?.input?.command === "string" ? event.input.command : undefined, path: typeof event?.input?.path === "string" ? event.input.path : undefined, input: event?.input, cwd: sessionCwd, canonical_target: /^(write|edit)$/i.test(String(event?.toolName)) ? safeTarget(typeof event?.input?.path === "string" ? event.input.path : undefined, sessionCwd) : undefined, rule: rule.rule, class: detail.class, toolCallId: event.toolCallId,session_id:process.env.OVERLOAD_RUNTIME_SESSION_ID }
     let targetVersion = ""
     const cancelApproval = async (): Promise<{ block: true; reason: string }> => {
       let closed = false
@@ -842,7 +891,7 @@ export default function overload(pi: ExtensionApi): void {
       return { block: true, reason: closed ? "overload approval gate: cancelled" : "overload approval gate: cancelled; target closure unconfirmed" }
     }
     try {
-      const registered = await globalThis.fetch(`${base}/api/decision/target`, { method: "POST", signal: AbortSignal.timeout(2000), headers: { "Content-Type": "application/json", "Sec-Fetch-Site": "same-origin" }, body: JSON.stringify({ consumerOwner: "extension", approvalId, stableId, requestUid: `${stableId}#${spool.writerId}#${event.toolCallId}`, question: detail.summary, options: ["approve", "deny"], effect: String(detail.class || "gated_tool"), scope: { gate: "action", rule: rule.rule, cwd: sessionCwd }, evidence, toolCallId: event.toolCallId, decisionMode: "human_only", expiresAt }) })
+      const registered = await globalThis.fetch(`${base}/api/decision/target`, { method: "POST", signal: AbortSignal.timeout(2000), headers: { "Content-Type": "application/json", "Sec-Fetch-Site": "same-origin" }, body: JSON.stringify({ consumerOwner: "extension", approvalId, stableId, requestUid: `${stableId}#${spool.writerId}#${event.toolCallId}`, question: detail.summary, options: channelSessionId ? ["approve", "deny", "always", "full_access"] : ["approve", "deny"], effect: String(detail.class || "gated_tool"), scope: { gate: "action", rule: rule.rule, rule_class: rule.rule === BOUNDARY_RULE ? "boundary" : "require", cwd: sessionCwd }, evidence, toolCallId: event.toolCallId, decisionMode: "human_only", expiresAt }) })
       if (registered.ok) {
         const payload: unknown = await registered.json()
         if (payload && typeof payload === "object" && "targetVersion" in payload && typeof payload.targetVersion === "string") targetVersion = payload.targetVersion
@@ -1288,13 +1337,20 @@ export default function overload(pi: ExtensionApi): void {
       emit("decision_requested", { request_id: event.toolCallId, ...questionPayload(event.input), ...(target ? { approval_id: target.approvalId, consumer_owner: "extension", target_version: target.targetVersion } : {}) })
     }
     const rule = gateRule(event, ctx?.cwd)
-    if (rule) {
+    const grant = rule ? await checkGrant(event, rule, ctx?.cwd || sessionCwd) : "none"
+    if (grant === "blocked") return { block: true, reason: "overload approval gate: path changed after grant check" }
+    if (rule && grant === "none") {
+      // The path the owner saw; an approval covers that resolved target, not whatever the path points to later.
+      const seen = /^(write|edit)$/i.test(tool) ? safeTarget(event.input?.path, ctx?.cwd || sessionCwd) : undefined
       const decision = await waitForApproval(event, rule, ctx?.signal)
       if (decision) return decision
-      // Approval is not permission to follow a boundary changed while waiting.
+      // Approval is not permission to follow a boundary or target changed while waiting.
       if (approvalGate?.allowedWriteRoots !== undefined && /^(write|edit)$/i.test(tool)) {
         const currentRule = gateRule(event, ctx?.cwd)
-        if (currentRule?.kind === "block") return { block: true, reason: `overload approval gate: ${currentRule.rule}` }
+        if (currentRule?.kind === "block" && currentRule.rule !== rule.rule) return { block: true, reason: `overload approval gate: ${currentRule.rule}` }
+        if (seen === undefined || safeTarget(event.input?.path, ctx?.cwd || sessionCwd) !== seen) return { block: true, reason: "overload approval gate: write target changed while waiting" }
+        // Execute against the target the owner approved, not a path that can be re-pointed after this check.
+        if (event.input) event.input.path = seen
       }
     }
     if (event?.toolName !== "bash" || !command) return
@@ -1339,6 +1395,15 @@ export default function overload(pi: ExtensionApi): void {
   on("tool_result", (event, ctx) => {
     if (event?.toolName === "bash") probeHead(String(ctx?.cwd || process.cwd()), true)
     const toolCallId=typeof event?.toolCallId==="string"?event.toolCallId:""
+    const grantUse = grantUses.get(toolCallId)
+    if (grantUse) {
+      grantUses.delete(toolCallId)
+      const isError = event?.isError === true
+      const tool = String(event?.toolName || "unknown").toLowerCase()
+      // Only write/edit results prove the effect; a finished bash call proves nothing about its outcome.
+      const state: "succeeded" | "failed" | "unknown" = tool === "write" || tool === "edit" ? (isError ? "failed" : "succeeded") : "unknown"
+      void globalThis.fetch(`http://127.0.0.1:${approvalGate?.webPort ?? DEFAULT_WEB_PORT}/api/permission/effect`, { method: "POST", headers: controlPlaneHeaders, body: JSON.stringify({ use_id: grantUse.useId, token: grantUse.token, state, evidence: { tool, isError, output: truncateUtf8(textFrom(event), 2000) } }) }).catch(() => {})
+    }
     const pending=receiptByToolCall.get(toolCallId)
     if(pending){
       receiptByToolCall.delete(toolCallId)

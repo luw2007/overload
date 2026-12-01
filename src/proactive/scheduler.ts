@@ -1,4 +1,6 @@
 import { ModelWaitError, rememberTaskRoute, routeAdmission, routingStatus } from "./model-routing";
+import { projectOutboxApproval } from "./outbox-bridge";
+import { POLICY_BLOCKED_PREFIX, policyBlockedMessage } from "./runtime-state";
 import type { ProactiveStore } from "./store";
 import type { Approval, ExecutionResult, ProactiveConfig, Run, Task } from "./types";
 
@@ -192,15 +194,21 @@ export class ProactiveScheduler {
     }
     if (result.actions?.length) {
       const createdApprovals: Approval[] = [];
-      for (const action of result.actions) {
-        createdApprovals.push(this.store.createApproval(task.id, action));
-      }
-      const updated = this.store.updateTask(task.id, {
-        status: "waiting_approval",
-        artifact: result.artifact,
-        error: result.summary,
+      const updated = this.store.atomic(() => {
+        for (const action of result.actions!) {
+          createdApprovals.push(this.store.createApproval(task.id, action));
+        }
+        const nextTask = this.store.updateTask(task.id, {
+          status: "waiting_approval",
+          artifact: result.artifact,
+          error: result.summary,
+        });
+        this.store.finishRun(runId, { status: "waiting_approval", artifact: result.artifact });
+        for (const approval of createdApprovals) {
+          projectOutboxApproval(this.store, approval, nextTask, { actor: this.config.actor });
+        }
+        return nextTask;
       });
-      this.store.finishRun(runId, { status: "waiting_approval", artifact: result.artifact });
       if (this.hooks.onApprovalCreated) {
         for (const approval of createdApprovals) {
           try {
@@ -229,6 +237,13 @@ export class ProactiveScheduler {
   private fail(task: Task, runId: string, message: string) {
     const current = this.store.getTask(task.id);
     if (!current || current.status === "cancelled") return;
+    const policyBlocked = message.startsWith(POLICY_BLOCKED_PREFIX) ? message : policyBlockedMessage(message);
+    if (policyBlocked) {
+      this.store.finishRun(runId, { status: "blocked", error: policyBlocked });
+      this.store.updateTask(task.id, { status: "blocked", error: policyBlocked, nextRunAt: undefined });
+      if (current.parentId) this.store.refreshParent(current.parentId);
+      return;
+    }
     const previousFailure = this.store
       .listRuns(task.id)
       .find(prev => prev.id !== runId && ["failed_retryable", "failed"].includes(prev.status));

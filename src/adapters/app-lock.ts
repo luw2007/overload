@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import { join } from "node:path";
@@ -23,10 +24,20 @@ async function privateDirectory(path: string): Promise<void> {
 
 /** Never create the OS runtime ancestor or accept environment-selected roots. */
 async function runtimeDirectory(uid: number): Promise<string> {
+  if (process.platform === "darwin") {
+    const raw = execFileSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" }).trim().replace(/\/+$/, "");
+    if (!raw) throw new Error("Unable to resolve macOS DARWIN_USER_TEMP_DIR");
+    const canonical = await realpath(raw);
+    const stat = await lstat(canonical);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== uid || (stat.mode & 0o077) !== 0) {
+      throw new Error(`Unsafe macOS user runtime directory: ${canonical}`);
+    }
+    return canonical;
+  }
   const runtime = `/run/user/${uid}`;
   const preflight = `App lock runtime ancestor must be canonical, nonsymlink, correctly owned and not group/world writable: ${runtime}. Provision it through systemd-logind (enable user linger for unattended services) and preflight it before starting the daemon; no /tmp fallback is permitted.`;
   if (process.platform !== "linux") {
-    throw new Error("App locking requires a Linux systemd-logind runtime directory and flock");
+    throw new Error("App locking requires a Linux systemd-logind runtime directory or macOS DARWIN_USER_TEMP_DIR");
   }
   try {
     for (const [path, owner] of [["/run", 0], ["/run/user", 0], [runtime, uid]] as const) {
@@ -58,15 +69,22 @@ export async function acquireAppLock(appId: string): Promise<{ release(): Promis
   const runtime = await runtimeDirectory(uid);
   const directory = join(runtime, "overload-channel-locks");
   await privateDirectory(directory);
-  const file = await open(join(directory, `${id}.lock`), constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+  const lockName = process.platform === "darwin"
+    ? `${id}-${createHash("sha256").update(id).digest("hex").slice(0, 12)}.lock`
+    : `${id}.lock`;
+  const file = await open(join(directory, lockName), constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
   try {
     const stat = await file.stat();
     if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1 || (stat.mode & 0o777) !== 0o600) {
       throw new Error("App lock file must be a private, single-link regular file owned by this user");
     }
-    const child = spawn("sh", ["-c", "flock --exclusive --nonblock --conflict-exit-code 73 3 || exit $?; printf 'locked\\n'; cat >/dev/null"], {
-      stdio: ["pipe", "pipe", "pipe", file.fd],
-    });
+    const child = process.platform === "darwin"
+      ? spawn("/usr/bin/perl", ["-e", 'use Fcntl ":flock"; open(my $fh, "+<&=", 3) or die $!; flock($fh, LOCK_EX | LOCK_NB) or exit 73; $| = 1; print "locked\n"; local $/; <STDIN>;'], {
+        stdio: ["pipe", "pipe", "pipe", file.fd],
+      })
+      : spawn("sh", ["-c", "flock --exclusive --nonblock --conflict-exit-code 73 3 || exit $?; printf 'locked\\n'; cat >/dev/null"], {
+        stdio: ["pipe", "pipe", "pipe", file.fd],
+      });
     // A failed acquisition may close stdin before cleanup ends the pipe.
     child.stdin!.on("error", () => {});
     let stderr = "";

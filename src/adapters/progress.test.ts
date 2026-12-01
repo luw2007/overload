@@ -184,6 +184,18 @@ test("invariant 7: a late event is ignored even before the terminal view is proj
  expect(getProgress(db, "t1")!.view_state).toBe("failed");
 });
 
+test("a settled turn whose action gate expired, was denied or cancelled is not shown as completed", () => {
+ const db = fixture("completed");
+ const row = ensureProgressRow(db, "t1", T0)!;
+ const turn = { state: "completed", reason: null, created_at: T0 };
+ for (const gate of ["expired", "denied", "cancelled"] as const) {
+  const view = computeProgressView(row, turn, { ...ctx(T0 + 1000), gate });
+  expect([view.title, view.terminal, view.summary.includes("没有执行")]).toEqual(["已结束，审批未通过", true, true]);
+ }
+ expect(computeProgressView(row, turn, { ...ctx(T0 + 1000), gate: null }).title).toBe("已完成");
+ expect(computeProgressView(row, turn, ctx(T0 + 1000)).title).toBe("已完成");
+});
+
 test("invariant 8: sending becomes unknown on start and is never re-created", () => {
  const db = fixture();
  project(db, T0 + 20_000);

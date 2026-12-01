@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { getTarget, openMailbox, registerTarget } from "../decision-bot/mailbox";
+import { activateGrant, createGrant, ensureSessionSecret } from "../decision-bot/permission-grants";
+import { ensureAdapterSchema } from "../adapters/store";
 import { loadPolicy, proposePolicyCandidate } from "../decision-bot/policy";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -60,6 +62,35 @@ async function runningServer(path: string, jumpOrOptions?: ((target: { source: "
   servers.push(server);
   return { server, base: `http://127.0.0.1:${server.port}` };
 }
+
+test("permission HTTP check observes the live lease and effect requires the issued one-time token", async () => {
+  const ledger = seedLedger();
+  const controlPath = join(ledger, "../grants.db");
+  const db = openMailbox(controlPath);
+  ensureAdapterSchema(db);
+  const now = Date.now();
+  db.run("INSERT INTO runtime_ownership(session_id,owner_token,expires_at) VALUES(?,?,?)", ["isolated-session", "isolated-lease", now + 60_000]);
+  db.run("INSERT INTO conversations(id,binding_key,address,owner_id,session_reference,created_at) VALUES(?,?,?,?,?,?)", ["isolated-conversation", "isolated-binding", JSON.stringify({ instanceId: "isolated-channel" }), "isolated-owner", JSON.stringify({ sessionId: "isolated-session", cwd: join(ledger, "..") }), now]);
+  const grant = createGrant(db, { sessionId: "isolated-session", ownerId: "isolated-owner", instanceId: "isolated-channel", ownerToken: "isolated-lease", kind: "full_access", state: "pending", rule: null, scope: null, sourceApprovalId: null, itemId: null });
+  const secret = ensureSessionSecret(db, "isolated-session");
+  const { base } = await runningServer(ledger, { controlPath });
+  const post = async (route: string, body: object, headers: Record<string, string> = { "sec-fetch-site": "same-origin" }) => fetch(`${base}/api/permission/${route}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+  const check = (tool_call_id: string, credential?: string) => ({ session_id: "isolated-session", tool_call_id, tool: "bash", command: "git push", cwd: join(ledger, ".."), rule: "configured block", rule_class: "block", ...(credential ? { secret: credential } : {}) });
+  expect((await post("check", check("pending", secret), {})).status).toBe(403);
+  expect((await (await post("check", check("pending", secret))).json()).allowed).toBe(false);
+  expect(activateGrant(db, grant.grantId, "isolated-owner")).toBe(true);
+  expect((await post("check", check("missing-secret"))).status).toBe(400);
+  expect((await (await post("check", check("forged-header", "wrong-secret"))).json()).allowed).toBe(false);
+  const allowed = await (await post("check", check("issued", secret))).json() as { allowed: boolean; useId: string; token: string };
+  expect(allowed.allowed).toBe(true);
+  expect((await (await post("check", check("issued", secret))).json()).allowed).toBe(false);
+  expect((await (await post("effect", { use_id: allowed.useId, token: "forgery", state: "succeeded" })).json()).observed).toBe(false);
+  expect((await (await post("effect", { use_id: allowed.useId, token: allowed.token, state: "unknown" })).json()).observed).toBe(true);
+  expect((await (await post("effect", { use_id: allowed.useId, token: allowed.token, state: "succeeded" })).json()).observed).toBe(false);
+  db.run("UPDATE runtime_ownership SET owner_token='replacement' WHERE session_id='isolated-session'");
+  expect((await (await post("check", check("lost-lease", secret))).json()).allowed).toBe(false);
+  db.close();
+});
 
 describe("web API", () => {
   test("binds loopback and exposes summary counts", async () => {

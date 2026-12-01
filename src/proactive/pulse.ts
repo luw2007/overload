@@ -1,0 +1,228 @@
+import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  isQuietHours,
+  loadPulseNotifyState,
+  localCalendarDay,
+  runDailyBrief,
+  runWatch,
+  type StructuredBrief,
+} from "./brief";
+import type { CollectedSignals, CollectHighSignalOptions } from "./collect";
+import { reconcileProactiveOutbox } from "./outbox-bridge";
+import type { PiCodeRunnerDeps } from "./pi-runner";
+import { executeProactiveTask } from "./runtime";
+import { ProactiveScheduler } from "./scheduler";
+import { ProactiveStore } from "./store";
+import { defaultProactiveStateDir, loadProactiveConfig } from "./types";
+
+export const PULSE_LAST_TICK_KEY = "pulse:last_tick";
+
+export interface PulseOptions {
+  stateDir?: string;
+  controlPath?: string;
+  actor?: string;
+  heartbeatPath?: string;
+  dryRun?: boolean;
+  force?: boolean;
+  skipInvestScan?: boolean;
+  skipDailyBrief?: boolean;
+  now?: Date;
+  collectFn?: (windowHours: number, options?: CollectHighSignalOptions) => Promise<CollectedSignals>;
+  synthesizeFn?: (prompt: string, model?: string) => Promise<string>;
+  sendCard?: (card: Record<string, unknown>) => Promise<string>;
+  invokeModel?: (prompt: string, signal: AbortSignal) => Promise<string>;
+  codeDeps?: PiCodeRunnerDeps;
+}
+
+export interface PulseSummary {
+  at: string;
+  paused: boolean;
+  recoveredRuns: number;
+  outboxReconciled: number;
+  watch: {
+    pushed: boolean;
+    count: number;
+    reason?: string;
+    messageId?: string;
+  };
+  dailyBrief: {
+    triggered: boolean;
+    messageId?: string;
+    items?: number;
+    reason?: string;
+  };
+  scheduler: {
+    running: number;
+    dailyRuns: number;
+    pendingApprovals: number;
+  };
+  heartbeatPath: string;
+}
+
+export function resolvePulseHeartbeatPath(stateDir: string, explicitPath?: string): string {
+  if (explicitPath?.trim()) return explicitPath.trim();
+  if (stateDir !== defaultProactiveStateDir()) {
+    return join(stateDir, "pulse.heartbeat");
+  }
+  const overloadRoot = process.env.OVERLOAD_LEDGER_PATH
+    ? dirname(process.env.OVERLOAD_LEDGER_PATH)
+    : join(homedir(), ".overload");
+  return join(overloadRoot, "pulse.heartbeat");
+}
+
+function writePulseHeartbeat(path: string, summary: PulseSummary): void {
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(summary, null, 2) + "\n", { mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, path);
+}
+
+function shouldTriggerDailyBrief(
+  now: Date,
+  briefHour: number,
+  briefMinute: number,
+  quietStart: string,
+  quietEnd: string,
+  lastBriefDay?: string,
+): { due: boolean; reason?: string } {
+  const today = localCalendarDay(now);
+  if (lastBriefDay === today) return { due: false, reason: "already_sent_today" };
+  if (isQuietHours(now, quietStart, quietEnd)) return { due: false, reason: "quiet_hours" };
+  const nowMins = now.getHours() * 60 + now.getMinutes();
+  const targetMins = briefHour * 60 + briefMinute;
+  if (nowMins < targetMins) return { due: false, reason: "before_brief_time" };
+  return { due: true };
+}
+
+export async function runProactivePulse(options?: PulseOptions): Promise<PulseSummary> {
+  const now = options?.now ?? new Date();
+  const config = loadProactiveConfig(options?.stateDir, {
+    controlPath: options?.controlPath,
+    actor: options?.actor,
+  });
+  const heartbeatPath = resolvePulseHeartbeatPath(config.stateDir, options?.heartbeatPath);
+  const store = new ProactiveStore(config.stateDir, { controlPath: config.controlPath });
+
+  try {
+    const recoveredRuns = store.recoverInterrupted();
+    const initialReconcile = await reconcileProactiveOutbox(config, store);
+    let outboxReconciled = initialReconcile.length;
+
+    if (config.paused && !options?.force) {
+      const summary: PulseSummary = {
+        at: now.toISOString(),
+        paused: true,
+        recoveredRuns,
+        outboxReconciled,
+        watch: { pushed: false, count: 0, reason: "paused" },
+        dailyBrief: { triggered: false, reason: "paused" },
+        scheduler: {
+          running: 0,
+          dailyRuns: store.dailyRunCount(),
+          pendingApprovals: store.listPendingApprovals().length,
+        },
+        heartbeatPath,
+      };
+      store.setSetting(PULSE_LAST_TICK_KEY, JSON.stringify(summary));
+      if (!options?.dryRun) writePulseHeartbeat(heartbeatPath, summary);
+      return summary;
+    }
+
+    const watchRes = await runWatch({
+      dryRun: options?.dryRun,
+      stateDir: config.stateDir,
+      controlPath: config.controlPath,
+      store,
+      now,
+      skipInvestScan: options?.skipInvestScan,
+      collectFn: options?.collectFn,
+      sendCard: options?.sendCard,
+    });
+
+    let dailyBrief: PulseSummary["dailyBrief"] = { triggered: false, reason: "skipped" };
+    if (!options?.skipDailyBrief) {
+      const allowLegacy = config.stateDir === defaultProactiveStateDir();
+      const notifyState = loadPulseNotifyState(store, allowLegacy);
+      const check = shouldTriggerDailyBrief(
+        now,
+        config.briefHour,
+        config.briefMinute,
+        config.quietStart,
+        config.quietEnd,
+        notifyState.lastBriefDay,
+      );
+      if (check.due) {
+        let briefOut: { messageId?: string; brief: StructuredBrief };
+        try {
+          briefOut = await runDailyBrief({
+            dryRun: options?.dryRun,
+            stateDir: config.stateDir,
+            controlPath: config.controlPath,
+            store,
+            now,
+            collectFn: options?.collectFn,
+            synthesizeFn: options?.synthesizeFn,
+            sendCard: options?.sendCard,
+          });
+          dailyBrief = {
+            triggered: !options?.dryRun,
+            messageId: briefOut.messageId,
+            items: briefOut.brief.items.length,
+            reason: options?.dryRun ? "dry_run" : undefined,
+          };
+        } catch (err) {
+          dailyBrief = {
+            triggered: false,
+            reason: `error:${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      } else {
+        dailyBrief = { triggered: false, reason: check.reason };
+      }
+    }
+
+    const scheduler = new ProactiveScheduler(
+      store,
+      config,
+      (task, run, signal) =>
+        executeProactiveTask(task, run, config, store, signal, options?.invokeModel, options?.codeDeps),
+    );
+    await scheduler.tick({ allowWhenStopped: true, waitForCompletion: true });
+
+    const finalReconcile = await reconcileProactiveOutbox(config, store);
+    outboxReconciled += finalReconcile.length;
+
+    const schedStatus = scheduler.status();
+    const summary: PulseSummary = {
+      at: now.toISOString(),
+      paused: false,
+      recoveredRuns,
+      outboxReconciled,
+      watch: {
+        pushed: watchRes.pushed,
+        count: watchRes.count,
+        reason: watchRes.reason,
+        messageId: watchRes.messageId,
+      },
+      dailyBrief,
+      scheduler: {
+        running: schedStatus.running,
+        dailyRuns: schedStatus.dailyRuns,
+        pendingApprovals: schedStatus.pendingApprovals,
+      },
+      heartbeatPath,
+    };
+
+    store.setSetting(PULSE_LAST_TICK_KEY, JSON.stringify(summary));
+    if (!options?.dryRun) {
+      writePulseHeartbeat(heartbeatPath, summary);
+    }
+    return summary;
+  } finally {
+    store.close();
+  }
+}

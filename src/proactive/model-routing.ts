@@ -208,6 +208,7 @@ export function routingStatus(config: ModelRoutingConfig, store: ProactiveStore)
 export class ModelSession {
   private readonly decision: RouteDecision;
   private readonly seenTools: ToolResult[] = [];
+  private closed = false;
   private recoveryReason: string | undefined;
   private runCalls = 0;
 
@@ -229,11 +230,35 @@ export class ModelSession {
     return { ...this.decision, recoveryUsed: this.recoveryReason !== undefined };
   }
 
+  get toolResults(): ToolResult[] {
+    return [...this.seenTools];
+  }
+
   selection(stage: ModelStage): ModelSelection {
     return choiceFor(this.route, stage, this.config.routing);
   }
 
+  close(): void {
+    this.closed = true;
+    this.snapshot();
+  }
+
+  snapshot(): Record<string, unknown> {
+    const snap = {
+      runId: this.run.id,
+      taskId: this.task.id,
+      route: this.route,
+      runCalls: this.runCalls,
+      toolCount: this.seenTools.length,
+      closed: this.closed,
+      updatedAt: new Date().toISOString(),
+    };
+    this.store.setSetting(`run-routing:${this.run.id}`, snap);
+    return snap;
+  }
+
   async call<T>(stage: ModelStage, invoke: (choice: ModelSelection, requestId: string) => Promise<T>): Promise<T> {
+    if (this.closed) throw new Error("Model session is closed");
     if (this.signal.aborted) throw new Error("Run cancelled or timed out");
     if (this.runCalls >= this.config.routing.maxCallsPerRun) {
       throw new Error("Per-run model call budget exhausted");

@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { defaultMailboxPath } from "../decision-bot/mailbox";
 
 export type ModelRole = "routine" | "complex" | "review";
 export type ModelStage = "discover" | "plan" | "execute" | "verify" | "adjudicate";
@@ -28,7 +29,14 @@ export interface ModelRoutingConfig {
 
 export interface ProactiveConfig {
   stateDir: string;
+  controlPath: string;
+  actor: string;
   pollSeconds: number;
+  briefHour: number;
+  briefMinute: number;
+  quietStart: string;
+  quietEnd: string;
+  briefModel: string;
   concurrency: number;
   maxRunsPerDay: number;
   maxRunSeconds: number;
@@ -242,12 +250,31 @@ export function defaultProactiveStateDir(): string {
   return process.env.OVERLOAD_PROACTIVE_DIR || join(homedir(), ".overload", "proactive");
 }
 
-export function loadProactiveConfig(stateDirOverride?: string): ProactiveConfig {
+export function defaultProactiveControlPath(stateDirOverride?: string): string {
+  if (stateDirOverride && stateDirOverride !== defaultProactiveStateDir()) {
+    return join(stateDirOverride, "control.db");
+  }
+  return process.env.OVERLOAD_ANSWERS_PATH?.trim() || defaultMailboxPath;
+}
+
+export function loadProactiveConfig(
+  stateDirOverride?: string,
+  options?: { controlPath?: string; actor?: string },
+): ProactiveConfig {
   const overloadDir = join(homedir(), ".overload");
   const stateDir = stateDirOverride || defaultProactiveStateDir();
+  const controlPath = options?.controlPath?.trim() || defaultProactiveControlPath(stateDirOverride);
+  const envActor = options?.actor?.trim() || process.env.OVERLOAD_ACTOR?.trim() || "";
   const defaults: ProactiveConfig = {
     stateDir,
+    controlPath,
+    actor: envActor || "operator",
     pollSeconds: 900,
+    briefHour: 9,
+    briefMinute: 30,
+    quietStart: "22:30",
+    quietEnd: "08:30",
+    briefModel: "",
     concurrency: 2,
     maxRunsPerDay: 40,
     maxRunSeconds: 300,
@@ -288,26 +315,48 @@ export function loadProactiveConfig(stateDirOverride?: string): ProactiveConfig 
     const mergedRouting: ModelRoutingConfig = structuredClone(defaults.routing);
     if (isRecord(raw.routing)) {
       const r = raw.routing;
+      for (const roleKey of ["routine", "complex", "review"] as const) {
+        const entry = r[roleKey];
+        if (isRecord(entry)) {
+          if (typeof entry.model === "string" && entry.model.trim()) {
+            mergedRouting[roleKey].model = entry.model.trim().slice(0, 120);
+          }
+          if (entry.effort === "medium" || entry.effort === "xhigh") {
+            mergedRouting[roleKey].effort = entry.effort;
+          }
+        }
+      }
       if (typeof r.maxHighCallsPerDay === "number") {
-        mergedRouting.maxHighCallsPerDay = Math.min(defaults.routing.maxHighCallsPerDay, Math.max(1, Math.floor(r.maxHighCallsPerDay)));
+        mergedRouting.maxHighCallsPerDay = Math.min(200, Math.max(1, Math.floor(r.maxHighCallsPerDay)));
       }
       if (typeof r.highReserve === "number") {
         mergedRouting.highReserve = Math.min(mergedRouting.maxHighCallsPerDay, Math.max(0, Math.floor(r.highReserve)));
       }
       if (typeof r.maxCallsPerRun === "number") {
-        mergedRouting.maxCallsPerRun = Math.min(defaults.routing.maxCallsPerRun, Math.max(1, Math.floor(r.maxCallsPerRun)));
+        mergedRouting.maxCallsPerRun = Math.min(30, Math.max(1, Math.floor(r.maxCallsPerRun)));
       }
       if (typeof r.maxCallsPerTask === "number") {
-        mergedRouting.maxCallsPerTask = Math.min(defaults.routing.maxCallsPerTask, Math.max(1, Math.floor(r.maxCallsPerTask)));
+        mergedRouting.maxCallsPerTask = Math.min(40, Math.max(1, Math.floor(r.maxCallsPerTask)));
       }
       if (typeof r.maxToolsPerTask === "number") {
-        mergedRouting.maxToolsPerTask = Math.min(defaults.routing.maxToolsPerTask, Math.max(1, Math.floor(r.maxToolsPerTask)));
+        mergedRouting.maxToolsPerTask = Math.min(40, Math.max(1, Math.floor(r.maxToolsPerTask)));
       }
     }
 
+    const hhmm = (v: unknown, fallback: string): string =>
+      typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v.trim()) ? v.trim() : fallback;
+
+    const fileActor = typeof raw.actor === "string" && raw.actor.trim() ? raw.actor.trim() : "";
+
     return {
       ...defaults,
-      pollSeconds: typeof raw.pollSeconds === "number" ? Math.max(60, Math.floor(raw.pollSeconds)) : defaults.pollSeconds,
+      actor: envActor || fileActor || defaults.actor,
+      pollSeconds: typeof raw.pollSeconds === "number" ? Math.max(60, Math.min(86400, Math.floor(raw.pollSeconds))) : defaults.pollSeconds,
+      briefHour: typeof raw.briefHour === "number" ? Math.max(0, Math.min(23, Math.floor(raw.briefHour))) : defaults.briefHour,
+      briefMinute: typeof raw.briefMinute === "number" ? Math.max(0, Math.min(59, Math.floor(raw.briefMinute))) : defaults.briefMinute,
+      quietStart: hhmm(raw.quietStart, defaults.quietStart),
+      quietEnd: hhmm(raw.quietEnd, defaults.quietEnd),
+      briefModel: typeof raw.briefModel === "string" ? raw.briefModel.trim().slice(0, 120) : defaults.briefModel,
       concurrency: typeof raw.concurrency === "number" ? Math.max(1, Math.min(4, Math.floor(raw.concurrency))) : defaults.concurrency,
       maxRunsPerDay: typeof raw.maxRunsPerDay === "number" ? Math.max(1, Math.floor(raw.maxRunsPerDay)) : defaults.maxRunsPerDay,
       maxRunSeconds: typeof raw.maxRunSeconds === "number" ? Math.max(30, Math.floor(raw.maxRunSeconds)) : defaults.maxRunSeconds,
@@ -334,4 +383,11 @@ export function loadProactiveConfig(stateDirOverride?: string): ProactiveConfig 
   } catch {
     return defaults;
   }
+}
+
+export function saveProactiveConfig(config: ProactiveConfig): void {
+  mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
+  const configPath = join(config.stateDir, "config.json");
+  const { stateDir: _stateDir, controlPath: _controlPath, ...serializable } = config;
+  writeFileSync(configPath, JSON.stringify(serializable, null, 2) + "\n", { mode: 0o600 });
 }

@@ -4,8 +4,9 @@ import { existsSync, lstatSync } from "node:fs";
 import { link, mkdir, open, readFile, realpath, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { executeGithubPullRequest, readGithubPolicy, validateGithubAction, type ActionExecutionResult } from "./github-action";
+import { submitAndReconcileOutboxDecision } from "./outbox-bridge";
 import type { ProactiveStore } from "./store";
-import { isRecord, type Approval, type ProactiveConfig, type Task } from "./types";
+import { isRecord, type Approval, type ProactiveConfig } from "./types";
 
 type CommandResult = { stdout: string; stderr: string; code: number | null };
 
@@ -254,107 +255,19 @@ export async function executeProactiveAction(
   return failed("Unsupported action kind");
 }
 
-/** Human-driven decision + execution entrypoint (used by both Feishu card callbacks and CLI). */
+/**
+ * Human-driven decision + execution entrypoint (delegates to the unified Outbox -> Decide Now -> Mailbox pipeline).
+ */
 export async function decideAndExecuteApproval(
   approvalId: string,
-  decision: "approve" | "reject",
+  decision: "approve" | "reject" | "deny",
   digest: string,
   config: ProactiveConfig,
   store: ProactiveStore,
+  options?: { actor?: string },
 ): Promise<{ approval: Approval; execution?: ActionExecutionResult }> {
-  const existing = store.getApproval(approvalId);
-  if (!existing) throw new Error("Approval not found");
-  if (decision === "approve" && (existing.action.kind === "github_comment" || existing.action.kind === "github_pull_request")) {
-    validateGithubAction(existing.action, config);
-  }
-  const decided = store.decideApproval(approvalId, decision, digest);
-  if (decision === "reject") {
-    return { approval: decided };
-  }
-  const claimed = store.claimApproval(approvalId);
-  if (!claimed) {
-    return { approval: store.getApproval(approvalId) ?? decided };
-  }
-  const execution = await executeProactiveAction(claimed, config, store);
-  const finished = store.finishApproval(approvalId, execution.status, execution.result);
-  if (execution.status === "succeeded") {
-    const task = store.getTask(finished.taskId);
-    if (task && task.status === "waiting_approval") {
-      const stillPending = store.listApprovals().some(a => a.taskId === task.id && ["pending", "approved", "executing"].includes(a.status));
-      if (!stillPending) store.updateTask(task.id, { status: "done", error: undefined });
-    }
-  }
-  return { approval: finished, execution };
-}
-
-/** Builds a Feishu Schema 2.0 interactive approval card for an exact-payload Outbox entry. */
-export function buildOutboxApprovalCard(approval: Approval, task?: Task): Record<string, unknown> {
-  const payloadPreview = JSON.stringify(approval.action.payload, null, 2).slice(0, 1200);
-  return {
-    schema: "2.0",
-    config: { wide_screen_mode: true },
-    header: {
-      title: { tag: "plain_text", content: `Overload Outbox 审批 · ${approval.action.kind}` },
-      template: "red",
-    },
-    body: {
-      elements: [
-        {
-          tag: "markdown",
-          content: [
-            task ? `**关联任务**：${task.title}` : `**任务 ID**：\`${approval.taskId}\``,
-            `**动作类型**：\`${approval.action.kind}\``,
-            `**精确摘要 (SHA-256)**：\`${approval.digest.slice(0, 16)}…\``,
-            "**完整载荷预览**：",
-            "```json",
-            payloadPreview,
-            "```",
-          ].join("\n"),
-        },
-        {
-          tag: "column_set",
-          flex_mode: "none",
-          background_style: "default",
-          columns: [
-            {
-              tag: "column",
-              width: "auto",
-              elements: [
-                {
-                  tag: "button",
-                  text: { tag: "plain_text", content: "✅ 批准并执行" },
-                  type: "primary",
-                  size: "small",
-                  value: {
-                    kind: "proactive_approval",
-                    approvalId: approval.id,
-                    decision: "approve",
-                    digest: approval.digest,
-                  },
-                },
-              ],
-            },
-            {
-              tag: "column",
-              width: "auto",
-              elements: [
-                {
-                  tag: "button",
-                  text: { tag: "plain_text", content: "❌ 拒绝" },
-                  type: "danger",
-                  size: "small",
-                  value: {
-                    kind: "proactive_approval",
-                    approvalId: approval.id,
-                    decision: "reject",
-                    digest: approval.digest,
-                  },
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    },
-  };
+  return await submitAndReconcileOutboxDecision(approvalId, decision, digest, config, store, {
+    actor: options?.actor,
+    executeAction: executeProactiveAction,
+  });
 }

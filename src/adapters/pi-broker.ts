@@ -189,6 +189,8 @@ export type PiBrokerConfig = {
   configPath?:string;
   requiredApprovalGate?:boolean;
   approvalRoot?:string;
+  permissionSecret?:string;
+  profilePath?:string;
 };
 
 export type BrokerMetadata = PiBrokerConfig & { pid: number; brokerIdentity?:ProcessIdentity;childIdentity?:ProcessIdentity;state: "starting" | "running" | "stopped"; stderrTail?: string; exitCode?: number; updatedAt: number };
@@ -207,6 +209,7 @@ export function buildPiBrokerInvocation(config: PiBrokerConfig): string[] {
   if (config.sessionFile) argv.push("--session", config.sessionFile);
   if (config.coordinator || config.readOnly) argv.push("--tools", config.coordinator ? "read,grep,find,ls,coordinator_dispatch,coordinator_status,coordinator_review,coordinator_deliver" : "read,grep,find,ls");
   if (config.coordinator) argv.push("-e", join(import.meta.dir, "../extension/coordinator.ts"));
+  if (config.profilePath && existsSync(config.profilePath)) argv.push("--append-system-prompt", config.profilePath);
   return argv;
 }
 
@@ -273,8 +276,10 @@ class PiBroker {
   }
 
   private writeMetadata(state: BrokerMetadata["state"], exitCode?: number): void {
+    // The permission credential is handed to the child once and never persisted in readable metadata.
+    const { permissionSecret: _secret, ...persisted } = this.config;
     const value: BrokerMetadata = {
-      ...this.config, pid: process.pid, state, updatedAt: Date.now(),
+      ...persisted, pid: process.pid, state, updatedAt: Date.now(),
       brokerIdentity:captureProcessIdentity(process.pid)??undefined,childIdentity:this.childIdentity,
       ...(this.sessionFile ? { sessionFile: this.sessionFile } : {}),
       ...(this.stderrTail ? { stderrTail: this.stderrTail } : {}), ...(exitCode === undefined ? {} : { exitCode }),
@@ -291,6 +296,14 @@ class PiBroker {
     if (this.config.requiredApprovalGate === true && this.config.approvalRoot) env.OVERLOAD_RUNTIME_APPROVAL_ROOT = this.config.approvalRoot;
     if (this.config.requiredApprovalGate === true) env.OVERLOAD_REQUIRED_APPROVAL_GATE = "1";
     if (this.config.configPath) env.OVERLOAD_CONFIG_PATH = this.config.configPath;
+    delete env.OVERLOAD_PERMISSION_SECRET_FILE;
+    if (this.config.permissionSecret) {
+      // 0600 one-shot file the extension reads and unlinks at load; never argv or a long-lived env value.
+      const secretFile = join(this.config.runtimeRoot, "config", `${this.config.sessionId}-${randomUUID()}.secret`);
+      mkdirSync(dirname(secretFile), { recursive: true, mode: 0o700 });
+      writeFileSync(secretFile, this.config.permissionSecret, { mode: 0o600 });
+      env.OVERLOAD_PERMISSION_SECRET_FILE = secretFile;
+    }
     if (coordinator) Object.assign(env, { OVERLOAD_COORDINATOR_ENDPOINT: coordinator.endpoint, OVERLOAD_COORDINATOR_TOKEN: coordinator.token, OVERLOAD_COORDINATOR_WORK_ID: coordinator.workId });
     const proc = Bun.spawn(argv, { cwd: this.config.cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe", env }) as unknown as PiProcess & { pid: number };
     this.childIdentity=captureProcessIdentity(proc.pid)??undefined;

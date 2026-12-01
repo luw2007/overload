@@ -2,6 +2,11 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { openMailbox } from "../src/decision-bot/mailbox";
+import { ensureAdapterSchema } from "../src/adapters/store";
+import { createGrant, ensureSessionSecret } from "../src/decision-bot/permission-grants";
+import { startWebServer } from "../src/web/server";
+import { Database } from "bun:sqlite";
 
 let currentHome = "";
 mock.module("node:os", () => ({ homedir: () => currentHome, tmpdir }));
@@ -11,12 +16,13 @@ type EventRecord = { kind: string; detail?: Record<string, unknown> };
 let importCounter = 0;
 const homes: string[] = [];
 
-async function harness(config: unknown, beforeStart?: (home: string) => void) {
+async function harness(config: unknown, beforeStart?: (home: string) => void, beforeImport?: (home: string) => void) {
   const home = mkdtempSync(join(tmpdir(), "overload-ext-approval-"));
   homes.push(home);
   currentHome = home;
   mkdirSync(join(home, ".overload"), { recursive: true });
   writeFileSync(join(home, ".overload", "config.json"), JSON.stringify(config));
+  beforeImport?.(home);
   const handlers = new Map<string, Handler[]>();
   const { default: overload } = await import(`../src/extension/overload.ts?approval-test=${++importCounter}`);
   overload({
@@ -45,6 +51,48 @@ async function harness(config: unknown, beforeStart?: (home: string) => void) {
 
 afterEach(() => {
   for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
+});
+
+test("isolated extension checks scoped grants through the real HTTP server", async () => {
+  const priorSession = process.env.OVERLOAD_RUNTIME_SESSION_ID;
+  const priorSecretFile = process.env.OVERLOAD_PERMISSION_SECRET_FILE;
+  let server: { port: number; stop(closeActiveConnections?: boolean): void } | undefined;
+  let db: Database | undefined;
+  try {
+    const h = await harness({}, undefined, home => {
+      const ledgerPath = join(home, "ledger.db");
+      const ledger = new Database(ledgerPath);
+      ledger.exec(readFileSync(join(import.meta.dir, "../src/ingest/schema.sql"), "utf8"));
+      ledger.close();
+      db = openMailbox(join(home, "control.db"));
+      ensureAdapterSchema(db);
+      db.run("INSERT INTO runtime_ownership(session_id,owner_token,expires_at) VALUES(?,?,?)", ["smoke-session", "smoke-lease", Date.now() + 60_000]);
+      db.run("INSERT INTO conversations(id,binding_key,address,owner_id,session_reference,created_at) VALUES(?,?,?,?,?,?)", ["smoke-conversation", "smoke-binding", JSON.stringify({ instanceId: "smoke-channel" }), "smoke-owner", JSON.stringify({ sessionId: "smoke-session", cwd: realpathSync(home) }), Date.now()]);
+      const secretFile = join(home, "secret");
+      writeFileSync(secretFile, ensureSessionSecret(db, "smoke-session"), { mode: 0o600 });
+      process.env.OVERLOAD_RUNTIME_SESSION_ID = "smoke-session";
+      process.env.OVERLOAD_PERMISSION_SECRET_FILE = secretFile;
+      writeFileSync(join(home, "host"), "local\n");
+      server = startWebServer({ ledgerPath, controlPath: join(home, "control.db"), orchestratorPath: join(home, "orch.db"), spoolRoot: home, publishIntervalMs: 60_000, port: 0 });
+      writeFileSync(join(home, ".overload", "config.json"), JSON.stringify({ web_port: server.port, approval_gate: { enabled: true, allowed_write_roots: [realpathSync(home)], require_approval_write_paths: [realpathSync(home)], require_approval_bash_patterns: ["^git push"], block_bash_patterns: ["^rm"] } }));
+    });
+    if (!db) throw new Error("mailbox not initialized");
+    expect(process.env.OVERLOAD_PERMISSION_SECRET_FILE).toBeUndefined();
+    const base = { sessionId: "smoke-session", ownerId: "smoke-owner", instanceId: "smoke-channel", ownerToken: "smoke-lease", sourceApprovalId: null, itemId: null } as const;
+    createGrant(db, { ...base, kind: "always", state: "active", rule: "^git push", scope: { tool: "bash", command: "git push origin main", cwd: realpathSync(h.home) } });
+    expect((await Promise.all(h.dispatch("tool_call", { toolName: "bash", toolCallId: "scoped-1", input: { command: "git push origin main" } }, { cwd: realpathSync(h.home) })))[0]).toBeUndefined();
+    expect(db.query("SELECT state FROM permission_grant_uses WHERE tool_call_id='scoped-1'").get()).toEqual({ state: "issued" });
+    expect((await Promise.all(h.dispatch("tool_call", { toolName: "bash", toolCallId: "different-rule", input: { command: "rm -rf unrelated" } }, { cwd: realpathSync(h.home) })))[0]).toMatchObject({ block: true });
+    createGrant(db, { ...base, kind: "full_access", state: "active", rule: null, scope: null });
+    expect((await Promise.all(h.dispatch("tool_call", { toolName: "bash", toolCallId: "full-block", input: { command: "rm -rf unrelated" } }, { cwd: realpathSync(h.home) })))[0]).toBeUndefined();
+    expect(db.query("SELECT kind FROM session_permission_grants g JOIN permission_grant_uses u ON u.grant_id=g.grant_id WHERE u.tool_call_id='full-block'").get()).toEqual({ kind: "full_access" });
+    await h.close();
+  } finally {
+    server?.stop(true);
+    db?.close();
+    if (priorSession === undefined) delete process.env.OVERLOAD_RUNTIME_SESSION_ID; else process.env.OVERLOAD_RUNTIME_SESSION_ID = priorSession;
+    if (priorSecretFile === undefined) delete process.env.OVERLOAD_PERMISSION_SECRET_FILE; else process.env.OVERLOAD_PERMISSION_SECRET_FILE = priorSecretFile;
+  }
 });
 
 describe("approval gate", () => {

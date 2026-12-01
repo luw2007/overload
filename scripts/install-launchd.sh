@@ -4,9 +4,9 @@ set -eu
 
 usage() {
   cat <<'EOF'
-Usage: scripts/install-launchd.sh [--install|--uninstall] --actor NAME [--project-dir PATH] [--dry-run] [--with-orchestrator]
+Usage: scripts/install-launchd.sh [--install|--uninstall] --actor NAME [--project-dir PATH] [--dry-run] [--with-orchestrator] [--with-pulse]
 
-Installs or removes four supported Overload LaunchAgents for current user. Pass --with-orchestrator to include optional orchestrator job.
+Installs or removes four supported Overload LaunchAgents for current user. Pass --with-orchestrator to include optional orchestrator job, and --with-pulse to include unified proactive pulse job.
 Pending decisions surface in loopback web dashboard; maintenance job emits one aggregated macOS notification.
 
 --actor NAME (or OVERLOAD_ACTOR in the environment) is required to install. It is the trusted operator
@@ -19,6 +19,7 @@ mode=install
 project_dir=
 actor=${OVERLOAD_ACTOR:-}
 with_orchestrator=0
+with_pulse=0
 dry_run=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -36,6 +37,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --dry-run) dry_run=1 ;;
     --with-orchestrator) with_orchestrator=1 ;;
+    --with-pulse) with_pulse=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -78,9 +80,11 @@ prefix=app.overload
 # Older installs used a reverse-DNS prefix ending in .overload; any leftover
 # plist matching this glob is unloaded and removed on install/uninstall.
 legacy_glob='works.*.overload.*.plist'
+retired_proactive_labels='watch brief'
 labels='ingest maintenance pull web'
-all_labels='ingest maintenance pull web orchestrator'
+all_labels='ingest maintenance pull web orchestrator pulse'
 if [ "$with_orchestrator" -eq 1 ]; then labels="$labels orchestrator"; fi
+if [ "$with_pulse" -eq 1 ]; then labels="$labels pulse"; fi
 uid=$(id -u)
 xml_escape() {
   printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g; s/'"'"'/\&apos;/g'
@@ -89,16 +93,16 @@ xml_escape() {
 write_plist() {
   name=$1
   target=$agents_dir/$prefix.$name.plist
-  # Only the web server reads OVERLOAD_ACTOR (src/web/server.ts startWebServer); the other jobs have
-  # no caller identity to assert, so they do not carry one.
+  # Only web and pulse project/decide operator-owned Attention items and therefore carry OVERLOAD_ACTOR.
   actor_env=
-  if [ "$name" = web ]; then actor_env="<key>OVERLOAD_ACTOR</key><string>$(xml_escape "$actor")</string>"; fi
+  if [ "$name" = web ] || [ "$name" = pulse ]; then actor_env="<key>OVERLOAD_ACTOR</key><string>$(xml_escape "$actor")</string>"; fi
   case "$name" in
     ingest) arguments="<string>$(xml_escape "$bun_path")</string><string>$(xml_escape "$project_dir/src/ingest/ingest.ts")</string>"; schedule='<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>' ;;
     maintenance) arguments="<string>$(xml_escape "$project_dir/scripts/maintenance.sh")</string>"; schedule='<key>RunAtLoad</key><true/><key>StartInterval</key><integer>60</integer>' ;;
     pull) arguments="<string>$(xml_escape "$bun_path")</string><string>$(xml_escape "$project_dir/src/pull/pull.ts")</string><string>--once</string>"; schedule='<key>RunAtLoad</key><true/><key>StartInterval</key><integer>60</integer>' ;;
     web) arguments="<string>$(xml_escape "$bun_path")</string><string>$(xml_escape "$project_dir/src/web/server.ts")</string>"; schedule='<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>' ;;
     orchestrator) arguments="<string>$(xml_escape "$bun_path")</string><string>$(xml_escape "$project_dir/src/orchestrator/orchestrator.ts")</string>"; schedule='<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>' ;;
+    pulse) arguments="<string>$(xml_escape "$bun_path")</string><string>$(xml_escape "$project_dir/src/proactive/cli.ts")</string><string>pulse</string>"; schedule='<key>RunAtLoad</key><true/><key>StartInterval</key><integer>900</integer>' ;;
   esac
   cat >"$target" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -109,8 +113,8 @@ write_plist() {
   <key>EnvironmentVariables</key><dict><key>OVERLOAD_ROOT</key><string>$(xml_escape "$project_dir")</string><key>OVERLOAD_BUN</key><string>$(xml_escape "$bun_path")</string>$actor_env</dict>
   $schedule
   <key>ProcessType</key><string>Background</string>
-  <key>StandardOutPath</key><string>$(if [ "$name" = orchestrator ]; then xml_escape "$logs_dir/orchestrator.log"; else printf '/tmp/overload-%s.log' "$name"; fi)</string>
-  <key>StandardErrorPath</key><string>$(if [ "$name" = orchestrator ]; then xml_escape "$logs_dir/orchestrator.err"; else printf '/tmp/overload-%s.err' "$name"; fi)</string>
+  <key>StandardOutPath</key><string>$(if [ "$name" = orchestrator ] || [ "$name" = pulse ]; then xml_escape "$logs_dir/$name.log"; else printf '/tmp/overload-%s.log' "$name"; fi)</string>
+  <key>StandardErrorPath</key><string>$(if [ "$name" = orchestrator ] || [ "$name" = pulse ]; then xml_escape "$logs_dir/$name.err"; else printf '/tmp/overload-%s.err' "$name"; fi)</string>
 </dict></plist>
 EOF
   if command -v plutil >/dev/null 2>&1; then plutil -lint "$target" >/dev/null; fi
@@ -124,12 +128,23 @@ if [ "$dry_run" -eq 1 ]; then
     [ -e "$target" ] || continue
     printf 'remove-legacy %s %s\n' "$(basename "$target" .plist)" "$target"
   done
+  for retired in $retired_proactive_labels; do
+    target=$agents_dir/$prefix.$retired.plist
+    [ -e "$target" ] || continue
+    printf 'remove-legacy %s %s\n' "$prefix.$retired" "$target"
+  done
   exit 0
 fi
 
 mkdir -p "$agents_dir" "$logs_dir"
-# Remove any leftover jobs from older reverse-DNS prefixes.
+# Remove any leftover jobs from older reverse-DNS prefixes or retired watch/brief jobs.
 for target in "$agents_dir"/$legacy_glob; do
+  [ -e "$target" ] || continue
+  launchctl bootout "gui/$uid" "$target" >/dev/null 2>&1 || true
+  rm -f "$target"
+done
+for retired in $retired_proactive_labels; do
+  target=$agents_dir/$prefix.$retired.plist
   [ -e "$target" ] || continue
   launchctl bootout "gui/$uid" "$target" >/dev/null 2>&1 || true
   rm -f "$target"

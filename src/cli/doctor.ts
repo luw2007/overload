@@ -16,6 +16,7 @@ export type StatInfo = { mtimeMs: number; mode: number } | null;
 export type DoctorDeps = {
   ledgerPath: string;
   overloadRoot: string;
+  controlPath?: string;
   extensionTargets: Array<{ label: string; path: string }>;
   uid: string;
   exec: Executor;
@@ -30,6 +31,7 @@ export function defaultDoctorDeps(): DoctorDeps {
   return {
     ledgerPath: process.env.OVERLOAD_LEDGER_PATH ?? join(overloadRoot, "ledger.db"),
     overloadRoot,
+    controlPath: process.env.OVERLOAD_ANSWERS_PATH ?? join(overloadRoot, "orchestrator-answers.db"),
     extensionTargets: [
       { label: "pi", path: join(homedir(), ".pi", "agent", "extensions", "overload.ts") },
       { label: "omp", path: join(homedir(), ".omp", "agent", "extensions", "overload.ts") },
@@ -52,6 +54,7 @@ const LAUNCHD_LABEL_PREFIX = "app.overload.";
 const KEEPALIVE_LABELS = ["ingest", "web"];
 const INGEST_HEARTBEAT_MAX_AGE_MS = 30_000;
 const PULL_HEARTBEAT_MAX_AGE_MS = 90_000; // pull.plist runs every 60s; allow one missed tick
+const PULSE_HEARTBEAT_MAX_AGE_MS = 35 * 60_000; // pulse.plist runs every 15m; allow two ticks + execution grace
 // Event kinds a live session actually emits. Admin/self-observation kinds
 // (telemetry_gap, source_outage, classifier_activated, ...) are excluded so
 // this check reflects real agent activity, not recon's own bookkeeping.
@@ -92,7 +95,7 @@ async function checkKeepAlive(deps: DoctorDeps, label: string): Promise<CheckRes
   return { status: "FAIL", label: `launchd:${label}`, detail: `state=${info.state ?? "unknown"}` };
 }
 
-/** maintenance/pull are StartInterval jobs: "not running" between ticks is
+/** maintenance/pull/pulse are StartInterval jobs: "not running" between ticks is
  *  expected, so health is read from the last exit code instead of state. */
 async function checkInterval(deps: DoctorDeps, label: string, severity: "FAIL" | "WARN"): Promise<CheckResult> {
   const info = await launchctlPrint(deps, label);
@@ -110,6 +113,93 @@ async function checkHeartbeat(deps: DoctorDeps, name: string, path: string, maxA
   return ageSec <= maxAgeMs / 1000
     ? { status: "OK", label: `heartbeat:${name}`, detail: `${ageSec}s old` }
     : { status: severity, label: `heartbeat:${name}`, detail: `stale (${ageSec}s old)` };
+}
+
+async function checkProactivePulse(deps: DoctorDeps): Promise<CheckResult[]> {
+  const out: CheckResult[] = [];
+  const [pulseJob, watchLegacy, briefLegacy, pulseHbInfo] = await Promise.all([
+    launchctlPrint(deps, "pulse"),
+    launchctlPrint(deps, "watch"),
+    launchctlPrint(deps, "brief"),
+    deps.stat(join(deps.overloadRoot, "pulse.heartbeat")),
+  ]);
+
+  if (watchLegacy.ok || briefLegacy.ok) {
+    const activeLegacy = [watchLegacy.ok ? "watch" : "", briefLegacy.ok ? "brief" : ""].filter(Boolean).join(", ");
+    out.push({
+      status: "WARN",
+      label: "launchd:legacy-proactive",
+      detail: `retired LaunchAgent(s) still loaded (${activeLegacy}); run scripts/install-launchd.sh --install --with-pulse --actor <name>`,
+    });
+  }
+
+  if (pulseJob.ok || pulseHbInfo) {
+    if (!pulseJob.ok) {
+      out.push({ status: "WARN", label: "launchd:pulse", detail: pulseJob.error ?? "not loaded" });
+    } else if (pulseJob.state === "running" || pulseJob.lastExit === 0 || pulseJob.lastExit === null) {
+      out.push({
+        status: "OK",
+        label: "launchd:pulse",
+        detail: pulseJob.state === "running" ? "running" : pulseJob.lastExit === null ? "loaded, not yet run" : "last run succeeded",
+      });
+    } else {
+      out.push({ status: "WARN", label: "launchd:pulse", detail: `last exit code ${pulseJob.lastExit}` });
+    }
+
+    out.push(
+      await checkHeartbeat(
+        deps,
+        "pulse",
+        join(deps.overloadRoot, "pulse.heartbeat"),
+        PULSE_HEARTBEAT_MAX_AGE_MS,
+        "WARN",
+      ),
+    );
+  }
+
+  if (deps.controlPath) {
+    const controlInfo = await deps.stat(deps.controlPath);
+    if (controlInfo) {
+      let controlDb: Database | null = null;
+      try {
+        controlDb = new Database(deps.controlPath, { readonly: true });
+        const tableRow = controlDb
+          .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'proactive_source_health'")
+          .get();
+        if (tableRow) {
+          const rows = controlDb
+            .query("SELECT source, status, error FROM proactive_source_health ORDER BY source ASC")
+            .all() as Array<{ source: string; status: string; error: string | null }>;
+          if (rows.length > 0) {
+            const degraded = rows.filter(r => r.status !== "healthy");
+            if (degraded.length > 0) {
+              out.push({
+                status: "WARN",
+                label: "proactive:sources",
+                detail: `${degraded.length}/${rows.length} degraded (${degraded.map(d => d.source).join(", ")})`,
+              });
+            } else {
+              out.push({
+                status: "OK",
+                label: "proactive:sources",
+                detail: `${rows.length} healthy source(s)`,
+              });
+            }
+          }
+        }
+      } catch (err) {
+        out.push({
+          status: "WARN",
+          label: "proactive:sources",
+          detail: `unable to inspect control DB: ${(err as Error).message}`,
+        });
+      } finally {
+        controlDb?.close();
+      }
+    }
+  }
+
+  return out;
 }
 
 async function checkTelemetryLiveness(deps: DoctorDeps, db: Database | null): Promise<CheckResult> {
@@ -158,6 +248,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<{ checks: CheckResult
   checks.push(await checkInterval(deps, "pull", "WARN"));
   checks.push(await checkHeartbeat(deps, "ingest", join(deps.overloadRoot, "ingest.heartbeat"), INGEST_HEARTBEAT_MAX_AGE_MS, "FAIL"));
   checks.push(await checkHeartbeat(deps, "pull", join(deps.overloadRoot, "pull.heartbeat"), PULL_HEARTBEAT_MAX_AGE_MS, "WARN"));
+  checks.push(...await checkProactivePulse(deps));
   checks.push(await checkTelemetryLiveness(deps, db));
   checks.push(...await checkPermissions(deps));
   db?.close();

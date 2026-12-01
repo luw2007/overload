@@ -5,10 +5,11 @@ import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { ensureControlSchema, getAttention, getWork, projectAttentionEffect, supersedeAttentionById } from "../control/store";
 import type { AttentionItem } from "../control/types";
+import { ensureGrantSchema } from "./permission-grants";
 import { controlPayloadHash } from "../control/outbox";
 
 export const defaultMailboxPath = join(homedir(), ".overload", "orchestrator-answers.db");
-export type ConsumerOwner = "extension" | "orchestrator";
+export type ConsumerOwner = "extension" | "orchestrator" | "proactive";
 export type ApprovalTarget = { consumerOwner:ConsumerOwner; approvalId:string; stableId?:string; requestUid?:string; targetVersion:string; question:string; options:string[]; effect:string; scope:Record<string,unknown>; evidence:Record<string,unknown>; evidenceHash:string; expiresAt:number; state:"active"|"consumed"|"closed"; workId?:string; contractRevision?:number; decisionMode?:"human_only"|"scoped_auto"; toolCallId?:string; attemptId?:string; };
 export type Receipt = { receiptId:string; consumerOwner:ConsumerOwner; approvalId:string; targetVersion:string; answer:string; actor:string; attemptId:string|null; consumedAt:number; appliedAt:number|null; outcome:string|null };
 export type EffectObservation={receiptId:string;toolCallId:string;attemptId?:string;state:"succeeded"|"failed"|"unknown";evidence:Record<string,unknown>;observedAt:number};
@@ -46,7 +47,7 @@ CREATE TABLE IF NOT EXISTS effect_reconcile_cursor(id INTEGER PRIMARY KEY CHECK(
   for(const [name,definition] of [["operation_id","TEXT"],["rule_id","TEXT"]] as const)if(!columns(db,"bot_proposals").has(name))db.exec(`ALTER TABLE bot_proposals ADD COLUMN ${name} ${definition}`);
   if (!columns(db, "answer_metadata").has("target_version")) db.exec("ALTER TABLE answer_metadata ADD COLUMN target_version TEXT");
   const c=columns(db,"answers");if(c.has("consumer_owner")){db.exec("INSERT OR IGNORE INTO answer_metadata(approval_id,consumer_owner,provenance) SELECT approval_id,consumer_owner,provenance FROM answers");}
-  ensureControlSchema(db);
+  ensureControlSchema(db); ensureGrantSchema(db);
   chmodSync(resolved,0o600); return db;
 }
 export function registerTarget(db:Database,input:Omit<ApprovalTarget,"targetVersion"|"evidenceHash"|"state"> & {targetVersion?:string,evidenceHash?:string}):ApprovalTarget {
@@ -187,11 +188,20 @@ export function observeReceiptEffect(db: Database, observation: EffectObservatio
   })();
 }
 
-/** Only the original action-gate card can be retired; work acceptance is a separate responsibility. */
+/** Only the original action-gate or proactive-outbox card can be retired; work acceptance is a separate responsibility. */
+function isRetirableGateTarget(target: ApprovalTarget): boolean {
+  return (target.consumerOwner === "extension" && target.scope.gate === "action")
+    || (target.consumerOwner === "proactive" && target.scope.gate === "outbox");
+}
+
+function expectedGateItemId(target: ApprovalTarget): string {
+  return target.consumerOwner === "proactive" ? `proactive:${target.approvalId}` : target.approvalId;
+}
+
 function matchingActionGate(db: Database, target: ApprovalTarget, item: AttentionItem): boolean {
-  if (target.consumerOwner !== "extension" || target.scope.gate !== "action"
-    || item.item_id !== target.approvalId || item.approval_id !== target.approvalId
-    || item.consumer_owner !== "extension" || item.evidence.target_version !== target.targetVersion
+  if (!isRetirableGateTarget(target)
+    || item.item_id !== expectedGateItemId(target) || item.approval_id !== target.approvalId
+    || item.consumer_owner !== target.consumerOwner || item.evidence.target_version !== target.targetVersion
     || (target.workId && target.workId !== item.work_id)
     || (target.contractRevision !== undefined && target.contractRevision !== item.contract_revision)) return false;
   const work = getWork(db, item.work_id);
@@ -206,7 +216,7 @@ export function observeAndProjectReceiptEffect(db: Database, observation: Effect
       .get(observation.receiptId) as { consumer_owner: ConsumerOwner; approval_id: string; target_version: string; answer: string; actor: string } | null;
     const target = decision ? getTarget(db, decision.consumer_owner, decision.approval_id) : null;
     if (denial && (!decision || !target || decision.answer !== "deny" || target.state !== "consumed"
-      || target.consumerOwner !== "extension" || target.scope.gate !== "action"
+      || !isRetirableGateTarget(target)
       || decision.target_version !== target.targetVersion || observation.state !== "succeeded"
       || observation.evidence.tool_executed !== false || observation.evidence.reason !== "denied_by_owner"
       || observation.evidence.actor !== decision.actor
@@ -291,18 +301,18 @@ export function expireActiveTargets(db:Database,now:number):number{return db.run
 export function reconcileExtensionGateClosures(db: Database, now = Date.now()): number {
   return db.transaction(() => {
     expireActiveTargets(db, now);
-    const rows = db.query(`SELECT approval_id,outcome FROM approval_targets
-      WHERE consumer_owner='extension' AND state='closed' AND outcome IN ('expired','cancelled')`)
-      .all() as { approval_id: string; outcome: "expired" | "cancelled" }[];
+    const rows = db.query(`SELECT consumer_owner,approval_id,outcome FROM approval_targets
+      WHERE consumer_owner IN ('extension','proactive') AND state='closed' AND outcome IN ('expired','cancelled')`)
+      .all() as { consumer_owner: "extension" | "proactive"; approval_id: string; outcome: "expired" | "cancelled" }[];
     let count = 0;
     for (const row of rows) {
-      const target = getTarget(db, "extension", row.approval_id)!;
-      const item = getAttention(db, row.approval_id);
+      const target = getTarget(db, row.consumer_owner, row.approval_id)!;
+      const item = getAttention(db, expectedGateItemId(target));
       if (!item || item.state !== "open" || item.effect_state !== "not_started"
         || !matchingActionGate(db, target, item)
         || (row.outcome === "expired" && target.expiresAt > now)
-        || db.query("SELECT 1 FROM decision_receipts WHERE consumer_owner='extension' AND approval_id=? AND target_version=?")
-          .get(target.approvalId, target.targetVersion)) continue;
+        || db.query("SELECT 1 FROM decision_receipts WHERE consumer_owner=? AND approval_id=? AND target_version=?")
+          .get(row.consumer_owner, target.approvalId, target.targetVersion)) continue;
       supersedeAttentionById(db, item.item_id, item.revision, {
         reason: `gate_${row.outcome}`, actor: "extension_gate_reconciler",
         evidence: { gate_outcome: row.outcome, tool_executed: false, gate_closure: {

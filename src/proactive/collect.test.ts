@@ -165,5 +165,18 @@ describe("proactive invest-tools read-only signals", () => {
     expect(res.items[0]!.urgent).toBeTrue();
     expect(res.items[2]!.urgent).toBeFalse();
     expect(res.items[3]!.title).toContain("国盛证券");
+
+    writeFileSync(join(root, "signals-events.jsonl"), JSON.stringify({
+      event_id: "sig_risk001",
+      rule_id: "cap-1",
+      direction: "SELL",
+      symbol: "HK.00700",
+      title: "[风控超仓] 腾讯控股(HK.00700) 仓位 25.00% > 上限 20.0%",
+      fact: "快照市值超限，需人工复核",
+      triggered_at: "2026-11-30T13:50:00Z",
+    }) + "\n");
+    const withSig = collectInvestSignals({ baseDir: root, dbPath: investDb, now, windowHours: 24 });
+    expect(withSig.items[0]!.id).toBe("invest-signal:sig_risk001");
+    expect(withSig.items[0]!.urgent).toBeTrue();
   });
 });

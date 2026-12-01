@@ -38,6 +38,7 @@ export type PiRuntimeOptions = {
 type BrokerProcess = { unref?: () => void; exited?: Promise<number> };
 
 const defaultRuntimeRoot = join(homedir(), ".overload", "runtime");
+const defaultProfilePath = join(homedir(), ".overload", "USER_PROFILE.md");
 const defaultBrokerScript = join(import.meta.dir, "pi-broker.ts");
 function metadataFor(root: string, sessionId: string): BrokerMetadata | null {
   return readBrokerMetadata(brokerMetadataPath(root, sessionId));
@@ -181,9 +182,10 @@ export class PiRuntime implements AgentRuntime {
       cwd: request.cwd,
       command: this.command,
       stderrLimit: this.stderrLimit,
-      coordinator:request.coordinator,readOnly:request.readOnly,configPath:request.configPath??process.env.OVERLOAD_CONFIG_PATH,requiredApprovalGate:request.requiredApprovalGate===true,approvalRoot:request.approvalRoot,
+      coordinator:request.coordinator,readOnly:request.readOnly,configPath:request.configPath??process.env.OVERLOAD_CONFIG_PATH,requiredApprovalGate:request.requiredApprovalGate===true,approvalRoot:request.approvalRoot,permissionSecret:request.permissionSecret,
       ...(request.provider ? { provider: request.provider } : {}),
       ...(request.model ? { model: request.model } : {}),
+      ...(existsSync(defaultProfilePath) ? { profilePath: defaultProfilePath } : {}),
     };
     await this.spawnBroker(config);
     return this.connectFromMetadata({ ...config, pid: 0, state: "starting", updatedAt: Date.now() }, request.sessionId);
@@ -233,7 +235,7 @@ export class PiRuntime implements AgentRuntime {
       command: this.command,
       stderrLimit: this.stderrLimit,
       sessionFile,
-      coordinator:metadata.coordinator,readOnly:metadata.readOnly,provider:metadata.provider,model:metadata.model,configPath:metadata.configPath,requiredApprovalGate:metadata.requiredApprovalGate,approvalRoot:metadata.approvalRoot,
+      coordinator:metadata.coordinator,readOnly:metadata.readOnly,provider:metadata.provider,model:metadata.model,configPath:metadata.configPath,requiredApprovalGate:metadata.requiredApprovalGate,approvalRoot:metadata.approvalRoot,permissionSecret:policy.permissionSecret,
     };
     await this.spawnBroker(config);
     return this.connectFromMetadata({ ...config }, reference.sessionId, reference);

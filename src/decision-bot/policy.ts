@@ -122,7 +122,7 @@ export function candidateScopeHash(rule: BotRule): string { return digest({ cons
 function historicalSampleCount(db: Database, rule: BotRule): number {
   const rows = db.query("SELECT t.*,r.answer FROM decision_receipts r JOIN approval_targets t ON t.consumer_owner=r.consumer_owner AND t.approval_id=r.approval_id AND t.target_version=r.target_version WHERE r.actor='human'").all() as DbRow[];
   return new Set(rows.filter((row) => {
-    const target: ApprovalTarget = { consumerOwner: row.consumer_owner === "orchestrator" ? "orchestrator" : "extension", approvalId: String(row.approval_id), targetVersion: String(row.target_version), question: String(row.question), options: JSON.parse(String(row.options)) as string[], effect: String(row.effect), scope: JSON.parse(String(row.scope)) as Record<string, unknown>, evidence: JSON.parse(String(row.evidence)) as Record<string, unknown>, evidenceHash: String(row.evidence_hash), expiresAt: Number(row.expires_at), state: row.state === "consumed" ? "consumed" : "active" };
+    const target: ApprovalTarget = { consumerOwner: row.consumer_owner === "orchestrator" ? "orchestrator" : row.consumer_owner === "proactive" ? "proactive" : "extension", approvalId: String(row.approval_id), targetVersion: String(row.target_version), question: String(row.question), options: JSON.parse(String(row.options)) as string[], effect: String(row.effect), scope: JSON.parse(String(row.scope)) as Record<string, unknown>, evidence: JSON.parse(String(row.evidence)) as Record<string, unknown>, evidenceHash: String(row.evidence_hash), expiresAt: Number(row.expires_at), state: row.state === "consumed" ? "consumed" : "active" };
     return matchingRule({ config: { enabled: true, model: "candidate", timeout_ms: 60_000, max_output_bytes: 262_144, rules: [rule] }, hash: "candidate" }, target)?.answers.includes(String(row.answer));
   }).map((row) => `${String(row.consumer_owner)}:${String(row.approval_id)}:${String(row.target_version)}`)).size;
 }
@@ -169,7 +169,7 @@ export function enablePolicyRule(db: Database, policy: LoadedPolicy, id: string,
 
 export function proposeRuleFromAttention(db: Database, itemId: string, answer: string, actor: string, now = Date.now()): RuleProposalResult {
   if (!actor.trim()) return { ok: false, reason: "actor_required" }; const attention = getAttention(db, itemId); if (!attention) return { ok: false, reason: "attention_not_found" }; if (!attention.approval_id || !attention.consumer_owner) return { ok: false, reason: "attention_has_no_supported_target" };
-  if(attention.state!=="open"||attention.effect_state!=="not_started"||attention.decision_mode==="human_only")return {ok:false,reason:"attention_not_eligible"};
+  if(attention.consumer_owner==="proactive"||attention.state!=="open"||attention.effect_state!=="not_started"||attention.decision_mode==="human_only")return {ok:false,reason:"attention_not_eligible"};
   const target = db.query("SELECT * FROM approval_targets WHERE consumer_owner=? AND approval_id=?").get(attention.consumer_owner, attention.approval_id) as DbRow | null; if (!target || target.state !== "active") return { ok: false, reason: "approval_target_not_active" };
   if(Number(target.expires_at)<=now||target.decision_mode==="human_only"||target.work_id!==attention.work_id||Number(target.contract_revision)!==attention.contract_revision)return {ok:false,reason:"stale_or_human_only_target"};
   const work=db.query("SELECT revision FROM control_works WHERE work_id=?").get(attention.work_id) as {revision:number}|null;

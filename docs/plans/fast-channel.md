@@ -637,6 +637,10 @@ P0 使用当前兼容卡片格式，不升级 JSON 2.0。建议：
 - 下一步：等待工具返回 / 请查看下方决策卡 / 请查看结果消息
 ```
 
+**审批闸门终态（2026-10-09）**：运行时 turn 结算（`completed`）不等于被拦截的操作已执行。进度卡按 mailbox 目标事实（`gateOutcome`）判定：该 turn 的 action gate 为拒绝、取消或过期且无批准时，进度卡显示“已结束，审批未通过”，正文写明“对应操作没有执行”，不再显示“已完成”。同一 turn 有多个 gate 时优先级固定为 denied > cancelled > expired，与行顺序无关；无 gate 或 gate 已批准的 turn 仍显示“已完成”。
+
+审批决策卡：按钮可见文案为 `Approve once` / `Deny`（仅当选项恰为 approve/deny），按钮回调的机器 answer 仍为 `approve` / `deny`；活卡写明有效期（UTC+8）与“到期前未处理则不会执行，卡片将变为 Expired”；Expired / Denied / Cancelled 终态卡写明被拦截的操作没有执行。
+
 不要包含：
 
 
@@ -1202,3 +1206,25 @@ git diff --check
 * 开关默认关闭且可安全回滚；
 
 * 代码已在 devbox 提交，部署版本明确，未静默同步或覆盖本地用户改动。
+
+## Session permission grants (Always / Full access)
+
+Gate cards in a channel-owned session offer `Approve once`, `Deny`, `Always`, `Full access…`.
+
+**Mint path.** Grants are created only in `AdapterService.accept` (`src/adapters/grant-cards.ts`) from an owner-authenticated, card-bound callback, or the owner's `/fullaccess`. No HTTP route creates or activates a grant, so the agent cannot forge one. Tables `session_permission_grants`, `permission_grant_uses`, `session_permission_secrets` live in the mailbox DB (`ensureGrantSchema`, `CREATE IF NOT EXISTS`, no migration needed).
+
+**Caller authentication.** `POST /api/permission/check` requires a per-session secret (`session_permission_secrets`, minted by the daemon, compared constant-time). The daemon passes it via `RuntimePolicy.permissionSecret` to the broker, which writes a 0600 one-shot file named in `OVERLOAD_PERMISSION_SECRET_FILE`; the extension reads and unlinks it at load. It is never in argv, persisted metadata or a long-lived env value, and `Sec-Fetch-*` headers are not an authenticator. `/api/permission/effect` needs the use id plus the one-time use token (only its hash is stored). `checkPermission` re-validates everything server-side regardless of the extension: secret, live binding, sealed rules (`misconfigured`, `unresolvable write path` are never covered), cwd inside the session cwd, resolvable write target, known tool.
+
+**Binding and invalidation.** A grant (pending or active) carries `session_id`, `owner_id`, channel `instance_id` and the daemon lease `owner_token`; it is live only while that lease, the conversation's current `session_reference` session, owner and instance all still match (`grantIsLive`). It ends — and open uses settle to `unknown`, the secret is dropped — on: owner revoke, `/new`, daemon stop, a runtime event stream that ends normally or by error (`endRuntimeSession`), `finalizeLostRuntime` (lost/owner-lost/restart recovery), a changed lease token (daemon restart), and the 8h TTL (backstop only). Ended grants are never reactivated and a new session starts with none.
+
+**Always** covers the triggering rule plus the exact canonical resource: the canonical directory of the write target, or the exact bash command + cwd. It includes writes blocked by `allowed_write_roots` (`rule_class=boundary`) but never configured hard blocks, other rules, other resources, or sealed rules. At click time the resource is re-derived and must equal the `canonical_target` the runtime recorded in the gate evidence (full path, not just directory); a path re-pointed since the card was shown is `stale_decision`. The click also approves the pending call.
+
+**Full access** is two-phase: `Full access…` or `/fullaccess` creates a *pending* grant and a confirm card (10 min); only `confirm_full_access` by the same owner, while the grant is still live (and, if requested from a gate, that gate still active), activates it and releases every parked action gate of the session. `cancel_full_access` leaves the original gate pending. Full skips configured block/require gates (including the `allowed_write_roots` boundary and hard blocks) but not sealed/misconfigured/unresolvable rules, the owner/instance/session binding, or OS/sandbox permissions. A direct user-requested Full never bypasses owner identity checks.
+
+**Revocation.** An active grant has its own card with `撤销授权`; `/revoke` ends every grant of the conversation; grant cards are superseded when the binding is lost.
+
+**Receipts.** Each covered call writes one `permission_grant_uses` row per `(session, toolCallId)`. write/edit results become `succeeded|failed`; bash stays `unknown` (completion does not prove outcome); an open use becomes `unknown` when its grant ends.
+
+**Path pinning and residual TOCTOU.** For a grant hit the server returns the canonical target it authorized; the extension re-resolves the path, refuses if it moved, and rewrites `input.path` to that canonical target. For a normal approval the extension records the canonical target before the wait, compares after, and pins to it. This closes the logical gap but is **not race-proof**: the write/edit tools take a path and expose no no-follow/fd-relative open, so an ancestor symlink swapped between the last resolve and the tool's own `open()` can still redirect the write. Closing it needs a tool-side safe open or a sandbox that forbids symlink mutation; the window is reachable only by a process that can already modify those ancestors.
+
+**Deployment.** Ship extension, daemon and web server together (`scripts/install-extension.sh --install`, fresh runtime session). An old extension sends no secret and is refused grant use, falling back to normal approval; a new extension against an old server gets 404 and also falls back.

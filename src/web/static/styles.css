@@ -24,3 +24,26 @@ body{background:var(--bg);color:var(--fg)}header{background:var(--surface);borde
 .task-manifest-actions button{flex:0 0 auto;white-space:nowrap;width:auto}
 .task-detail .badge{white-space:nowrap}
 .manager-brief{grid-template-columns:repeat(4,minmax(0,1fr))}.manager-answer{white-space:pre-wrap;font-family:inherit;margin:8px 0}.manager-group h3{margin:18px 0 6px}
+
+/* Pulse native SPA workbench */
+.pulse-tabs{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:18px 0 12px}
+.pulse-spacer{flex:1}
+.pulse-row{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:12px;align-items:start}
+.pulse-row-main{min-width:0}
+.pulse-row .row-note,.pulse-row .actions{margin-left:0}
+.pulse-link-btn{display:inline-flex;align-items:center;padding:6px 12px;border:1px solid var(--accent);border-radius:7px;color:var(--accent);font-size:12px;text-decoration:none}
+.pulse-link-btn:hover{background:var(--accent-soft);text-decoration:none}
+.pulse-create-form{display:grid;grid-template-columns:minmax(180px,1.2fr) minmax(220px,2fr) auto auto auto;gap:10px;margin:12px 0 16px}
+.pulse-source-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}
+.pulse-source-card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:14px 16px}
+.pulse-source-head{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.pulse-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
+.pulse-presets{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.pulse-presets button{padding:3px 9px;font-size:12px}
+.pulse-checks-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.pulse-check{display:flex!important;flex-direction:row;align-items:center;gap:8px;margin:12px 0 4px!important}
+.pulse-role-grid{display:grid;gap:10px;margin-top:14px}
+.pulse-role-row{display:grid;grid-template-columns:90px minmax(0,1fr) 130px;gap:10px;align-items:center}
+.pulse-form-foot{display:flex;align-items:center;gap:14px;margin-top:16px}
+.pulse-drawer-block{border-top:1px solid var(--border);padding-top:10px;margin-top:10px}
+@media(max-width:850px){.pulse-create-form{grid-template-columns:1fr}.pulse-row{grid-template-columns:16px minmax(0,1fr)}.pulse-row .actions{grid-column:2}}

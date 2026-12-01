@@ -456,7 +456,7 @@ test("sends threaded text and decision cards without a second client confirmatio
  expect(fake.sent[1].options).toMatchObject({
   replyTo: "om_33333333333333333333333333333333",
  });
- expect(JSON.stringify(fake.sent[1].input)).not.toContain("confirm");
+expect(JSON.stringify(fake.sent[1].input)).not.toContain("confirm");
  const update = { ...decision, replaceMessageId: "card-1" };
  expect(await instance.send(update)).toEqual({
   state: "sent",
@@ -468,6 +468,35 @@ test("sends threaded text and decision cards without a second client confirmatio
    expect.objectContaining({ value: expect.objectContaining({ materialFingerprint: "delivered-material" }) }),
   ]) }),
  ]) });
+ await instance.stop();
+});
+
+test("a live approval card shows Approve once / Deny and its deadline; terminal outcomes say the action did not run", async () => {
+ const instance = channel();
+ await instance.start(async () => {});
+ const address = { instanceId: "feishu-main", tenantId: "tenant", chatId: "chat" };
+ const expiresAt = Date.UTC(2026, 9, 9, 6, 30, 0);
+ const open: ChannelMessage = {
+  deliveryId: "d",
+  address,
+  text: "gate",
+  decision: { itemId: "gate", revision: 1, materialFingerprint: "fp", title: "Allow write?", owner: "owner", options: ["approve", "deny"], state: "Awaiting decision", expiresAt },
+ };
+ await instance.send(open);
+ const card = fake.sent[0].input.card as { elements: { tag: string; content?: string; actions?: { text: { content: string }; value: { answer: string } }[] }[] };
+ const actions = card.elements.find((e) => e.tag === "action")!.actions!;
+ expect(actions.map((a) => [a.text.content, a.value.answer])).toEqual([["Approve once", "approve"], ["Deny", "deny"]]);
+ const text = card.elements[0].content!;
+ expect(text).toContain("2026-10-09 14:30:00 (UTC+8)");
+ expect(text).toContain("「Approve once」 或 「Deny」");
+ expect(text.split("\n")).toContain("Owner: owner");
+ for (const [state, explanation] of [["Expired", "审批已过期"], ["Denied", "已拒绝"], ["Cancelled", "审批已取消"]] as const) {
+  await instance.send({ ...open, replaceMessageId: "card-1", terminal: true, decision: { ...open.decision!, options: [], state } });
+  const terminal = JSON.stringify(fake.updates.at(-1)!.card);
+  expect(terminal).toContain(explanation);
+  expect(terminal).toContain("被拦截的操作没有执行");
+  expect(terminal).not.toContain('"tag":"action"');
+ }
  await instance.stop();
 });
 

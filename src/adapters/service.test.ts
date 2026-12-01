@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { openMailbox } from "../decision-bot/mailbox";
+import { getTarget, openMailbox, registerTarget } from "../decision-bot/mailbox";
 import { createWork, getAttention, getAttentionMaterial, projectAttentionMaterial, upsertAttention } from "../control/store";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { canonicalWriteTarget } from "../extension/overload";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AdapterService } from "./service";
@@ -1033,6 +1034,7 @@ test("current per-conversation policy reaches restore and rejection prevents sub
    configPath: "/tmp/strict-gate.json",
    requiredApprovalGate: true,
    approvalRoot: "/tmp/strict-root",
+   permissionSecret: expect.any(String),
   });
   expect(restoreCalls[0].reference.sessionId).toBe(reference.sessionId);
 
@@ -1071,7 +1073,7 @@ test("current per-conversation policy reaches restore and rejection prevents sub
   await resumed.flush();
 
   expect(restoreCalls).toHaveLength(2);
-  expect(restoreCalls[1].policy).toEqual(policies["chat-strict"]);
+  expect(restoreCalls[1].policy).toEqual({ ...policies["chat-strict"], permissionSecret: restoreCalls[0].policy.permissionSecret });
   expect(f.submitted).toHaveLength(2);
   const updatedTurnRows = f.db.query("SELECT sequence,state FROM conversation_turns WHERE conversation_id=? ORDER BY sequence").all(conv.id) as { sequence: number; state: string }[];
   expect(updatedTurnRows).toEqual([
@@ -1083,4 +1085,153 @@ test("current per-conversation policy reaches restore and rejection prevents sub
  } finally {
   await f.close();
  }
+});
+
+// Session permission grants: Always / Full access are minted only from an owner callback on a delivered card.
+async function gateCard(f: ReturnType<typeof harness>, call: string, input: { path: string; rule?: string; ruleClass?: string }) {
+ const conversation = f.db.query("SELECT id,session_reference FROM conversations").get() as { id: string; session_reference: string };
+ const reference = JSON.parse(conversation.session_reference) as SessionReference;
+ const turnId = f.submitted[0];
+ const target = registerTarget(f.db, {
+  consumerOwner: "extension", approvalId: `gate#${call}`, requestUid: `st#w#${call}`, question: `Allow write ${input.path}?`,
+  options: ["approve", "deny", "always", "full_access"], effect: "gated_tool", decisionMode: "human_only", toolCallId: call,
+  scope: { gate: "action", rule: input.rule ?? "outside allowed_write_roots", rule_class: input.ruleClass ?? "boundary", cwd: f.root },
+  evidence: { tool: "write", path: input.path, canonical_target: canonicalWriteTarget(input.path, f.root), cwd: f.root, rule: input.rule ?? "outside allowed_write_roots", toolCallId: call, session_id: reference.sessionId, turn_id: turnId },
+  expiresAt: Date.now() + 600_000,
+ });
+ f.db.run("INSERT INTO approval_channel_bindings VALUES('extension',?,?,?,?,?,'active',?)", [target.approvalId, target.targetVersion, reference.sessionId, turnId, call, Date.now()]);
+ await f.service.tick();
+ const card = [...f.sent].reverse().find((m) => m.decision?.itemId === target.approvalId);
+ if (!card?.decision) throw new Error("missing gate card");
+ const messageId = (f.db.query("SELECT message_id FROM channel_card_bindings WHERE item_id=?").get(target.approvalId) as { message_id: string }).message_id;
+ return { target, card: card.decision, messageId, reference };
+}
+const click = (f: ReturnType<typeof harness>, id: string, c: { card: { itemId: string; revision: number; materialFingerprint?: string }; messageId: string }, answer: string, userId = "owner") =>
+ f.service.accept({ ...f.event(id), identity: { instanceId: "channel-one", tenantId: "tenant", userId }, messageId: c.messageId, kind: "decision", itemId: c.card.itemId, revision: c.card.revision, materialFingerprint: c.card.materialFingerprint, answer });
+const startGateSession = async (f: ReturnType<typeof harness>) => { await f.service.start(); await f.service.accept(f.event("one")); await f.service.tick(); };
+
+test("Always from a boundary-write card approves this call, grants the canonical directory, and a revoke card is offered", async () => {
+ const f = harness();
+ try {
+  await startGateSession(f);
+  const dir = join(f.root, "outside"); mkdirSync(dir);
+  const gate = await gateCard(f, "call-1", { path: join(dir, "a.txt") });
+  expect(gate.card.options).toEqual(["approve", "deny", "always", "full_access"]);
+  await click(f, "always", gate, "always");
+  const grant = f.db.query("SELECT * FROM session_permission_grants").get() as { kind: string; state: string; scope: string; owner_id: string; rule: string };
+  expect(grant).toMatchObject({ kind: "always", state: "active", owner_id: "operator", rule: "outside allowed_write_roots" });
+  expect(JSON.parse(grant.scope)).toEqual({ tool: "fs_write", root: realpathSync(dir) });
+  // The original wait is released as a normal one-time approval.
+  expect(f.db.query("SELECT answer FROM answers WHERE approval_id='gate#call-1'").get()).toEqual({ answer: "approve" });
+  await f.service.tick();
+  const revoke = [...f.sent].reverse().find((m) => m.decision?.options.includes("revoke"));
+  expect(revoke?.decision?.state).toBe("Active（已授权）");
+ } finally { await f.close(); }
+});
+
+test("Full access is two-phase: confirm releases the parked gate, revoke ends it, /fullaccess and /revoke work without a gate", async () => {
+ const f = harness();
+ try {
+  await startGateSession(f);
+  const gate = await gateCard(f, "call-2", { path: join(f.root, "x.txt"), rule: "git push", ruleClass: "require" });
+  await click(f, "fa", gate, "full_access");
+  const grant = f.db.query("SELECT grant_id,state,item_id FROM session_permission_grants").get() as { grant_id: string; state: string; item_id: string };
+  expect(grant.state).toBe("pending");
+  expect(f.db.query("SELECT answer FROM answers WHERE approval_id='gate#call-2'").get()).toBeNull(); // phase one answers nothing
+  await f.service.tick();
+  const confirm = [...f.sent].reverse().find((m) => m.decision?.itemId === grant.item_id)!;
+  expect(confirm.decision!.options).toEqual(["confirm_full_access", "cancel_full_access"]);
+  const confirmRef = { card: confirm.decision!, messageId: (f.db.query("SELECT message_id FROM channel_card_bindings WHERE item_id=?").get(grant.item_id) as { message_id: string }).message_id };
+  // Another identity cannot confirm.
+  await expect(click(f, "bad", confirmRef, "confirm_full_access", "stranger")).rejects.toThrow();
+  await click(f, "ok", confirmRef, "confirm_full_access");
+  expect(f.db.query("SELECT state FROM session_permission_grants").get()).toEqual({ state: "active" });
+  expect(f.db.query("SELECT answer FROM answers WHERE approval_id='gate#call-2'").get()).toEqual({ answer: "approve" });
+  await f.service.tick();
+  const active = [...f.sent].reverse().find((m) => m.decision?.itemId === grant.item_id)!;
+  expect(active.decision!.options).toEqual(["revoke"]);
+  const activeRef = { card: active.decision!, messageId: confirmRef.messageId };
+  await click(f, "rv", activeRef, "revoke");
+  expect(f.db.query("SELECT state,ended_by FROM session_permission_grants").get()).toEqual({ state: "revoked", ended_by: "operator" });
+
+  // /fullaccess opens the same confirm phase without a gate; nothing is active until the owner confirms.
+  await f.service.accept({ ...f.event("fa2"), text: "/fullaccess" });
+  expect(f.db.query("SELECT state FROM session_permission_grants WHERE state='pending'").all()).toHaveLength(1);
+  await f.service.accept({ ...f.event("rv2"), text: "/revoke" });
+  expect(f.db.query("SELECT COUNT(*) n FROM session_permission_grants WHERE state IN ('pending','active')").get()).toEqual({ n: 0 });
+ } finally { await f.close(); }
+});
+
+test("cancelling Full access never denies or answers the originating gate", async () => {
+ const f = harness();
+ try {
+  await startGateSession(f);
+  const gate = await gateCard(f, "call-3", { path: join(f.root, "y.txt"), rule: "git push", ruleClass: "require" });
+  await click(f, "fa", gate, "full_access");
+  const grant = f.db.query("SELECT item_id FROM session_permission_grants").get() as { item_id: string };
+  await f.service.tick();
+  const card = [...f.sent].reverse().find((m) => m.decision?.itemId === grant.item_id)!;
+  const ref = { card: card.decision!, messageId: (f.db.query("SELECT message_id FROM channel_card_bindings WHERE item_id=?").get(grant.item_id) as { message_id: string }).message_id };
+  await click(f, "cancel", ref, "cancel_full_access");
+  expect(f.db.query("SELECT state FROM session_permission_grants").get()).toEqual({ state: "cancelled" });
+  expect(f.db.query("SELECT COUNT(*) n FROM answers").get()).toEqual({ n: 0 });
+  expect(getTarget(f.db, "extension", "gate#call-3")?.state).toBe("active");
+ } finally { await f.close(); }
+});
+
+test("stopping the daemon ends its grants so a restarted incarnation never inherits them", async () => {
+ const f = harness();
+ try {
+  await startGateSession(f);
+  const gate = await gateCard(f, "call-4", { path: join(f.root, "z.txt"), rule: "git push", ruleClass: "require" });
+  await click(f, "always", gate, "always");
+  await f.service.stop();
+  expect(f.db.query("SELECT state,end_reason FROM session_permission_grants").get()).toEqual({ state: "ended", end_reason: "daemon_stopped" });
+ } finally { await f.close(); }
+});
+
+test("an ended runtime event stream retires its grant and credential without daemon stop", async () => {
+ const f = harness();
+ const closeStream = Promise.withResolvers<void>();
+ const streamEnded = Promise.withResolvers<void>();
+ const originalStart = f.runtime.start.bind(f.runtime);
+ f.runtime.start = async request => {
+  const handle = await originalStart(request);
+  handle.events = {
+   async *[Symbol.asyncIterator]() {
+    await closeStream.promise;
+    try { return; } finally { streamEnded.resolve(); }
+   },
+  };
+  return handle;
+ };
+ try {
+  await startGateSession(f);
+  const gate = await gateCard(f, "stream-end", { path: join(f.root, "a.txt") });
+  await click(f, "always", gate, "always");
+  const sessionId = gate.reference.sessionId;
+  expect(f.db.query("SELECT state FROM session_permission_grants").get()).toEqual({ state: "active" });
+  closeStream.resolve();
+  await streamEnded.promise;
+  await Promise.resolve();
+  expect(f.db.query("SELECT state,end_reason FROM session_permission_grants").get()).toEqual({ state: "ended", end_reason: "event_stream_ended" });
+  expect(f.db.query("SELECT 1 FROM session_permission_secrets WHERE session_id=?").get(sessionId)).toBeNull();
+  expect(f.db.query("SELECT 1 FROM runtime_ownership WHERE session_id=?").get(sessionId)).toBeNull();
+ } finally { closeStream.resolve(); await f.close(); }
+});
+
+test("Always rejects a write symlink retargeted to another file in the same granted directory", async () => {
+ const f = harness();
+ try {
+  await startGateSession(f);
+  const targetA = join(f.root, "first.txt"), targetB = join(f.root, "second.txt"), path = join(f.root, "alias.txt");
+  writeFileSync(targetA, "first"); writeFileSync(targetB, "second");
+  symlinkSync(targetA, path);
+  const gate = await gateCard(f, "retarget", { path });
+  unlinkSync(path);
+  symlinkSync(targetB, path);
+  await expect(click(f, "always-retarget", gate, "always")).rejects.toThrow("stale_decision");
+  expect(f.db.query("SELECT COUNT(*) n FROM session_permission_grants").get()).toEqual({ n: 0 });
+  expect(getTarget(f.db, "extension", "gate#retarget")?.state).toBe("active");
+ } finally { await f.close(); }
 });

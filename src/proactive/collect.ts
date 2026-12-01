@@ -3,6 +3,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, s
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import type { ProactiveStore } from "./store";
+import type { ProactiveConfig } from "./types";
 
 export interface SignalItem {
   id: string;
@@ -666,6 +667,36 @@ export function collectInvestSignals(options?: {
       }
     }
 
+    const signalsEventsPath = join(baseDir, "signals-events.jsonl");
+    if (existsSync(signalsEventsPath)) {
+      const maxAgeMs = Math.max(windowHours, 24) * 3600_000;
+      const lines = readFileSync(signalsEventsPath, "utf8").split("\n").filter(Boolean).slice(-50).reverse();
+      const seenEventIds = new Set<string>();
+      for (const line of lines) {
+        try {
+          const ev = JSON.parse(line) as Record<string, unknown>;
+          const evId = clip(ev.event_id ?? "", 64);
+          if (!evId || seenEventIds.has(evId)) continue;
+          const tsRaw = String(ev.triggered_at ?? "");
+          const tsMs = Date.parse(tsRaw);
+          if (Number.isFinite(tsMs) && now - tsMs > maxAgeMs) continue;
+          seenEventIds.add(evId);
+          const dir = clip(ev.direction ?? "WATCH", 12).toUpperCase();
+          const daysRem = typeof ev.days_remaining === "number" ? ev.days_remaining : null;
+          const isUrgent = dir === "BUY" || dir === "SELL" || (daysRem !== null && daysRem <= 1);
+          items.unshift({
+            id: `invest-signal:${evId}`,
+            source: "invest",
+            title: clip(ev.title ?? `投研信号 [${dir}]`, 90),
+            summary: clip(`${ev.fact ?? ""}（仅研究提醒，不构成自动下单）`, 220),
+            occurredAt: tsRaw || undefined,
+            urgent: isUrgent,
+          });
+          if (seenEventIds.size >= 8) break;
+        } catch {}
+      }
+    }
+
     return { summary: { source: "invest", ok: true, count: items.length }, items };
   } catch (err) {
     return { summary: { source: "invest", ok: false, count: 0, error: clip(err, 160) }, items: [] };
@@ -707,21 +738,59 @@ export function ingestSignalsToStore(signals: CollectedSignals, store: Proactive
   return { inserted, sourcesRecorded };
 }
 
-export async function collectHighSignal(windowHours = 24, options?: { store?: ProactiveStore; localInboxDir?: string }): Promise<CollectedSignals> {
-  const now = new Date();
-  const overloadRes = collectOverloadLedger();
-  const investRes = collectInvestSignals({ windowHours });
-  const localInboxRes = collectLocalInbox(options?.localInboxDir);
-  const externalResults = await Promise.all([
-    collectCalendar(now),
-    collectMessages(now, windowHours),
-    collectMail(now, windowHours),
-    collectTasks(),
-    collectDocuments(now, windowHours),
-    collectGithub(),
-    collectGitRepos(),
-  ]);
-  const results = [overloadRes, investRes, localInboxRes, ...externalResults];
+export interface CollectHighSignalOptions {
+  store?: ProactiveStore;
+  localInboxDir?: string;
+  ledgerPath?: string;
+  investBaseDir?: string;
+  investDbPath?: string;
+  includeOverloadContext?: boolean;
+  sources?: Partial<ProactiveConfig["sources"]>;
+  now?: Date;
+}
+
+export function filterExternalUrgentSignals(
+  items: SignalItem[],
+  notifiedIds: Record<string, string> = {},
+): SignalItem[] {
+  return items.filter(it => it.urgent && it.source !== "overload" && !notifiedIds[it.id]);
+}
+
+export async function collectHighSignal(
+  windowHours = 24,
+  options?: CollectHighSignalOptions,
+): Promise<CollectedSignals> {
+  const now = options?.now ?? new Date();
+  const src = options?.sources;
+  const includeOverload = options?.includeOverloadContext ?? false;
+  const syncResults: Array<{ summary: SourceSummary; items: SignalItem[] }> = [];
+
+  if (includeOverload) {
+    syncResults.push(collectOverloadLedger({ dbPath: options?.ledgerPath, now: now.getTime() }));
+  }
+  syncResults.push(
+    collectInvestSignals({
+      baseDir: options?.investBaseDir,
+      dbPath: options?.investDbPath,
+      now: now.getTime(),
+      windowHours,
+    }),
+  );
+  const inboxDir = options?.localInboxDir ?? src?.localInbox;
+  syncResults.push(collectLocalInbox(inboxDir));
+
+  const asyncTasks: Array<Promise<{ summary: SourceSummary; items: SignalItem[] }>> = [];
+  if (src?.calendar !== false) asyncTasks.push(collectCalendar(now));
+  if (src?.messages !== false) asyncTasks.push(collectMessages(now, windowHours));
+  if (src?.mail !== false) asyncTasks.push(collectMail(now, windowHours));
+  if (src?.tasks !== false) asyncTasks.push(collectTasks());
+  if (src?.documents !== false) asyncTasks.push(collectDocuments(now, windowHours));
+  if (src?.github !== false) asyncTasks.push(collectGithub());
+  const repos = src?.repositories ?? DEFAULT_REPOS;
+  if (repos.length > 0) asyncTasks.push(collectGitRepos(repos));
+
+  const externalResults = await Promise.all(asyncTasks);
+  const results = [...syncResults, ...externalResults];
   const collected: CollectedSignals = {
     collectedAt: now.toISOString(),
     windowHours,

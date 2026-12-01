@@ -152,4 +152,27 @@ describe("portable launchd installer", () => {
     expect(failed.exitCode).toBe(1);
     expect(bootstrappedNames(root)).toEqual(["ingest", "maintenance", "pull", "web"]);
   });
+
+  test("installs pulse with --with-pulse, injects OVERLOAD_ACTOR, and retires legacy watch/brief plists", async () => {
+    const { root, project, agents } = fixture();
+    writeFileSync(join(agents, "app.overload.watch.plist"), "retired watch");
+    writeFileSync(join(agents, "app.overload.brief.plist"), "retired brief");
+
+    const installed = await run(root, ["--install", "--with-pulse", "--actor", "pulse-operator", "--project-dir", project]);
+    expect(installed).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(bootstrappedNames(root)).toEqual(["ingest", "maintenance", "pull", "web", "pulse"]);
+
+    expect(existsSync(join(agents, "app.overload.watch.plist"))).toBe(false);
+    expect(existsSync(join(agents, "app.overload.brief.plist"))).toBe(false);
+
+    const pulsePlist = readFileSync(join(agents, "app.overload.pulse.plist"), "utf8");
+    expect(pulsePlist).toContain(`${project}/src/proactive/cli.ts`);
+    expect(pulsePlist).toContain("<string>pulse</string>");
+    expect(pulsePlist).toContain("<key>StartInterval</key><integer>900</integer>");
+    expect(pulsePlist).toContain("<key>OVERLOAD_ACTOR</key><string>pulse-operator</string>");
+
+    const removed = await run(root, ["--uninstall", "--project-dir", project]);
+    expect(removed).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(existsSync(join(agents, "app.overload.pulse.plist"))).toBe(false);
+  });
 });

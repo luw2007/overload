@@ -119,11 +119,16 @@ export async function scanCmux(db: Database, path: string, reducerBatchSize = 50
             event.writerId, event.kind, JSON.stringify(event.detail), `${path}:${event.byteStart}`);
         if (Number(result.changes) === 0) continue;
         inserted++;
+        // A rotated/partial workstream may begin with a question, not sessionStart.
+        // Preserve its observed metadata, but only a real start creates an incarnation
+        // or supplies created_at; a pending question is not liveness evidence.
+        db.query(`INSERT INTO sessions(stable_id, host, runtime, session, origin, cwd, created_at, first_seen_at)
+          VALUES (?, 'local', 'cmux', ?, 'unknown', ?, ?, ?)
+          ON CONFLICT(stable_id) DO UPDATE SET cwd=COALESCE(excluded.cwd, sessions.cwd),
+            created_at=COALESCE(sessions.created_at, excluded.created_at),
+            first_seen_at=MIN(COALESCE(sessions.first_seen_at, excluded.first_seen_at), excluded.first_seen_at)`)
+          .run(stableId, event.session, stringValue(event.detail.cwd), event.kind === "session_started" ? event.at : null, event.at);
         if (event.kind === "session_started") {
-          db.query(`INSERT INTO sessions(stable_id, host, runtime, session, origin, cwd, created_at, first_seen_at)
-            VALUES (?, 'local', 'cmux', ?, 'unknown', ?, ?, ?)
-            ON CONFLICT(stable_id) DO UPDATE SET cwd=COALESCE(excluded.cwd, sessions.cwd)`)
-            .run(stableId, event.session, stringValue(event.detail.cwd), event.at, event.at);
           db.query(`INSERT INTO session_incarnations(stable_id, writer_id, liveness_domain, started_at, last_seen_at)
             VALUES (?, ?, 'lifecycle', ?, ?)
             ON CONFLICT(stable_id, writer_id) DO UPDATE SET last_seen_at=MAX(last_seen_at, excluded.last_seen_at)`)
@@ -157,7 +162,7 @@ function translate(line: string, byteStart: number): JournalEvent | null {
   if (ACTION_KINDS.has(kind)) {
     const requestId = stringValue(body.requestId) ?? `${session}#${byteStart}`;
     const detail: Record<string, unknown> = {
-      request_id: requestId, request_kind: kind,
+      request_id: requestId, request_kind: kind, cwd: stringValue(value.cwd),
       tool_name: stringValue(body.toolName) ?? (kind === "question" ? "AskUserQuestion" : kind === "exitPlan" ? "ExitPlanMode" : undefined),
       summary: summaryFor(kind, body, value),
     };
@@ -167,8 +172,8 @@ function translate(line: string, byteStart: number): JournalEvent | null {
     return null;
   }
   if (kind === "sessionStart") return { at, session, writerId, kind: "session_started", detail: { cwd: stringValue(value.cwd) }, byteStart };
-  if (kind === "sessionEnd") return { at, session, writerId, kind: "session_ended", detail: {}, byteStart };
-  if (kind === "stop") return { at, session, writerId, kind: "settled", detail: {}, byteStart };
+  if (kind === "sessionEnd") return { at, session, writerId, kind: "session_ended", detail: { cwd: stringValue(value.cwd) }, byteStart };
+  if (kind === "stop") return { at, session, writerId, kind: "settled", detail: { cwd: stringValue(value.cwd) }, byteStart };
   return null;
 }
 

@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { openMailbox } from "../decision-bot/mailbox";
+import { closeTarget, consumeDecisionResult, openMailbox, registerTarget, writeHumanAnswer } from "../decision-bot/mailbox";
 import { AdapterService } from "./service";
 import { getProgress } from "./progress";
 import type {
@@ -84,6 +85,102 @@ function harness(opts: { silent?: (id: string) => boolean } = {}) {
   row: (id: string) => getProgress(db, id)!,
  };
 }
+
+// Non-E2E mailbox fixture: no Feishu, model, callback or approval API is invoked.
+function bindActionGate(h: { db: Database }, turnId: string, id: string, expiresAt = T0 + 60_000) {
+ const target = registerTarget(h.db, {
+  consumerOwner: "extension", approvalId: id, question: "Run the action?",
+  options: ["approve", "deny"], effect: "tool", scope: { gate: "action" }, evidence: {}, expiresAt,
+ });
+ h.db.run("INSERT INTO approval_channel_bindings VALUES('extension',?,?,?,?,?,'active',?)", [
+  id, target.targetVersion, "s-" + turnId, turnId, "tool-" + id, T0,
+ ]);
+ return target;
+}
+
+test("AdapterService progress projects unexecuted expired, denied and cancelled action gates", async () => {
+ for (const outcome of ["expired", "denied", "cancelled"] as const) {
+  const h = harness();
+  h.turn("t1");
+  const target = bindActionGate(h, "t1", "gate", outcome === "expired" ? T0 + 15_000 : T0 + 60_000);
+  h.at(10_000);
+  await h.tick();
+  expect(h.creates.at(-1)?.title).toBe("正在处理");
+  if (outcome === "denied") {
+   expect(writeHumanAnswer(h.db, "extension", "gate", "deny", "fixture", T0 + 11_000, target.targetVersion)).toEqual({ ok: true });
+   expect(consumeDecisionResult(h.db, {
+    consumerOwner: "extension", approvalId: "gate", targetVersion: target.targetVersion,
+    policyHash: "fixture", now: T0 + 12_000, liveValid: () => true, policyValid: () => false,
+   }).ok).toBe(true);
+  } else if (outcome === "cancelled") closeTarget(h.db, "extension", "gate", "cancelled");
+  h.finish("t1");
+  h.at(20_000);
+  await h.tick();
+  expect(h.patches.at(-1)?.message.title).toBe("已结束，审批未通过");
+  expect(JSON.parse(h.row("t1").desired_view_json!).terminal).toBe(true);
+  expect(h.patches.at(-1)?.message.text).toContain("对应操作没有执行");
+  expect(h.row("t1").sent_version).toBe(h.row("t1").desired_version);
+  h.db.close();
+ }
+});
+
+test("AdapterService progress keeps approved and ordinary completions, but any failed gate wins over approval", async () => {
+ for (const gates of [[], ["approve"], ["approve", "expired"], ["expired", "approve"]] as const) {
+  const h = harness();
+  h.turn("t1");
+  const targets = gates.map((kind, index) => ({ kind, target: bindActionGate(h, "t1", `gate-${index}`, kind === "expired" ? T0 + 15_000 : T0 + 60_000) }));
+  h.at(10_000);
+  await h.tick();
+  for (const { kind, target } of targets) if (kind === "approve") {
+   expect(writeHumanAnswer(h.db, "extension", target.approvalId, "approve", "fixture", T0 + 11_000, target.targetVersion)).toEqual({ ok: true });
+   expect(consumeDecisionResult(h.db, {
+    consumerOwner: "extension", approvalId: target.approvalId, targetVersion: target.targetVersion,
+    policyHash: "fixture", now: T0 + 12_000, liveValid: () => true, policyValid: () => false,
+   }).ok).toBe(true);
+  }
+  h.finish("t1");
+  h.at(20_000);
+  await h.tick();
+  const expected = gates.includes("expired") ? "已结束，审批未通过" : "已完成";
+  expect(h.patches.at(-1)?.message.title).toBe(expected);
+  expect(h.row("t1").sent_version).toBe(h.row("t1").desired_version);
+  h.db.close();
+ }
+});
+
+test("AdapterService progress applies denied > cancelled > expired independent of gate order", async () => {
+ for (const [order, expected] of [
+  [["denied", "expired"], "审批已被拒绝"],
+  [["expired", "denied"], "审批已被拒绝"],
+  [["cancelled", "expired"], "审批已取消"],
+  [["expired", "cancelled"], "审批已取消"],
+  [["cancelled", "denied"], "审批已被拒绝"],
+  [["denied", "cancelled"], "审批已被拒绝"],
+ ] as const) {
+  const h = harness();
+  h.turn("t1");
+  const targets = order.map((kind, index) => ({ kind, target: bindActionGate(h, "t1", `gate-${index}`, kind === "expired" ? T0 + 15_000 : T0 + 60_000) }));
+  h.at(10_000);
+  await h.tick();
+  for (const { kind, target } of targets) {
+   if (kind === "cancelled") closeTarget(h.db, "extension", target.approvalId, "cancelled");
+   else if (kind === "denied") {
+    expect(writeHumanAnswer(h.db, "extension", target.approvalId, "deny", "fixture", T0 + 11_000, target.targetVersion)).toEqual({ ok: true });
+    expect(consumeDecisionResult(h.db, {
+     consumerOwner: "extension", approvalId: target.approvalId, targetVersion: target.targetVersion,
+     policyHash: "fixture", now: T0 + 12_000, liveValid: () => true, policyValid: () => false,
+    }).ok).toBe(true);
+   }
+  }
+  h.finish("t1");
+  h.at(20_000);
+  await h.tick();
+  expect(h.patches.at(-1)?.message.title).toBe("已结束，审批未通过");
+  expect(h.patches.at(-1)?.message.text).toContain(expected);
+  expect(h.patches.at(-1)?.message.text).toContain("对应操作没有执行");
+  h.db.close();
+ }
+});
 
 test("one card for a whole turn; intermediate activity collapses into the latest snapshot", async () => {
  const h = harness();

@@ -2,9 +2,10 @@
 import { Database } from "bun:sqlite";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openAnswersDb, defaultAnswersPath } from "../orchestrator/approval";
+import { checkPermission, reconcileGrants, reportUseEffect } from "../decision-bot/permission-grants";
 import { cancelTarget, closeTarget, consumeConflictBody, consumeDecisionResult, expireActiveTargets, reconcileExtensionGateClosures,
   getTarget, isConsumeConflict, observeAndProjectReceiptEffect, reconcileEffectEvents, registerTarget, writeHumanAnswer, setBotDisabled } from "../decision-bot/mailbox";
 import type { ConsumerOwner } from "../decision-bot/mailbox";
@@ -19,6 +20,10 @@ import type { LaunchLeases } from "../shared/launch-lease";
 import { mgmtRoute } from "./mgmt-routes";
 import { contextRoute } from "./context-routes";
 import { conversationRoute } from "./conversation-routes";
+import { proactiveRoute } from "./proactive-routes";
+import { reconcileProactiveOutbox } from "../proactive/outbox-bridge";
+import { ProactiveStore } from "../proactive/store";
+import { loadProactiveConfig } from "../proactive/types";
 import { managerRoute, type ManagerRouteDeps } from "../manager/routes";
 import { recordAcceptance } from "../manage/manifest";
 import { acknowledgeHandoff, createHandoffRequest, expireStaleHandoffs, listHandoffReturns, listHandoffs, listPendingHandoffs, markHandoffRead, recordHandoffConclusion } from "../control/handoff";
@@ -650,6 +655,8 @@ export function startWebServer(options: { ledgerPath?: string; controlPath?: str
         if (manager) return manager;
         const handoff = await handoffRoute(request, url, controlPath);
         if (handoff) return handoff;
+        const proactive = await proactiveRoute(request, url, { controlPath, actor });
+        if (proactive) return proactive;
         if (request.method === "GET" && url.pathname === "/api/summary") return json(withReadonlyDb(ledgerPath, (db) => {
           const health = queryHealth(db);
           const control = openControl(controlPath);
@@ -1020,12 +1027,16 @@ export function startWebServer(options: { ledgerPath?: string; controlPath?: str
           if (!approvalId || typeof body.answer !== "string") return json({ error: "missing answer" }, { status: 400 });
           const mailbox = openAnswersDb(controlPath);
           try {
-            return mailbox.transaction(() => {
-              const owner = body.consumer_owner === "extension" ? "extension" : "orchestrator";
+            const owner: ConsumerOwner = body.consumer_owner === "extension"
+              ? "extension"
+              : body.consumer_owner === "proactive"
+                ? "proactive"
+                : "orchestrator";
+            const txOutcome = mailbox.transaction(() => {
               const linked = mailbox.query("SELECT item_id FROM control_attention WHERE approval_id=? AND consumer_owner=?").all(approvalId, owner) as Array<{ item_id: string }>;
               let answerActor = "ui", targetVersion: string | undefined;
               if (linked.length) {
-                if (!actor?.trim()) return json({ error: "not_implemented", message: "decision action requires server-side actor identity" }, { status: 501 });
+                if (!actor?.trim()) return { response: json({ error: "not_implemented", message: "decision action requires server-side actor identity" }, { status: 501 }) };
                 if (linked.length !== 1) throw new ControlError("blocked", "approval target has ambiguous attention bindings");
                 const item = getAttention(mailbox, linked[0]!.item_id)!;
                 answerActor = actor.trim();
@@ -1033,7 +1044,7 @@ export function startWebServer(options: { ledgerPath?: string; controlPath?: str
                 if (item.owner !== answerActor || (work?.contract?.decision_owner && work.contract.decision_owner !== answerActor)) throw new ControlError("blocked", "permission_denied: actor is not the decision owner");
                 const revision = expectedRevision(body.attention_revision ?? body.expected_revision);
                 const material = getAttentionMaterial(mailbox, item.item_id);
-                if ((body.item_id !== undefined && body.item_id !== item.item_id) || item.revision !== revision || !material || material.fingerprint !== body.material_fingerprint) return json(staleAttentionBody(item, revision), { status: 409 });
+                if ((body.item_id !== undefined && body.item_id !== item.item_id) || item.revision !== revision || !material || material.fingerprint !== body.material_fingerprint) return { response: json(staleAttentionBody(item, revision), { status: 409 }) };
                 if (item.state !== "open" || item.effect_state !== "not_started") throw new ControlError("blocked", "attention decision is not open");
                 if (item.expires_at !== null && item.expires_at <= Date.now()) throw new ControlError("blocked", "attention decision has expired");
                 if (!work || work.state !== "active" || work.revision !== item.contract_revision) throw new ControlError("blocked", "attention work or contract is no longer active");
@@ -1043,13 +1054,25 @@ export function startWebServer(options: { ledgerPath?: string; controlPath?: str
                 if (!targetVersion) throw new ControlError("blocked", "approval target binding must be refreshed in the original session before answering");
                 if (!target || (target.workId !== undefined && target.workId !== item.work_id)
                   || (target.contractRevision !== undefined && target.contractRevision !== work.revision)
-                  || target.targetVersion !== targetVersion) return json(staleAttentionBody(item, revision), { status: 409 });
+                  || target.targetVersion !== targetVersion) return { response: json(staleAttentionBody(item, revision), { status: 409 }) };
               } else if (approvalId.startsWith("runtime:")) {
-                return json({ error: "stale_decision" }, { status: 409 });
+                return { response: json({ error: "stale_decision" }, { status: 409 }) };
               }
               const result = writeHumanAnswer(mailbox, owner, approvalId, body.answer as string, answerActor, Date.now(), targetVersion);
-              return result.ok ? json({ ok: true }) : json({ error: result.reason }, { status: result.reason === "already_consumed" || result.reason === "target_version_mismatch" ? 409 : 400 });
+              if (!result.ok) {
+                return { response: json({ error: result.reason }, { status: result.reason === "already_consumed" || result.reason === "target_version_mismatch" ? 409 : 400 }) };
+              }
+              return { ok: true as const };
             }).immediate();
+            if ("response" in txOutcome) return txOutcome.response;
+            if (owner === "proactive") {
+              const pConfig = loadProactiveConfig(undefined, { controlPath, actor });
+              const pStore = new ProactiveStore(pConfig.stateDir, { db: mailbox, controlPath });
+              await reconcileProactiveOutbox(pConfig, pStore);
+              const updatedItem = getAttention(mailbox, `proactive:${approvalId}`);
+              return json({ ok: true, ...(updatedItem ? { state: updatedItem.state, effect_state: updatedItem.effect_state, effect_detail: updatedItem.effect_detail } : {}) });
+            }
+            return json({ ok: true });
           } catch (error) { return controlError(error); }
           finally { mailbox.close(); }
         }
@@ -1068,6 +1091,27 @@ export function startWebServer(options: { ledgerPath?: string; controlPath?: str
           // A lost race is a conflict carrying current state (§4.5), not "the answer is not written yet".
           if(isConsumeConflict(r.reason))return json(consumeConflictBody(mailbox,"extension",id,body.target_version,r.reason),{status:409});
           return json({error:"not ready",reason:r.reason},{status:404});}finally{mailbox.close();}}
+        if (request.method === "POST" && (url.pathname === "/api/permission/check" || url.pathname === "/api/permission/effect")) {
+          if (!request.headers.get("sec-fetch-site") && !request.headers.get("sec-fetch-mode")) return json({ error: "forbidden" }, { status: 403 });
+          let body: Record<string, unknown>;
+          try { body = await bodyObject(request); } catch { return json({ error: "invalid JSON" }, { status: 400 }); }
+          const text = (key: string) => (typeof body[key] === "string" && body[key] ? (body[key] as string) : undefined);
+          const mailbox = openAnswersDb(controlPath);
+          try {
+            if (url.pathname === "/api/permission/effect") {
+              const state = body.state;
+              const useId = text("use_id"), token = text("token");
+              if (!useId || !token || (state !== "succeeded" && state !== "failed" && state !== "unknown")) return json({ error: "invalid effect" }, { status: 400 });
+              const evidence = body.evidence && typeof body.evidence === "object" && !Array.isArray(body.evidence) ? (body.evidence as Record<string, unknown>) : {};
+              return json({ observed: reportUseEffect(mailbox, { useId, token, state, evidence }) });
+            }
+            const secret = text("secret"), sessionId = text("session_id"), toolCallId = text("tool_call_id"), tool = text("tool"), cwd = text("cwd"), rule = text("rule");
+            const ruleClass = body.rule_class;
+            if (!secret || !sessionId || !toolCallId || !tool || !cwd || !rule || !isAbsolute(cwd) || (ruleClass !== "require" && ruleClass !== "boundary" && ruleClass !== "block")) return json({ error: "invalid check" }, { status: 400 });
+            reconcileGrants(mailbox);
+            return json(checkPermission(mailbox, { secret, sessionId, toolCallId, tool, cwd, rule, ruleClass, path: text("path"), command: text("command") }));
+          } finally { mailbox.close(); }
+        }
         if(request.method=== "POST" &&
           url.pathname === "/api/decision/effect"
         ) {
@@ -1137,7 +1181,7 @@ export function startWebServer(options: { ledgerPath?: string; controlPath?: str
 }
 
 function dashboardRoute(path: string): boolean {
-  return /^\/(conversations|manager|decide|ledger|works|tasks|candidates|rules|agents|now|inbox|done|sessions|health|q1|archive|hung|zombie)(?:\/.*)?$/.test(path);
+  return /^\/(conversations|manager|decide|ledger|works|tasks|candidates|rules|agents|pulse|proactive|now|inbox|done|sessions|health|q1|archive|hung|zombie)(?:\/.*)?$/.test(path);
 }
 
 if (import.meta.main) {

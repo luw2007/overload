@@ -116,6 +116,37 @@ function receivedAt(value: number): number {
  if (!Number.isFinite(value) || value <= 0) return Date.now();
  return value < 1_000_000_000_000 ? value * 1000 : value;
 }
+// Machine answers stay "approve"/"deny"; only the visible button label is spelled out. A gate approval
+// authorises exactly one tool call, so the label says so.
+const GATE_LABELS: Record<string, string> = {
+ approve: "Approve once",
+ deny: "Deny",
+ always: "Always（本会话内此规则与资源）",
+ full_access: "Full access…（需二次确认）",
+ confirm_full_access: "确认开启 Full access",
+ cancel_full_access: "取消",
+ revoke: "撤销授权",
+};
+function decisionLines(decision: NonNullable<ChannelMessage["decision"]>, labels: string[]): string[] {
+ const lines = [decision.state, ...(decision.detail ? [decision.detail] : [])];
+ // Beijing time with an explicit offset, so the deadline is unambiguous regardless of viewer locale.
+ const deadline =
+  decision.expiresAt === undefined
+   ? undefined
+   : new Date(decision.expiresAt + 8 * 3_600_000).toISOString().slice(0, 19).replace("T", " ") + " (UTC+8)";
+ if (labels.length) {
+  lines.push(`请点击下方按钮：${labels.map((label) => `「${label}」`).join(" 或 ")}。`);
+  if (deadline) lines.push(decision.detail ? `授权有效期至 ${deadline}。` : `有效期至 ${deadline}；到期前未处理则不会执行，卡片将变为 Expired。`);
+ } else if (decision.state === "Expired") {
+  lines.push(`审批已过期${deadline ? `（有效期至 ${deadline}）` : ""}，被拦截的操作没有执行。`);
+ } else if (decision.state === "Denied") {
+  lines.push("已拒绝，被拦截的操作没有执行。");
+ } else if (decision.state === "Cancelled") {
+  lines.push("审批已取消，被拦截的操作没有执行。");
+ }
+ lines.push("Owner: " + decision.owner);
+ return lines;
+}
 function actionValue(value: unknown): Record<string, unknown> {
  if (typeof value === "string") {
   try {
@@ -386,6 +417,51 @@ export class FeishuChannel implements ChannelAdapter {
  private async handleAction(action: FeishuSdkAction): Promise<void> {
   if (!this.accept) return;
   const value = actionValue(action.action.value);
+  if (value.kind === "proactive_action") {
+   const identity = rawIdentity(
+    action.raw,
+    `card:${action.messageId}:${action.operator.openId}:${JSON.stringify(action.action.value)}`,
+   );
+   const chatId = requiredString(action.chatId, "chat");
+   const messageId = requiredString(action.messageId, "message");
+   const userId = requiredString(action.operator.openId, "operator");
+   const actionType = typeof value.actionType === "string" ? value.actionType : "";
+   if (actionType === "ignore" && typeof value.ignoreRule === "string" && value.ignoreRule.trim()) {
+    const rule = value.ignoreRule.trim().slice(0, 160);
+    const authFile = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+    const authorized = (() => {
+     if (!authFile) return false;
+     try {
+      const rows = JSON.parse(require("node:fs").readFileSync(authFile, "utf8")) as Array<{ userId?: string; chatId?: string; role?: string }>;
+      return rows.some((r) => r.userId === userId && r.chatId === chatId && (r.role === undefined || r.role === "owner"));
+     } catch { return false; }
+    })();
+    if (!authorized) {
+     await this.channel.send(chatId, { markdown: "仅会话 Owner 可以修改个人忽略规则。" }, { replyTo: messageId });
+     return;
+    }
+    const profilePath = require("node:path").join(require("node:os").homedir(), ".overload", "USER_PROFILE.md");
+    const stamp = new Date().toISOString().slice(0, 10);
+    require("node:fs").appendFileSync(profilePath, `\n- [${stamp} 卡片忽略] ${rule}\n`, "utf8");
+    await this.channel.send(chatId, { markdown: `🔕 已记住并写入 \`USER_PROFILE.md\`：**${rule}**` }, { replyTo: messageId });
+    return;
+   }
+   if (actionType === "dispatch" && typeof value.prompt === "string" && value.prompt.trim()) {
+    const label = typeof value.label === "string" && value.label ? value.label : "该事项";
+    await this.channel.send(chatId, { markdown: `🚀 已收到按钮指令，正在交给 Agent 推进：**${label}**` }, { replyTo: messageId });
+    await this.accept({
+     kind: "message",
+     eventId: identity.eventId,
+     identity: { instanceId: this.instanceId, tenantId: identity.tenantId, userId },
+     address: { instanceId: this.instanceId, tenantId: identity.tenantId, chatId, rootMessageId: messageId },
+     messageId,
+     text: value.prompt.trim(),
+     receivedAt: Date.now(),
+    });
+    return;
+   }
+   return;
+  }
   const itemId = requiredString(value.itemId, "item_id");
   const revision = value.revision;
   if (typeof revision !== "number" || !Number.isSafeInteger(revision))
@@ -474,34 +550,35 @@ export class FeishuChannel implements ChannelAdapter {
    throw error;
   }
  }
- private card(message: ChannelMessage): object {
-  const decision = message.decision;
-  if (!decision) throw new Error("decision_required");
-  const actions = decision.options.map((answer) => ({
-   tag: "button",
-   text: { tag: "plain_text", content: answer },
-   type: "primary",
-   value: {
-    itemId: decision.itemId,
-    revision: decision.revision,
-    materialFingerprint: decision.materialFingerprint,
-    answer,
-    threadId: message.address.threadId,
-    rootMessageId: message.address.rootMessageId,
+private card(message: ChannelMessage): object {
+ const decision = message.decision;
+ if (!decision) throw new Error("decision_required");
+ const gate = decision.options.includes("approve") && decision.options.includes("deny");
+ const actions = decision.options.map((answer) => ({
+  tag: "button",
+  text: { tag: "plain_text", content: gate || !["approve", "deny"].includes(answer) ? (GATE_LABELS[answer] ?? answer) : answer },
+  type: "primary",
+  value: {
+   itemId: decision.itemId,
+   revision: decision.revision,
+   materialFingerprint: decision.materialFingerprint,
+   answer,
+   threadId: message.address.threadId,
+   rootMessageId: message.address.rootMessageId,
+  },
+ }));
+ return {
+  config: { wide_screen_mode: true, update_multi: true },
+  header: { title: { tag: "plain_text", content: decision.title } },
+  elements: [
+   {
+    tag: "markdown",
+    content: decisionLines(decision, actions.map((action) => action.text.content)).join("\n"),
    },
-  }));
-  return {
-   config: { wide_screen_mode: true, update_multi: true },
-   header: { title: { tag: "plain_text", content: decision.title } },
-   elements: [
-    {
-     tag: "markdown",
-     content: decision.state + "\\nOwner: " + decision.owner,
-    },
-    ...(actions.length ? [{ tag: "action", actions }] : []),
-   ],
-  };
- }
+   ...(actions.length ? [{ tag: "action", actions }] : []),
+  ],
+ };
+}
  async send(message: ChannelMessage): Promise<DeliveryReceipt> {
   try {
    if (message.replaceMessageId) {

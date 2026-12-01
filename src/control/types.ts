@@ -58,7 +58,7 @@ export type AttentionItem = {
   acknowledged_at: number | null;
   source_link: string | null;
   approval_id: string | null;
-  consumer_owner: "extension" | "orchestrator" | null;
+  consumer_owner: "extension" | "orchestrator" | "proactive" | null;
   contract_revision: number;
   decision_mode: "human_only" | "scoped_auto";
   evidence: Record<string, unknown>;

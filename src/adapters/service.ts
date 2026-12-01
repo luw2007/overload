@@ -1,3 +1,4 @@
+import { GRANT_ANSWERS, GRANT_ITEM_PREFIX, answerGrantCard, grantAlways, requestFullAccess, revokeSessionGrants, syncGrantCards } from "./grant-cards";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
@@ -5,10 +6,15 @@ import {
  getAttentionMaterial,
  createWork,
  getWork,
-
  resolveAttention,
  upsertAttention,
 } from "../control/store";
+import {
+ endGrantsForSession,
+ dropSessionSecret,
+ ensureSessionSecret,
+ endGrantsForToken,
+} from "../decision-bot/permission-grants";
 import {
  cancelTarget,
  writeHumanAnswer,
@@ -18,6 +24,9 @@ import {
  observeAndProjectReceiptEffect,
  reconcileExtensionGateClosures,
 } from "../decision-bot/mailbox";
+import { reconcileProactiveOutbox } from "../proactive/outbox-bridge";
+import { ProactiveStore } from "../proactive/store";
+import { loadProactiveConfig } from "../proactive/types";
 import {
  ensureAdapterSchema,
  acceptCommand,
@@ -51,6 +60,7 @@ import {
  markProgressRetry,
  openRuntimeDecision,
  projectProgress,
+ gateOutcome,
  recordProgressActivity,
  repairProgressOnStart,
  type ProgressRow,
@@ -86,6 +96,7 @@ export type AdapterServiceConfig = {
   answer: string,
   actor: string,
  ) => boolean;
+ proactiveStateDir?: string;
 };
 // fast-channel §8.2 progress throttles.
 const PROGRESS_TRANSITION_GAP_MS = 1000;
@@ -191,6 +202,7 @@ export class AdapterService {
   for (const channel of this.config.channels) await channel.stop();
   for (const handle of this.handles.values()) await handle.close();
   this.handles.clear();
+  endGrantsForToken(this.db, this.token, "daemon_stopped");
   this.db.run("DELETE FROM runtime_ownership WHERE owner_token=?", [
    this.token,
   ]);
@@ -211,6 +223,10 @@ export class AdapterService {
    const command = event.text.trim();
    if (command.startsWith("/") && role === "requester")
     throw new Error("command_owner_mismatch");
+   if (command === "/revoke" || command === "/fullaccess") {
+    this.grantCommand(event, owner, command);
+    return;
+   }
    if (command === "/cancel") {
     await this.cancelConversation(event, owner);
     return;
@@ -276,6 +292,16 @@ export class AdapterService {
      conversation.delivered_material_fingerprint !== event.materialFingerprint ||
      material.fingerprint !== event.materialFingerprint
     ) throw new Error("stale_decision");
+    const grantContext = { item, owner, conversation, token: this.token, now: Date.now() };
+    if (item.item_id.startsWith(GRANT_ITEM_PREFIX)) {
+     if (!GRANT_ANSWERS[event.answer]) throw new Error("invalid_option");
+     answerGrantCard(this.db, { ...grantContext, answer: event.answer });
+    } else if (event.answer === "always" || event.answer === "full_access") {
+     // Grants are minted only here, from an owner-authenticated callback bound to the delivered card.
+     if (item.consumer_owner !== "extension" || !item.approval_id || !item.options.includes(event.answer)) throw new Error("invalid_option");
+     if (event.answer === "always") grantAlways(this.db, { ...grantContext, instanceId: event.identity.instanceId });
+     else requestFullAccess(this.db, { ...grantContext, instanceId: event.identity.instanceId });
+    } else
     if (this.config.coordinatorDecision?.(item, event.answer, owner)) {
      // The coordinator consumed the decision against its own contract.
     } else if (item.approval_id && item.consumer_owner) {
@@ -310,6 +336,12 @@ export class AdapterService {
       .get(item.item_id)
     )
      queueMicrotask(() => void this.consumeAnswers());
+    if (item.consumer_owner === "proactive") {
+     queueMicrotask(() => void this.consumeProactiveOutbox().then(() => {
+      this.projectCards();
+      return this.flush();
+     }).catch(() => {}));
+    }
     // The projected card itself is updated in place with the decision state; no separate receipt message.
     this.db.run("INSERT INTO channel_inbound VALUES(?,?,?,?)", [
      event.identity.instanceId,
@@ -320,6 +352,28 @@ export class AdapterService {
    })
    .immediate();
  }
+private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: string, command: string): void {
+ this.db.transaction(() => {
+  if (this.db.query("SELECT 1 FROM channel_inbound WHERE instance_id=? AND event_id=?").get(event.identity.instanceId, event.eventId)) return;
+  const c = this.db.query("SELECT * FROM conversations WHERE binding_key=? AND owner_id=?").get(bindingKey(event.address), owner) as Conversation | null;
+  if (!c) throw new Error("conversation_not_found");
+  const now = Date.now();
+  const reply = (text: string) => enqueueDelivery(this.db, c.id, `command:${event.eventId}`, event.address, text);
+  const sessionId = c.session_reference ? (JSON.parse(c.session_reference) as SessionReference).sessionId : null;
+  if (command === "/revoke") {
+   const count = sessionId ? revokeSessionGrants(this.db, sessionId, owner, now) : 0;
+   reply(count ? `已撤销 ${count} 项会话授权。` : "当前会话没有生效的授权。");
+  } else {
+   try {
+    requestFullAccess(this.db, { owner, conversation: c, instanceId: event.identity.instanceId, token: this.token, now });
+    reply("已发出 Full access 确认卡，请在卡片上确认。");
+   } catch (error) {
+    reply(error instanceof Error && error.message === "grant_already_pending" ? "已有待确认的 Full access 请求。" : "当前没有由本实例持有的运行时，无法开启 Full access。");
+   }
+  }
+  this.db.run("INSERT INTO channel_inbound VALUES(?,?,?,?)", [event.identity.instanceId, event.eventId, JSON.stringify(event), event.receivedAt]);
+ }).immediate();
+}
  private async commandConversation(
   event: Extract<ChannelEvent, { kind: "message" }>,
   owner: string,
@@ -419,6 +473,8 @@ export class AdapterService {
    }
    this.handles.delete(c.id);
    this.db.transaction(() => {
+    endGrantsForSession(this.db, reference.sessionId, "session_replaced");
+    dropSessionSecret(this.db, reference.sessionId);
     this.db.run("DELETE FROM runtime_ownership WHERE session_id=?", [
      reference.sessionId,
     ]);
@@ -559,7 +615,7 @@ export class AdapterService {
       handle = await this.config.runtime.connect(reference);
      } catch (error) {
       if (!turn || waiting || !this.config.runtime.capabilities.restore || !this.config.runtime.restore || !(error instanceof Error) || error.message !== "runtime_not_live") throw error;
-      handle = await this.config.runtime.restore(reference, this.config.runtimeConfig?.(c) ?? {});
+      handle = await this.config.runtime.restore(reference, { ...this.config.runtimeConfig?.(c), permissionSecret: ensureSessionSecret(this.db, reference.sessionId) });
      }
     } else {
      const sessionId = reference.sessionId;
@@ -572,6 +628,7 @@ export class AdapterService {
       model: c.model ?? this.config.model,
       coordinator: this.config.coordinator?.(c, reference),
       ...this.config.runtimeConfig?.(c),
+      permissionSecret: ensureSessionSecret(this.db, sessionId),
      });
      this.db.run("UPDATE conversations SET session_reference=? WHERE id=?", [
       JSON.stringify(handle.reference),
@@ -669,6 +726,8 @@ export class AdapterService {
     if (event.kind === "completed" || event.kind === "failed")
      queueMicrotask(() => void this.pump(conversationId));
    }
+   // The stream ending without stop/replacement means the runtime connection is gone: that ends the session.
+   if (!this.stopping) this.endRuntimeSession(conversationId, handle.reference.sessionId, "event_stream_ended");
   } catch (error) {
    if (!this.stopping) {
     this.finalizeLostRuntime(
@@ -679,6 +738,14 @@ export class AdapterService {
     queueMicrotask(() => void this.pump(conversationId));
    }
   }
+ }
+ // Authoritative runtime loss: ends grants (pending too), settles open uses, drops the cached handle and the
+ // lease we renew for it, so a dead session can never keep authorizing anything.
+ private endRuntimeSession(conversationId: string, sessionId: string, reason: string): void {
+  endGrantsForSession(this.db, sessionId, reason);
+  dropSessionSecret(this.db, sessionId);
+  if (this.handles.get(conversationId)?.reference.sessionId === sessionId) this.handles.delete(conversationId);
+  this.db.run("DELETE FROM runtime_ownership WHERE session_id=? AND owner_token=?", [sessionId, this.token]);
  }
  recordRuntimeEvent(conversationId: string, event: RuntimeEvent): void {
   this.db
@@ -960,6 +1027,12 @@ export class AdapterService {
     const currentId = currentReference && typeof currentReference === "object" && "sessionId" in currentReference
       && typeof currentReference.sessionId === "string" ? currentReference.sessionId : null;
     if (currentId !== expectedSessionId) return;
+    // The runtime is lost for every caller (stream error, owner lost, restart recovery): its grants die with it.
+    if (expectedSessionId) {
+     endGrantsForSession(this.db, expectedSessionId, "runtime_lost");
+     dropSessionSecret(this.db, expectedSessionId);
+    }
+    this.handles.delete(conversationId);
     // 3. Lease fence: only an owner we still consider ours may touch turns.
     //    fromStart=true: accept if NO unexpired owner exists — that's the
     //                    canonical "ownerless lost" scenario.
@@ -1104,7 +1177,9 @@ export class AdapterService {
   }[];
   await Promise.all(conversations.map((c) => this.pump(c.id)));
   await this.consumeAnswers();
+  await this.consumeProactiveOutbox();
   reconcileExtensionGateClosures(this.db, this.clock());
+  syncGrantCards(this.db, this.clock());
   this.projectGateTargets();
   this.projectCards();
   await this.flush();
@@ -1125,7 +1200,7 @@ export class AdapterService {
    )
    .all() as { turn_id: string }[];
   for (const { turn_id } of ids)
-   projectProgress(this.db, turn_id, { now, openDecision: openRuntimeDecision(this.db, turn_id) });
+   projectProgress(this.db, turn_id, { now, openDecision: openRuntimeDecision(this.db, turn_id), gate: gateOutcome(this.db, turn_id, now) });
  }
  private progressBudgetOpen(now: number): boolean {
   this.progressCalls = this.progressCalls.filter((at) => at > now - 1000);
@@ -1245,6 +1320,16 @@ export class AdapterService {
   }
   // failed (message_not_found, revoked, permission), unknown, or retries exhausted.
   markProgressDegraded(this.db, row.turn_id, receipt.reason, done);
+ }
+ private async consumeProactiveOutbox(): Promise<void> {
+  if (this.stopping) return;
+  const hasPending = this.db
+   .query("SELECT 1 FROM answers a JOIN approval_targets t ON t.approval_id=a.approval_id AND t.consumer_owner='proactive' WHERE t.state='active' LIMIT 1")
+   .get();
+  if (!hasPending) return;
+  const pConfig = loadProactiveConfig(this.config.proactiveStateDir);
+  const pStore = new ProactiveStore(pConfig.stateDir, { db: this.db });
+  await reconcileProactiveOutbox(pConfig, pStore, { now: this.clock() });
  }
  private async consumeAnswers(): Promise<void> {
   const rows = this.db
@@ -1458,10 +1543,15 @@ export class AdapterService {
    if (evidence.gate_outcome === "expired" && evidence.superseded_reason === "gate_expired" && effectState === "not_started") return "Expired";
    if (evidence.gate_outcome === "cancelled" && evidence.superseded_reason === "gate_cancelled" && effectState === "not_started") return "Cancelled";
   }
+  if (state === "superseded" && typeof evidence.superseded_reason === "string" && evidence.superseded_reason.startsWith("grant_")) {
+   const labels: Record<string, string> = { grant_revoked: "已撤销", grant_cancelled: "已取消", grant_ended: "授权已结束（会话结束或重启）", grant_expired: "授权已过期" };
+   return labels[evidence.superseded_reason] ?? "授权已结束";
+  }
   if (state === "applying" || effectState === "applying") return "Applying";
   if (effectState === "unknown") return "执行结果未知，请返回原现场核实结果；不要重复执行原决定。";
   if (effectState === "succeeded") return "Applied";
   if (effectState === "failed") return "Failed";
+  if (state === "open" && typeof evidence.grant_kind === "string") return evidence.grant_state === "active" ? "Active（已授权）" : "Awaiting confirmation";
   return state === "open" ? "Awaiting decision" : state;
  }
  private projectCards(): void {
@@ -1506,6 +1596,7 @@ export class AdapterService {
        ? item.options
        : [],
      state,
+     ...(item.item_id.startsWith(GRANT_ITEM_PREFIX) ? { detail: item.impact } : {}),
      expiresAt: item.expires_at ?? undefined,
     },
    };

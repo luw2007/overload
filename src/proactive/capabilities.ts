@@ -120,16 +120,27 @@ function discoverLocalSkills(): Capability[] {
   return caps;
 }
 
+function tomlMcpNames(text: string): string[] {
+  const names: string[] = [];
+  for (const match of text.matchAll(/^\[mcp_servers\.([A-Za-z0-9_.-]+)\]/gm)) {
+    if (match[1]) names.push(match[1]);
+  }
+  return names;
+}
+
 function discoverMcpNames(): Capability[] {
   const home = homedir();
-  const files = [
+  const jsonFiles = [
     join(home, ".gemini", "antigravity", "mcp_config.json"),
     join(home, ".claude.json"),
     join(home, ".cursor", "mcp.json"),
   ];
+  const tomlFiles = [
+    join(home, ".codex", "config.toml"),
+  ];
   const seen = new Set<string>();
   const caps: Capability[] = [];
-  for (const file of files) {
+  for (const file of jsonFiles) {
     if (!existsSync(file)) continue;
     try {
       const parsed = JSON.parse(readFileSync(file, "utf8"));
@@ -148,7 +159,84 @@ function discoverMcpNames(): Capability[] {
       // skip invalid config
     }
   }
+  for (const file of tomlFiles) {
+    if (!existsSync(file)) continue;
+    try {
+      for (const name of tomlMcpNames(readFileSync(file, "utf8"))) {
+        if (seen.has(name)) continue;
+        seen.add(name);
+        caps.push({
+          name,
+          kind: "mcp",
+          description: `Configured TOML MCP server (${file.replace(home, "~")}); names only, no credentials read.`,
+          available: true,
+        });
+      }
+    } catch {
+      // skip invalid toml
+    }
+  }
   return caps;
+}
+
+function discoverEnvironmentCapabilities(config?: ProactiveConfig): Capability[] {
+  const home = homedir();
+  const sandboxExec = existsSync("/usr/bin/sandbox-exec");
+  const ompProfile = config
+    ? existsSync(join(config.stateDir, "runtime", "omp", "models.yml")) && existsSync(join(config.stateDir, "runtime", "omp", "config.yml"))
+    : false;
+  const larkBot = config ? existsSync(join(config.stateDir, "runtime", "lark-bot", "config.json")) : false;
+  const userProfile = existsSync(join(home, ".overload", "USER_PROFILE.md"));
+  return [
+    { name: "env:sandbox-exec", kind: "environment", description: "macOS Seatbelt sandbox-exec for isolated OMP code execution", available: sandboxExec },
+    { name: "env:omp-isolated-profile", kind: "environment", description: "Isolated OMP runtime profile under proactive stateDir", available: ompProfile },
+    { name: "env:lark-bot-isolated", kind: "environment", description: "Isolated Lark bot configuration for Outbox lark_message", available: larkBot },
+    { name: "env:user-profile", kind: "environment", description: "Operator personal profile (~/.overload/USER_PROFILE.md)", available: userProfile },
+  ];
+}
+
+async function probeLarkSkills(): Promise<Capability[]> {
+  const bin = resolveExecutable("lark-cli");
+  if (!bin) return [];
+  const proc = Bun.spawn([bin, "skills", "list", "--json"], {
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { ...process.env, PATH: SEARCH_PATHS.join(":") },
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; try { proc.kill("SIGTERM"); } catch {} }, 4000);
+  try {
+    const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    if (timedOut || code !== 0) return [];
+    const parsed = JSON.parse(stdout) as unknown;
+    const list = Array.isArray(parsed) ? parsed : isRecord(parsed) && Array.isArray(parsed.skills) ? parsed.skills : [];
+    return list
+      .filter(isRecord)
+      .slice(0, 40)
+      .map(s => ({
+        name: `lark:${String(s.name ?? "skill")}`,
+        kind: "skill" as const,
+        description: String(s.description ?? "Lark CLI built-in skill").slice(0, 240),
+        available: true,
+      }));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeLoopxStatus(): Promise<Capability | null> {
+  const bin = resolveExecutable("loopx");
+  if (!bin) return null;
+  const probe = await probeVersion(bin, ["status"], { LOOPX_USAGE_PING: "0" });
+  return {
+    name: "env:loopx-status",
+    kind: "environment",
+    description: "LoopX goal registry status probe (read-only)",
+    available: probe.ok,
+    ...(probe.reason ? { reason: probe.reason } : {}),
+  };
 }
 
 export async function discoverCapabilities(config?: ProactiveConfig): Promise<Capability[]> {
@@ -183,5 +271,14 @@ export async function discoverCapabilities(config?: ProactiveConfig): Promise<Ca
       ]
     : [];
 
-  return [...cliCaps, ...sourceCaps, ...discoverLocalSkills(), ...discoverMcpNames()];
+  const [larkSkills, loopxCap] = await Promise.all([probeLarkSkills(), probeLoopxStatus()]);
+  return [
+    ...cliCaps,
+    ...sourceCaps,
+    ...discoverEnvironmentCapabilities(config),
+    ...(loopxCap ? [loopxCap] : []),
+    ...discoverLocalSkills(),
+    ...larkSkills,
+    ...discoverMcpNames(),
+  ];
 }

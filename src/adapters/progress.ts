@@ -48,7 +48,9 @@ export type ProgressRow = {
  updated_at: number;
 };
 export type ProgressTurn = { state: string; reason: string | null; created_at: number };
-export type ProgressContext = { now: number; openDecision: boolean };
+export type GateOutcome = "expired" | "denied" | "cancelled";
+// gate: an action gate of this turn closed without the gated tool running; set by projectProgress.
+export type ProgressContext = { now: number; openDecision: boolean; gate?: GateOutcome | null };
 
 export const CREATE_DELAY_MS = 10_000;
 export const STALE_AFTER_MS = 120_000;
@@ -119,7 +121,14 @@ export function computeProgressView(
   activeTool: tool,
   terminal: false,
  });
- if (turn.state === "completed") return terminal("completed", "已完成", "本轮已结束。");
+ if (turn.state === "completed") {
+  // The runtime settling is not the effect: a gate that expired, was denied or cancelled left the tool unrun.
+  if (ctx.gate) {
+   const why = { expired: "审批已过期", denied: "审批已被拒绝", cancelled: "审批已取消" }[ctx.gate];
+   return terminal("completed", "已结束，审批未通过", `本轮已结束，但${why}，对应操作没有执行。`);
+  }
+  return terminal("completed", "已完成", "本轮已结束。");
+ }
  if (turn.state === "failed") return terminal("failed", "执行失败", "本轮执行失败。");
  if (turn.state === "unknown") {
   if (turn.reason === "cancelled_effects_unconfirmed")
@@ -235,6 +244,28 @@ export function projectProgress(
     : same;
   })
   .immediate();
+}
+
+// Authoritative gate facts for a turn, read from the mailbox target rather than the asynchronously projected
+// card. Needs the mailbox tables, so only the service (which owns them) supplies it as ProgressContext.gate.
+export function gateOutcome(db: Database, turnId: string, now: number): GateOutcome | null {
+ const rows = db
+  .query(
+   `SELECT t.state,t.outcome,t.expires_at,r.answer FROM approval_channel_bindings b
+    JOIN approval_targets t ON t.consumer_owner=b.consumer_owner AND t.approval_id=b.approval_id AND t.target_version=b.target_version
+    LEFT JOIN decision_receipts r ON r.consumer_owner=t.consumer_owner AND r.approval_id=t.approval_id AND r.target_version=t.target_version
+    WHERE b.turn_id=? AND b.consumer_owner='extension' AND json_extract(t.scope,'$.gate')='action'`,
+  )
+  .all(turnId) as { state: string; outcome: string | null; expires_at: number; answer: string | null }[];
+ // A turn may park on several gates. Precedence is fixed so the view never depends on row order:
+ // an explicit denial outranks a cancellation, which outranks an unanswered expiry.
+ let outcome: GateOutcome | null = null;
+ for (const row of rows) {
+  if (row.answer === "deny") return "denied";
+  if (row.state === "closed" && row.outcome === "cancelled") outcome = "cancelled";
+  else if (outcome === null && row.answer === null && (row.outcome === "expired" || (row.state === "active" && row.expires_at <= now))) outcome = "expired";
+ }
+ return outcome;
 }
 
 // Rows with something to send: a card not yet created (and allowed to be), or a created card behind

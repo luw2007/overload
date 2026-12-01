@@ -2,8 +2,8 @@
   const $ = id => document.getElementById(id);
   const escapeHtml = value => String(value ?? '—').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const e = escapeHtml;
-  const pages = ['decide','manager','conversations','ledger','works','tasks','candidates','agents'];
-  const LEGACY_ZONE = {now:'decide',inbox:'decide',done:'decide',q1:'decide',hung:'agents',zombie:'agents',archive:'agents',sessions:'agents',health:'agents'};
+  const pages = ['decide','manager','conversations','pulse','ledger','works','tasks','candidates','agents'];
+  const LEGACY_ZONE = {now:'decide',inbox:'decide',done:'decide',q1:'decide',proactive:'pulse',hung:'agents',zombie:'agents',archive:'agents',sessions:'agents',health:'agents'};
   const state = {
     page: "decide",
     mgmtWorks: [],
@@ -44,6 +44,11 @@
     managerDraft: "",
     managerPosting: false,
     attentionItem: null,
+    proactive: null,
+    proactiveConfig: null,
+    pulseTab: "overview",
+    pulseBusy: null,
+    pulseNotice: "",
   };
   // Refresh slices: each page section loads, applies and renders on its own as its fetch resolves, so one slow
   // endpoint delays only its own section. A slice result is dropped only when a newer refresh already applied that
@@ -52,7 +57,7 @@
   let refreshSeq = 0, renderFrame = 0, routeGeneration = 0, routeRequest = 0;
   const applied = new Map(), failures = new Map(), inflight = new Map(), packages = new Map();
   let packageLoadTail=Promise.resolve();
-  const PAGE_SLICES = {ledger:['ledger'],works:['works'],candidates:['works'],conversations:['conversations'],manager:['managerContext','managerTurns']};
+  const PAGE_SLICES = {pulse:['proactive'],ledger:['ledger'],works:['works'],candidates:['works'],conversations:['conversations'],manager:['managerContext','managerTurns']};
   const formatTime = value => value == null ? '—' : new Date(value).toLocaleString();
   const humanDuration = ms => ms == null ? '—' : ms < 60000 ? `${Math.round(ms / 1000)}s` : `${Math.round(ms / 60000)}m`;
   function showError(error) {
@@ -500,7 +505,9 @@
   function renderAgents() {
     return head('Agents','Session diagnostics and legacy recovery actions.')+`<div id="agent-summary" class="meta">${sliceView('health',()=>`${e(state.health?.open_incidents?.length||0)} open incidents · ${e(state.health?.coverage_gaps||0)} coverage gaps · ${e(state.health?.telemetry_gaps||0)} telemetry gaps`)}</div><div id="agent-status" role="status"></div><section id="detail"></section><section id="content"><h2>Decision requests</h2>${button('Acknowledge selected','bulk-ack')}${button('Clear selection','clear-selection')}${sliceView('q1',()=>state.q1.map(decisionCard).join('')||empty('No decision requests.'))}<h2>Hung sessions</h2>${sliceView('hung',()=>state.hung.map(hungCard).join('')||empty('No hung sessions.'))}<h2>Zombie / handoff</h2>${sliceView('zombie',()=>state.zombie.groups.map(zombieCard).join('')||empty('No zombie groups.'))}<h3>Orphaned requests</h3>${sliceView('zombie',()=>state.zombie.orphaned_requests.map(r=>`<article class="card">${e(r.summary || r.request_uid)}${button('Acknowledge','orphan-ack',r.request_uid)}</article>`).join('')||empty('No orphaned requests.'))}<h2>Sessions</h2>${sliceView('sessions',()=>`<div class="table-wrap"><table><thead><tr><th>Session</th><th>Agent</th><th>Host</th><th>State / queue</th><th>Last event</th></tr></thead><tbody>${state.sessions.map(r=>`<tr><td>${sessionLink(r.stable_id)} ${resumeCapability(r)} ${jumpActions(r, "stable_id", "jump-session")}</td><td>${e(r.agent)}</td><td>${e(r.host)}</td><td>${e(r.run_state)} · ${e(r.queue)}</td><td>${e(formatTime(r.last_event_at))}</td></tr>`).join('')}</tbody></table></div>`)}<h2>Archive</h2>${sliceView('archive',()=>`<div class="table-wrap"><table><thead><tr><th>Session</th><th>Kind</th><th>Status</th><th>Time</th><th>Summary</th></tr></thead><tbody>${state.archive.map(r=>`<tr><td>${sessionLink(r.stable_id)}</td><td>${e(r.origin)}</td><td>${r.closed_out?'Closed out':'Archived'}</td><td>${e(formatTime(r.last_event_at))}</td><td>${e(r.state || r.run_state)}</td></tr>`).join('')}</tbody></table></div>`)}<h2>Health</h2>${sliceView('health',()=>json(state.health))}</section>`;
   }
-  function render() {if(editor)return;document.querySelectorAll('[data-nav]').forEach(a=>a.classList.toggle('active',a.dataset.nav===state.page));const waiting=(PAGE_SLICES[state.page]||[]).find(key=>!applied.has(key));$('main').innerHTML=waiting?sliceView(waiting):({decide:renderDecide,manager:renderManager,conversations:renderConversations,ledger:renderLedger,works:renderWorks,tasks:renderTasks,candidates:renderCandidates,agents:renderAgents})[state.page]();$('workspace-actions').hidden=state.page==='conversations';if(state.page!=='conversations')$('workspace-actions').innerHTML=`<div>Operator workspace<small>真实数据 · 需要你判断时才介入</small></div><span class="muted">选择工作项，审阅证据与影响</span>`;if(state.page==='agents'&&state.session){$('content').hidden=true;renderDetail();}}
+  const pulseCtx = () => ({ state, e, empty, head, json, formatTime, fetchJson, post, dialog, refresh, render });
+  function renderPulse() { return window.OverloadPulse ? window.OverloadPulse.render(pulseCtx()) : empty('Pulse module unavailable.'); }
+  function render() {if(editor)return;document.querySelectorAll('[data-nav]').forEach(a=>a.classList.toggle('active',a.dataset.nav===state.page));const waiting=(PAGE_SLICES[state.page]||[]).find(key=>!applied.has(key));$('main').innerHTML=waiting?sliceView(waiting):({decide:renderDecide,manager:renderManager,conversations:renderConversations,pulse:renderPulse,ledger:renderLedger,works:renderWorks,tasks:renderTasks,candidates:renderCandidates,agents:renderAgents})[state.page]();$('workspace-actions').hidden=state.page==='conversations';if(state.page!=='conversations')$('workspace-actions').innerHTML=`<div>Operator workspace<small>真实数据 · 需要你判断时才介入</small></div><span class="muted">选择工作项，审阅证据与影响</span>`;if(state.page==='agents'&&state.session){$('content').hidden=true;renderDetail();}}
   const sliceView=(key,html)=>applied.has(key)?html():failures.has(key)?empty(`Unavailable: ${failures.get(key)}`):empty('Loading…');
   function scheduleRender() {if(!renderFrame)renderFrame=requestAnimationFrame(flushRender);}
   function flushRender() {
@@ -508,6 +515,7 @@
     // A refresh never re-renders over a message being composed; the draft is re-captured on the next refresh.
     if(state.page==='conversations'&&(state.conversationPosting||document.activeElement?.id==='conversation-text'))return;
     if(state.page==='manager'&&(state.managerPosting||document.activeElement?.id==='manager-text'))return;
+    if(state.page==='pulse'&&(state.pulseBusy||document.activeElement?.closest?.('#pulse-task-form,#pulse-cfg-form')))return;
     render();
   }
   /** The current view's sections. `scope` names the exact view (page, range, session) a result is fetched for. */
@@ -516,6 +524,7 @@
     const slice=(key,load,{param='',after}={})=>list.push({key,scope:`${routeGeneration}|${page}|${key}|${param}`,load,after});
     const get=(key,path)=>()=>fetchJson(path).then(value=>({[key]:value}));
     slice('rules',get('rules','/api/rules'));
+    if(page==='pulse') {slice('proactive',get('proactive','/api/proactive'));if(state.pulseTab==='settings')slice('proactiveConfig',get('proactiveConfig','/api/proactive/config'));}
     if(page==='decide') {slice('attention',loadAttention,{after:loadPackages});slice('today',()=>fetchJson(`/api/ledger?since=${Date.now()-86400000}`).then(today=>({today})));slice('ledger',()=>fetchJson(`/api/ledger?since=${Date.now()-7*86400000}`).then(ledger=>({ledger})));slice('waits',loadWaits);slice('q1',get('q1','/api/q1'));}
     if(page==='ledger') {const range=state.range,since=range==='all'?0:Date.now()-(range==='week'?7:1)*86400000;slice('ledger',get('ledger',`/api/ledger?since=${since}`),{param:range});}
     if(page==='works') {slice('works',get('works','/api/works'));slice('waits',loadWaits);}
@@ -639,6 +648,9 @@
     }
     state.page = LEGACY_ZONE[original] || original || "decide";
     if (!pages.includes(state.page)) state.page = "decide";
+    if (state.page === "pulse") {
+      state.pulseTab = (parts[1] === "settings" || query.get("tab") === "settings") ? "settings" : "overview";
+    }
     state.attentionItem = state.page === "decide" ? query.get("item") : null;
     if (state.attentionItem) { expanded.add(state.attentionItem); revealed.add(state.attentionItem); }
     state.session =
@@ -659,7 +671,7 @@
       history.replaceState(
         null,
         "",
-        `/${state.page}${state.page === "conversations" && state.conversationId ? "/" + encodeURIComponent(state.conversationId) : state.session ? "/" + encodeURIComponent(state.session) : ""}${state.attentionItem ? '?item=' + encodeURIComponent(state.attentionItem) : ''}`,
+        `/${state.page}${state.page === "conversations" && state.conversationId ? "/" + encodeURIComponent(state.conversationId) : state.session ? "/" + encodeURIComponent(state.session) : ""}${state.attentionItem ? '?item=' + encodeURIComponent(state.attentionItem) : state.page === 'pulse' && state.pulseTab === 'settings' ? '?tab=settings' : ''}`,
       );
     resetSlices();
     $("main").innerHTML = empty("Loading…");
@@ -1088,14 +1100,15 @@
       );
       return refresh();
     }
+    if (action?.startsWith('pulse-') && window.OverloadPulse) return window.OverloadPulse.handleAction(action, id, target, pulseCtx());
     if (target.id === "detail-back") return navigate("agents");
   }
   function exportCsv() {const rows=[['Work','Asked','Decided','Waited','Chose','Effect'],...state.ledger.slowest.map(r=>[r.title,r.asked_at,r.decided_at??'—',r.waited_ms,r.chose??'—',r.effect_state??'—'])];const csv=rows.map(row=>row.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(',')).join('\r\n');const url=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));const a=document.createElement('a');a.href=url;a.download='overload-ledger.csv';a.click();URL.revokeObjectURL(url);}
-  document.addEventListener('submit',event=>{if(event.target.id==='manager-ask'){event.preventDefault();void submitManagerQuestion(event.target);}if(event.target.id==='conversation-message'){event.preventDefault();void submitConversationMessage(event.target);}if(event.target.id==='task-handoff'){event.preventDefault();void submitTaskHandoff(event.target);}});
+  document.addEventListener('submit',event=>{if(event.target.id==='manager-ask'){event.preventDefault();void submitManagerQuestion(event.target);}if(event.target.id==='conversation-message'){event.preventDefault();void submitConversationMessage(event.target);}if(event.target.id==='task-handoff'){event.preventDefault();void submitTaskHandoff(event.target);}if((event.target.id==='pulse-task-form'||event.target.id==='pulse-cfg-form')&&window.OverloadPulse){event.preventDefault();window.OverloadPulse.handleSubmit(event.target,pulseCtx()).catch(showError);}});
   document.addEventListener('input',event=>{if(event.target.id==='conversation-text'){state.conversationDraft=event.target.value;state.conversationDrafts[state.conversationId]=event.target.value;event.target.form.querySelector('button[type="submit"]').disabled=state.conversationPosting||!event.target.value.trim();}});
   document.addEventListener('input',event=>{if(event.target.id==='manager-text')state.managerDraft=event.target.value;});
   document.addEventListener('submit',async event=>{const form=event.target;if(form.id!=='capture'&&!form.matches('form.promote'))return;event.preventDefault();const submit=form.querySelector('button');submit.disabled=true;try {if(form.id==='capture')await post('/api/works',{title:form.elements.idea.value.trim(),source:'operator',candidate:true});else {const work=state.works.find(w=>w.work_id===form.dataset.id);await post(`/api/works/${encodeURIComponent(work.work_id)}/promote`,{expected_revision:work.revision,reason:'promoted from candidates',contract:{objective:form.elements.objective.value.trim(),acceptance:[{id:'a1',kind:'human',description:form.elements.acceptance.value.trim()}],non_goals:[],scope:{cwd:'.'},budget:{},stop_conditions:[{id:'s1',kind:'judgment',description:'operator review'}],decision_owner:'operator'}});}await refresh();}catch(error){showError(error);}finally{submit.disabled=false;}});
-  document.addEventListener('click',async event=>{const target=event.target.closest('button,a[data-nav],a.drill,[data-task-track]');if(!target)return;if(target.closest('form')&&target.dataset.action!=='task-preconditions')return;event.preventDefault();if(target.dataset.nav)return navigate(target.dataset.nav);if(target.dataset.taskTrack){history.pushState(null,'',`/tasks?track=${target.dataset.taskTrack}`);return restoreRoute();}if(target.dataset.taskId){history.pushState(null,'',`/tasks/${encodeURIComponent(target.dataset.taskId)}`);return restoreRoute();}target.disabled=true;try {await handleAction(target);}catch(error){showError(error);}finally{target.disabled=false;if(target.dataset.action==='apply-editor')validateEditor();}});
+  document.addEventListener('click',async event=>{const target=event.target.closest('button,a[data-nav],a[data-nav-item],a.drill,[data-task-track]');if(!target)return;if(target.closest('form')&&target.dataset.action!=='task-preconditions'&&!target.dataset.action?.startsWith('pulse-'))return;event.preventDefault();if(target.dataset.nav)return navigate(target.dataset.nav);if(target.dataset.navItem){editor=null;$('drawer').close();$('modal').close();history.pushState(null,'',`/decide?item=${encodeURIComponent(target.dataset.navItem)}`);return restoreRoute();}if(target.dataset.taskTrack){history.pushState(null,'',`/tasks?track=${target.dataset.taskTrack}`);return restoreRoute();}if(target.dataset.taskId){history.pushState(null,'',`/tasks/${encodeURIComponent(target.dataset.taskId)}`);return restoreRoute();}target.disabled=true;try {await handleAction(target);}catch(error){showError(error);}finally{target.disabled=false;if(target.dataset.action==='apply-editor')validateEditor();}});
   document.addEventListener('input',event=>{if(['replacement','reason'].includes(event.target.id)&&editor)validateEditor();if(event.target.id==='approve-contract'){const b=document.querySelector('[data-action="apply-editor"]');b.disabled=!event.target.checked;}const form=event.target.closest('form.promote');if(form)form.querySelector('button').disabled=!(form.elements.objective.value.trim()&&form.elements.acceptance.value.trim());});
   document.addEventListener('toggle',event=>{const details=event.target;if(details.matches?.('details.work')){if(details.open)openWorks.add(details.dataset.workId);else openWorks.delete(details.dataset.workId);}},true);
   document.addEventListener('change',event=>{if(event.target.id==='wait-kind')document.querySelectorAll('[data-wait-kind]').forEach(set=>{set.hidden=set.dataset.waitKind!==event.target.value;});if(event.target.id==='period'){state.range=event.target.value;refresh();}if(event.target.matches('.row-select')) {if(event.target.checked)state.selected.add(event.target.dataset.id);else state.selected.delete(event.target.dataset.id);}});

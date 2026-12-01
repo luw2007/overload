@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { readFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import type { Database } from "bun:sqlite";
 import { acquireAppLock } from "./app-lock";
 import { loadRuntimeConfigs } from "./runtime-config";
@@ -118,8 +119,23 @@ function authorizationEntries(): AuthorizationEntry[] {
  *  the `web` agent that agent owns the port, and the channel must stay up rather than die on
  *  EADDRINUSE and flap under launchd KeepAlive; on an adapter-only host the port is free and the
  *  daemon still serves it, which is what its own pi workers post their decisions to. */
+function isPortListening(port: number): Promise<boolean> {
+ return new Promise((resolve) => {
+  const socket = createConnection({ host: "127.0.0.1", port });
+  const done = (listening: boolean) => { socket.destroy(); resolve(listening); };
+  socket.setTimeout(300, () => done(false));
+  socket.once("connect", () => done(true));
+  socket.once("error", () => done(false));
+ });
+}
 async function hostControlPlane(configPath?: string) {
  const port = (await loadWebConfig(configPath)).web_port;
+ if (await isPortListening(port)) {
+  console.error(
+   `adapter: control plane already served on 127.0.0.1:${port}; not hosting a second one`,
+  );
+  return null;
+ }
  try {
   return startWebServer({ controlPath: process.env.OVERLOAD_ANSWERS_PATH, port });
  } catch (error) {

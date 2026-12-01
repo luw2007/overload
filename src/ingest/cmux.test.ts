@@ -78,6 +78,26 @@ describe("cmux workstream ingestion", () => {
     db.close();
   });
 
+  test("a question-only workstream preserves workspace without inventing session-start evidence", async () => {
+    const { path, db } = await fixture();
+    await writeFile(path, `${row("question", "pending", "ask-no-start", { cwd: "/sandbox/deacon" })}\n`);
+    expect((await scanCmux(db, path)).inserted).toBe(1);
+    expect(db.query("SELECT runtime, cwd, created_at, first_seen_at FROM sessions").get()).toEqual({
+      runtime: "cmux", cwd: "/sandbox/deacon", created_at: null,
+      first_seen_at: Date.parse("2026-06-26T10:33:17Z"),
+    });
+    expect(db.query("SELECT count(*) AS n FROM session_incarnations").get()).toEqual({ n: 0 });
+    expect(db.query("SELECT count(*) AS n FROM journal WHERE kind='session_started'").get()).toEqual({ n: 0 });
+    const detail = JSON.parse((db.query("SELECT detail FROM requests").get() as { detail: string }).detail);
+    expect(detail.cwd).toBe("/sandbox/deacon");
+
+    await appendFile(path, `${row("sessionStart", "telemetry", "late-start", { cwd: "/sandbox/deacon" })}\n`);
+    await scanCmux(db, path);
+    expect(db.query("SELECT created_at FROM sessions").get()).toEqual({ created_at: Date.parse("2026-06-26T10:33:17Z") });
+    expect(db.query("SELECT count(*) AS n FROM session_incarnations").get()).toEqual({ n: 1 });
+    db.close();
+  });
+
   test("detects rotation even when the replacement has the same head line", async () => {
     const { root, path, db } = await fixture();
     const head = row("sessionStart", "telemetry", "same-head");

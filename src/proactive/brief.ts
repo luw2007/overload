@@ -1,20 +1,47 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { collectHighSignal, type CollectedSignals, type SignalItem } from "./collect";
+import {
+  collectHighSignal,
+  filterExternalUrgentSignals,
+  type CollectedSignals,
+  type CollectHighSignalOptions,
+  type SignalItem,
+} from "./collect";
 import { ProactiveStore } from "./store";
-import { loadProactiveConfig } from "./types";
+import { defaultProactiveStateDir, loadProactiveConfig } from "./types";
 
 const OVERLOAD_DIR = join(homedir(), ".overload");
 const PROFILE_PATH = join(OVERLOAD_DIR, "USER_PROFILE.md");
 const APP_FILE = join(OVERLOAD_DIR, "feishu-app.json");
 const AUTH_FILE = join(OVERLOAD_DIR, "feishu-auth.json");
-const STATE_FILE = join(OVERLOAD_DIR, "proactive-state.json");
+const LEGACY_STATE_FILE = join(OVERLOAD_DIR, "proactive-state.json");
 const PI_BIN = existsSync("/opt/homebrew/bin/pi") ? "/opt/homebrew/bin/pi" : "pi";
+const INVEST_REPO = "/Users/example/plugins/invest";
+const INVEST_CONFIG_PATH = join(homedir(), ".local", "share", "invest-tools", "signals.json");
+const INVEST_PYTHON =
+  [join(INVEST_REPO, ".venv", "bin", "python"), "/opt/homebrew/bin/python3", "/usr/local/bin/python3"].find(p => existsSync(p))
+  ?? "python3";
 
-interface ProactiveState {
+const NOTIFY_STATE_SETTING_KEY = "pulse:notify_state";
+
+export async function runInvestSignalScan(dryRun: boolean): Promise<void> {
+  if (!existsSync(INVEST_REPO) || !existsSync(INVEST_CONFIG_PATH)) return;
+  const argv = [INVEST_PYTHON, "-m", "invest_tools.signals", "scan"];
+  if (dryRun) argv.push("--dry-run");
+  const proc = Bun.spawn(argv, { cwd: INVEST_REPO, stdout: "ignore", stderr: "ignore", env: { ...process.env, PYTHONUTF8: "1" } });
+  const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 20_000);
+  try {
+    await proc.exited;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface PulseNotifyState {
   lastBriefAt?: string;
+  lastBriefDay?: string;
   notifiedIds: Record<string, string>;
 }
 
@@ -28,32 +55,72 @@ export interface BriefCardItem {
   ignoreRule: string;
 }
 
-interface StructuredBrief {
+export interface StructuredBrief {
   overview: string;
   items: BriefCardItem[];
   agenda?: string[];
 }
 
-function loadState(): ProactiveState {
-  try {
-    const raw = JSON.parse(readFileSync(STATE_FILE, "utf8")) as ProactiveState;
-    if (raw && typeof raw === "object" && raw.notifiedIds) return raw;
-  } catch {}
+export function localCalendarDay(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+export function loadPulseNotifyState(store: ProactiveStore, allowLegacyFallback = false): PulseNotifyState {
+  const raw = store.getSetting(NOTIFY_STATE_SETTING_KEY);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as PulseNotifyState;
+      if (parsed && typeof parsed === "object" && parsed.notifiedIds) {
+        return parsed;
+      }
+    } catch {}
+  }
+  if (allowLegacyFallback && existsSync(LEGACY_STATE_FILE)) {
+    try {
+      const legacy = JSON.parse(readFileSync(LEGACY_STATE_FILE, "utf8")) as PulseNotifyState;
+      if (legacy && typeof legacy === "object" && legacy.notifiedIds) {
+        const migrated: PulseNotifyState = {
+          lastBriefAt: legacy.lastBriefAt,
+          lastBriefDay: legacy.lastBriefDay ?? (legacy.lastBriefAt ? localCalendarDay(new Date(legacy.lastBriefAt)) : undefined),
+          notifiedIds: { ...legacy.notifiedIds },
+        };
+        savePulseNotifyState(store, migrated);
+        return migrated;
+      }
+    } catch {}
+  }
   return { notifiedIds: {} };
 }
 
-function saveState(state: ProactiveState): void {
-  mkdirSync(OVERLOAD_DIR, { recursive: true, mode: 0o700 });
-  const cutoff = Date.now() - 7 * 86400_000;
-  for (const [k, ts] of Object.entries(state.notifiedIds)) {
-    if (Date.parse(ts) < cutoff) delete state.notifiedIds[k];
+export function savePulseNotifyState(store: ProactiveStore, state: PulseNotifyState, nowMs = Date.now()): void {
+  const cutoff = nowMs - 7 * 86400_000;
+  const cleaned: Record<string, string> = {};
+  for (const [k, ts] of Object.entries(state.notifiedIds ?? {})) {
+    const parsed = Date.parse(ts);
+    if (!Number.isFinite(parsed) || parsed >= cutoff) cleaned[k] = ts;
   }
-  writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+  store.setSetting(
+    NOTIFY_STATE_SETTING_KEY,
+    JSON.stringify({
+      lastBriefAt: state.lastBriefAt,
+      lastBriefDay: state.lastBriefDay,
+      notifiedIds: cleaned,
+    }),
+  );
 }
 
-function isQuietHours(now = new Date()): boolean {
+export function parseMinutes(hhmm: string, fallback: number): number {
+  const m = hhmm.match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+  return m ? Number(m[1]) * 60 + Number(m[2]) : fallback;
+}
+
+export function isQuietHours(now = new Date(), quietStart = "22:30", quietEnd = "08:30"): boolean {
   const mins = now.getHours() * 60 + now.getMinutes();
-  return mins >= 22 * 60 + 30 || mins < 8 * 60 + 30;
+  const start = parseMinutes(quietStart, 22 * 60 + 30);
+  const end = parseMinutes(quietEnd, 8 * 60 + 30);
+  if (start === end) return false;
+  return start > end ? (mins >= start || mins < end) : (mins >= start && mins < end);
 }
 
 function readFeishuTarget(): { appId: string; appSecret: string; chatId: string } {
@@ -95,7 +162,12 @@ export async function sendFeishuInteractiveCard(card: Record<string, unknown>): 
   return msgData.data.message_id;
 }
 
-function buildInteractiveBriefCard(title: string, brief: StructuredBrief, sourceLine: string, template: "blue" | "orange" = "blue"): Record<string, unknown> {
+export function buildInteractiveBriefCard(
+  title: string,
+  brief: StructuredBrief,
+  sourceLine: string,
+  template: "blue" | "orange" = "blue",
+): Record<string, unknown> {
   const elements: Record<string, unknown>[] = [];
   if (brief.overview) {
     elements.push({ tag: "markdown", content: brief.overview });
@@ -174,8 +246,9 @@ function buildInteractiveBriefCard(title: string, brief: StructuredBrief, source
   };
 }
 
-async function synthesizeWithPi(prompt: string): Promise<string> {
+async function synthesizeWithPi(prompt: string, model?: string): Promise<string> {
   const args = [PI_BIN, "-p", "--no-extensions", "--no-tools", "--no-session"];
+  if (model && model.trim()) args.push("--model", model.trim());
   if (existsSync(PROFILE_PATH)) args.push("--append-system-prompt", PROFILE_PATH);
   args.push(prompt);
   const proc = Bun.spawn(args, {
@@ -249,118 +322,175 @@ function buildFallbackBrief(signals: CollectedSignals): StructuredBrief {
   };
 }
 
-export async function runDailyBrief(options?: { dryRun?: boolean; windowHours?: number }): Promise<{ messageId?: string; brief: StructuredBrief; signals: CollectedSignals }> {
-  const cfg = loadProactiveConfig();
-  const store = new ProactiveStore(cfg.stateDir);
-  let signals: CollectedSignals;
-  try {
-    signals = await collectHighSignal(options?.windowHours ?? 24, { store, localInboxDir: cfg.sources.localInbox });
-  } finally {
-    store.close();
-  }
-  const sourceLine = signals.sources
-    .map(s => `${s.source}:${s.ok ? s.count : "ERR"}${s.filteredOut ? `(已滤${s.filteredOut})` : ""}`)
-    .join(" · ");
-
-  const prompt = [
-    "你是负责人的个人超级智能 Overload。请结合系统提示词里的个人画像，以及下面融合了 **Overload 自身实时状态（未决请求、本机/devbox Agent 活跃/停滞会话、采集异常）** 与 **外部渠道（飞书消息/邮件/任务/日程/Git）** 的高信噪比数据，输出一个严格 JSON 对象（不要输出任何解释文字或 markdown 代码块）：",
-    "",
-    "JSON Schema：",
-    '{',
-    '  "overview": "一句极简总览（40字以内，概括 Overload 当前会话/待决态势与外部重点）",',
-    '  "items": [',
-    '    {',
-    '      "category": "Overload会话|待决策|研发告警|飞书任务|仓库变更|邮件消息|投研动态（选其一，<=6字）",',
-    '      "title": "简短标题（<=26字）",',
-    '      "fact": "基于数据的客观事实（<=80字，不编造）",',
-    '      "suggestion": "一句话建议动作（<=50字）",',
-    '      "actionLabel": "按钮短文案（4~6字，如：检查会话、排查根因、起草回复、查看待办）",',
-    '      "actionPrompt": "点击按钮后发给本地 Overload Pi Agent 执行的清晰指令（<=200字，带上具体 session_id/仓库/任务背景，要求先核查再给方案或执行）",',
-    '      "ignoreRule": "点击忽略后写入 USER_PROFILE.md 的一句话规则（<=50字）"',
-    '    }',
-    '  ],',
-    '  "agenda": ["如有今日日程则列出，否则空数组"]',
-    '}',
-    "",
-    "筛选原则：",
-    "1. 优先覆盖 **Overload 内部高价值信号**（未决待决策请求、本机/devbox 正在运行或停滞的编码会话、未关闭异常通道），其次覆盖与核心项目（Koda/project-repo/Overload/告警/明确指派任务）强相关的外部信号，以及 **投研内核（invest）** 的异常运行、盘后复盘结论、待核对截图或就绪草案（投研类至多占 1~2 条，严禁编造价格或给出自动下单建议）。",
-    "2. 精选 **3~5 条**最具行动价值的事项，彻底丢弃闲聊与无关群消息。",
-    "",
-    `采集概览：${sourceLine}`,
-    "信号数据（JSON）：",
-    JSON.stringify(signals.items.slice(0, 55), null, 2),
-  ].join("\n");
-
-  let brief: StructuredBrief;
-  try {
-    const raw = await synthesizeWithPi(prompt);
-    brief = parseStructuredBrief(raw);
-    if (!brief.items.length) brief = buildFallbackBrief(signals);
-  } catch {
-    brief = buildFallbackBrief(signals);
-  }
-
-  const dateLabel = new Date().toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit", weekday: "short" });
-  const title = `Overload 主动工作台 · ${dateLabel}`;
-  const card = buildInteractiveBriefCard(title, brief, sourceLine, "blue");
-
-  if (options?.dryRun) {
-    return { brief, signals };
-  }
-  const messageId = await sendFeishuInteractiveCard(card);
-  const state = loadState();
-  state.lastBriefAt = new Date().toISOString();
-  for (const item of signals.items) state.notifiedIds[item.id] = state.lastBriefAt;
-  saveState(state);
-  return { messageId, brief, signals };
+export interface RunDailyBriefOptions {
+  dryRun?: boolean;
+  windowHours?: number;
+  stateDir?: string;
+  controlPath?: string;
+  store?: ProactiveStore;
+  now?: Date;
+  collectFn?: (windowHours: number, options?: CollectHighSignalOptions) => Promise<CollectedSignals>;
+  synthesizeFn?: (prompt: string, model?: string) => Promise<string>;
+  sendCard?: (card: Record<string, unknown>) => Promise<string>;
 }
 
-export async function runWatch(options?: { dryRun?: boolean }): Promise<{ pushed: boolean; count: number; messageId?: string; reason?: string }> {
-  if (!options?.dryRun && isQuietHours()) {
+export async function runDailyBrief(
+  options?: RunDailyBriefOptions,
+): Promise<{ messageId?: string; brief: StructuredBrief; signals: CollectedSignals }> {
+  const now = options?.now ?? new Date();
+  const cfg = loadProactiveConfig(options?.stateDir, { controlPath: options?.controlPath });
+  const ownsStore = !options?.store;
+  const store = options?.store ?? new ProactiveStore(cfg.stateDir, { controlPath: cfg.controlPath });
+  const collect = options?.collectFn ?? collectHighSignal;
+  const synthesize = options?.synthesizeFn ?? synthesizeWithPi;
+  const send = options?.sendCard ?? sendFeishuInteractiveCard;
+
+  try {
+    const signals = await collect(options?.windowHours ?? 24, {
+      store,
+      includeOverloadContext: true,
+      sources: cfg.sources,
+      localInboxDir: cfg.sources.localInbox,
+      now,
+    });
+    const sourceLine = signals.sources
+      .map(s => `${s.source}:${s.ok ? s.count : "ERR"}${s.filteredOut ? `(已滤${s.filteredOut})` : ""}`)
+      .join(" · ");
+
+    const prompt = [
+      "你是负责人的个人超级智能 Overload。请结合系统提示词里的个人画像，以及下面融合了 **Overload 自身实时状态（未决请求、本机/devbox Agent 活跃/停滞会话、采集异常）** 与 **外部渠道（飞书消息/邮件/任务/日程/Git）** 的高信噪比数据，输出一个严格 JSON 对象（不要输出任何解释文字或 markdown 代码块）：",
+      "",
+      "JSON Schema：",
+      '{',
+      '  "overview": "一句极简总览（40字以内，概括 Overload 当前会话/待决态势与外部重点）",',
+      '  "items": [',
+      '    {',
+      '      "category": "Overload会话|待决策|研发告警|飞书任务|仓库变更|邮件消息|投研动态（选其一，<=6字）",',
+      '      "title": "简短标题（<=26字）",',
+      '      "fact": "基于数据的客观事实（<=80字，不编造）",',
+      '      "suggestion": "一句话建议动作（<=50字）",',
+      '      "actionLabel": "按钮短文案（4~6字，如：检查会话、排查根因、起草回复、查看待办）",',
+      '      "actionPrompt": "点击按钮后发给本地 Overload Pi Agent 执行的清晰指令（<=200字，带上具体 session_id/仓库/任务背景，要求先核查再给方案或执行）",',
+      '      "ignoreRule": "点击忽略后写入 USER_PROFILE.md 的一句话规则（<=50字）"',
+      '    }',
+      '  ],',
+      '  "agenda": ["如有今日日程则列出，否则空数组"]',
+      '}',
+      "",
+      "筛选原则：",
+      "1. 优先覆盖 **Overload 内部高价值信号**（未决待决策请求、本机/devbox 正在运行或停滞的编码会话、未关闭异常通道），其次覆盖与核心项目（Koda/project-repo/Overload/告警/明确指派任务）强相关的外部信号，以及 **投研内核（invest）** 的异常运行、盘后复盘结论、待核对截图或就绪草案（投研类至多占 1~2 条，严禁编造价格或给出自动下单建议）。",
+      "2. 精选 **3~5 条**最具行动价值的事项，彻底丢弃闲聊与无关群消息。",
+      "",
+      `采集概览：${sourceLine}`,
+      "信号数据（JSON）：",
+      JSON.stringify(signals.items.slice(0, 55), null, 2),
+    ].join("\n");
+
+    let brief: StructuredBrief;
+    try {
+      const raw = await synthesize(prompt, cfg.briefModel);
+      brief = parseStructuredBrief(raw);
+      if (!brief.items.length) brief = buildFallbackBrief(signals);
+    } catch {
+      brief = buildFallbackBrief(signals);
+    }
+
+    const dateLabel = now.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit", weekday: "short" });
+    const title = `Overload 主动工作台 · ${dateLabel}`;
+    const card = buildInteractiveBriefCard(title, brief, sourceLine, "blue");
+
+    if (options?.dryRun) {
+      return { brief, signals };
+    }
+    const messageId = await send(card);
+    const allowLegacy = cfg.stateDir === defaultProactiveStateDir();
+    const state = loadPulseNotifyState(store, allowLegacy);
+    state.lastBriefAt = now.toISOString();
+    state.lastBriefDay = localCalendarDay(now);
+    for (const item of signals.items) {
+      if (item.source !== "overload") state.notifiedIds[item.id] = state.lastBriefAt;
+    }
+    savePulseNotifyState(store, state, now.getTime());
+    return { messageId, brief, signals };
+  } finally {
+    if (ownsStore) store.close();
+  }
+}
+
+export interface RunWatchOptions {
+  dryRun?: boolean;
+  stateDir?: string;
+  controlPath?: string;
+  store?: ProactiveStore;
+  now?: Date;
+  skipInvestScan?: boolean;
+  collectFn?: (windowHours: number, options?: CollectHighSignalOptions) => Promise<CollectedSignals>;
+  sendCard?: (card: Record<string, unknown>) => Promise<string>;
+}
+
+export async function runWatch(
+  options?: RunWatchOptions,
+): Promise<{ pushed: boolean; count: number; messageId?: string; reason?: string; signals?: CollectedSignals }> {
+  const now = options?.now ?? new Date();
+  const cfg = loadProactiveConfig(options?.stateDir, { controlPath: options?.controlPath });
+  if (!options?.dryRun && isQuietHours(now, cfg.quietStart, cfg.quietEnd)) {
     return { pushed: false, count: 0, reason: "quiet_hours" };
   }
-  const cfg = loadProactiveConfig();
-  const store = new ProactiveStore(cfg.stateDir);
-  let signals: CollectedSignals;
-  try {
-    signals = await collectHighSignal(2, { store, localInboxDir: cfg.sources.localInbox });
-  } finally {
-    store.close();
+  if (!options?.skipInvestScan) {
+    try {
+      await runInvestSignalScan(Boolean(options?.dryRun));
+    } catch {}
   }
-  const state = loadState();
-  const freshUrgent: SignalItem[] = signals.items.filter(it => it.urgent && !state.notifiedIds[it.id]);
-  if (!freshUrgent.length) {
-    return { pushed: false, count: 0, reason: "no_new_urgent_signals" };
-  }
-  const brief: StructuredBrief = {
-    overview: `检测到 ${freshUrgent.length} 条新的高优先信号，可一键交给 Agent 接手处理：`,
-    items: freshUrgent.slice(0, 4).map(it => {
-      const isInvest = it.source === "invest";
-      return {
-        category: it.source === "overload" ? "Overload" : isInvest ? "投研动态" : it.source,
-        title: it.title.slice(0, 50),
-        fact: it.summary.slice(0, 140),
-        suggestion: isInvest
-          ? "建议立即由 Agent 在 /Users/example/plugins/invest 按只读契约核查报告与阻塞项。"
-          : "建议立即由 Agent 核查上下文并给出可执行方案。",
-        actionLabel: isInvest ? "查看投研" : "立即接手",
-        actionPrompt: isInvest
-          ? `请在 /Users/example/plugins/invest 按 AGENTS.md 契约核查这条投研强信号（严禁自动下单或未经确认入库）：\n标题：${it.title}\n详情：${it.summary}`
-          : `请立即接手处理这条高优先信号：\n标题：${it.title}\n来源：${it.source}\n详情：${it.summary}`,
-        ignoreRule: `忽略来自 ${it.source} 的类似提醒：${it.title.slice(0, 40)}`,
-      };
-    }),
-  };
-  const sourceLine = signals.sources.map(s => `${s.source}:${s.ok ? s.count : "ERR"}`).join(" · ");
-  const card = buildInteractiveBriefCard("Overload 强信号提醒", brief, sourceLine, "orange");
+  const ownsStore = !options?.store;
+  const store = options?.store ?? new ProactiveStore(cfg.stateDir, { controlPath: cfg.controlPath });
+  const collect = options?.collectFn ?? collectHighSignal;
+  const send = options?.sendCard ?? sendFeishuInteractiveCard;
 
-  if (options?.dryRun) {
-    console.log(JSON.stringify(brief, null, 2));
-    return { pushed: false, count: freshUrgent.length, reason: "dry_run" };
+  try {
+    const signals = await collect(2, {
+      store,
+      includeOverloadContext: false,
+      sources: cfg.sources,
+      localInboxDir: cfg.sources.localInbox,
+      now,
+    });
+    const allowLegacy = cfg.stateDir === defaultProactiveStateDir();
+    const state = loadPulseNotifyState(store, allowLegacy);
+    const freshUrgent: SignalItem[] = filterExternalUrgentSignals(signals.items, state.notifiedIds);
+    if (!freshUrgent.length) {
+      return { pushed: false, count: 0, reason: "no_new_urgent_signals", signals };
+    }
+    const brief: StructuredBrief = {
+      overview: `检测到 ${freshUrgent.length} 条新的外部高优先信号，可一键交给 Agent 接手处理：`,
+      items: freshUrgent.slice(0, 4).map(it => {
+        const isInvest = it.source === "invest";
+        return {
+          category: isInvest ? "投研动态" : it.source,
+          title: it.title.slice(0, 50),
+          fact: it.summary.slice(0, 140),
+          suggestion: isInvest
+            ? "建议立即由 Agent 在 /Users/example/plugins/invest 按只读契约核查报告与阻塞项。"
+            : "建议立即由 Agent 核查上下文并给出可执行方案。",
+          actionLabel: isInvest ? "查看投研" : "立即接手",
+          actionPrompt: isInvest
+            ? `请在 /Users/example/plugins/invest 按 AGENTS.md 契约核查这条投研强信号（严禁自动下单或未经确认入库）：\n标题：${it.title}\n详情：${it.summary}`
+            : `请立即接手处理这条高优先信号：\n标题：${it.title}\n来源：${it.source}\n详情：${it.summary}`,
+          ignoreRule: `忽略来自 ${it.source} 的类似提醒：${it.title.slice(0, 40)}`,
+        };
+      }),
+    };
+    const sourceLine = signals.sources.map(s => `${s.source}:${s.ok ? s.count : "ERR"}`).join(" · ");
+    const card = buildInteractiveBriefCard("Overload 外部强信号提醒", brief, sourceLine, "orange");
+
+    if (options?.dryRun) {
+      return { pushed: false, count: freshUrgent.length, reason: "dry_run", signals };
+    }
+    const messageId = await send(card);
+    const nowIso = now.toISOString();
+    for (const it of freshUrgent) state.notifiedIds[it.id] = nowIso;
+    savePulseNotifyState(store, state, now.getTime());
+    return { pushed: true, count: freshUrgent.length, messageId, signals };
+  } finally {
+    if (ownsStore) store.close();
   }
-  const messageId = await sendFeishuInteractiveCard(card);
-  const nowIso = new Date().toISOString();
-  for (const it of freshUrgent) state.notifiedIds[it.id] = nowIso;
-  saveState(state);
-  return { pushed: true, count: freshUrgent.length, messageId };
 }
