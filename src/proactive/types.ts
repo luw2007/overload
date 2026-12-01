@@ -1,0 +1,337 @@
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+export type ModelRole = "routine" | "complex" | "review";
+export type ModelStage = "discover" | "plan" | "execute" | "verify" | "adjudicate";
+export type Difficulty = "routine" | "complex" | "adjudication";
+
+export interface ModelSelection {
+  role: ModelRole;
+  model: string;
+  effort: "medium" | "xhigh";
+  maxOutputTokens: number;
+  inputTokenTarget: number;
+}
+
+export interface ModelRoutingConfig {
+  routine: ModelSelection;
+  complex: ModelSelection;
+  review: ModelSelection;
+  maxHighCallsPerDay: number;
+  highReserve: number;
+  maxCallsPerRun: number;
+  maxCallsPerTask: number;
+  maxToolsPerTask: number;
+  highConcurrency: number;
+}
+
+export interface ProactiveConfig {
+  stateDir: string;
+  pollSeconds: number;
+  concurrency: number;
+  maxRunsPerDay: number;
+  maxRunSeconds: number;
+  maxAttempts: number;
+  routing: ModelRoutingConfig;
+  sourceLimit: number;
+  sources: {
+    calendar: boolean;
+    mail: boolean;
+    messages: boolean;
+    documents: boolean;
+    tasks: boolean;
+    github: boolean;
+    repositories: string[];
+    localInbox: string;
+  };
+  paused: boolean;
+  github?: { account: string; repository: string };
+}
+
+export interface Observation {
+  id: string;
+  source: string;
+  externalId: string;
+  title: string;
+  body: string;
+  url?: string;
+  occurredAt: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface SourceResult {
+  source: string;
+  observations: Observation[];
+  cursor?: string;
+  coverage: "complete" | "partial";
+  details?: string;
+}
+
+export interface SourceHealthRecord {
+  source: string;
+  status: "healthy" | "error";
+  lastSuccessAt: string | null;
+  error: string | null;
+  coverage: string | null;
+  details: string | null;
+}
+
+export type TaskStatus =
+  | "inbox"
+  | "ready"
+  | "running"
+  | "waiting_approval"
+  | "retry_wait"
+  | "blocked"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export interface PlanNode {
+  id: string;
+  title: string;
+  instructions: string;
+  kind: "analyze" | "research" | "document" | "code";
+  dependencies: string[];
+}
+
+export interface Task {
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  level: number;
+  priority: number;
+  status: TaskStatus;
+  sourceIds: string[];
+  parentId?: string;
+  dependencies: string[];
+  createdAt: string;
+  updatedAt: string;
+  attempts: number;
+  nextRunAt?: string;
+  error?: string;
+  artifact?: string;
+  plan?: PlanNode[];
+  dedupeKey?: string;
+}
+
+export interface Run {
+  id: string;
+  taskId: string;
+  runtime: string;
+  status: string;
+  startedAt: string;
+  endedAt?: string;
+  attempt?: number;
+  error?: string;
+  usage?: unknown;
+  workspace?: string;
+  artifact?: string;
+}
+
+export interface ToolRecord {
+  id: string;
+  runId: string;
+  name: string;
+  input: unknown;
+  output: unknown;
+  status: string;
+  createdAt: string;
+}
+
+export type ActionKind =
+  | "deliver_local"
+  | "lark_message"
+  | "lark_task"
+  | "github_comment"
+  | "github_pull_request";
+
+export interface Action {
+  kind: ActionKind;
+  payload: Record<string, unknown>;
+}
+
+export type ApprovalStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "executing"
+  | "succeeded"
+  | "failed"
+  | "uncertain";
+
+export interface Approval {
+  id: string;
+  taskId: string;
+  action: Action;
+  digest: string;
+  status: ApprovalStatus;
+  createdAt: string;
+  updatedAt: string;
+  result?: unknown;
+}
+
+export interface EventRecord {
+  id: string;
+  kind: string;
+  message: string;
+  entityId?: string;
+  data?: unknown;
+  createdAt: string;
+}
+
+export interface DiscoveredTask {
+  title: string;
+  description: string;
+  category: string;
+  level: number;
+  priority: number;
+  sourceIds: string[];
+  dedupeKey?: string;
+  difficulty?: "routine" | "complex";
+  routingReason?: string;
+}
+
+export interface ExecutionResult {
+  status: "done" | "waiting_approval" | "blocked";
+  artifact?: string;
+  summary: string;
+  plan?: PlanNode[];
+  actions?: Action[];
+  context?: unknown;
+  discoveredTasks?: DiscoveredTask[];
+}
+
+export const DEFAULT_ROUTING: ModelRoutingConfig = {
+  routine: {
+    role: "routine",
+    model: "group/work",
+    effort: "medium",
+    maxOutputTokens: 2048,
+    inputTokenTarget: 6000,
+  },
+  complex: {
+    role: "complex",
+    model: "group/work",
+    effort: "xhigh",
+    maxOutputTokens: 4096,
+    inputTokenTarget: 12000,
+  },
+  review: {
+    role: "review",
+    model: "group/work",
+    effort: "xhigh",
+    maxOutputTokens: 2048,
+    inputTokenTarget: 10000,
+  },
+  maxHighCallsPerDay: 24,
+  highReserve: 6,
+  maxCallsPerRun: 6,
+  maxCallsPerTask: 8,
+  maxToolsPerTask: 10,
+  highConcurrency: 1,
+};
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+export function defaultProactiveStateDir(): string {
+  return process.env.OVERLOAD_PROACTIVE_DIR || join(homedir(), ".overload", "proactive");
+}
+
+export function loadProactiveConfig(stateDirOverride?: string): ProactiveConfig {
+  const overloadDir = join(homedir(), ".overload");
+  const stateDir = stateDirOverride || defaultProactiveStateDir();
+  const defaults: ProactiveConfig = {
+    stateDir,
+    pollSeconds: 900,
+    concurrency: 2,
+    maxRunsPerDay: 40,
+    maxRunSeconds: 300,
+    maxAttempts: 3,
+    routing: structuredClone(DEFAULT_ROUTING),
+    sourceLimit: 30,
+    sources: {
+      calendar: true,
+      mail: true,
+      messages: true,
+      documents: true,
+      tasks: true,
+      github: true,
+      repositories: [
+        "/Users/example/go/src/example.com/lark_admin/project-repo",
+        "/Users/example/ai/overload",
+        "/Users/example/plugins/invest",
+      ],
+      localInbox: join(overloadDir, "inbox"),
+    },
+    paused: false,
+    github: { account: "luw2007", repository: "luw2007/overload" },
+  };
+
+  const configPath = join(stateDir, "config.json");
+  if (!existsSync(configPath)) return defaults;
+
+  try {
+    const raw = JSON.parse(readFileSync(configPath, "utf8"));
+    if (!isRecord(raw)) return defaults;
+    const sources = isRecord(raw.sources) ? raw.sources : {};
+    const github = isRecord(raw.github)
+      && typeof raw.github.account === "string"
+      && typeof raw.github.repository === "string"
+      ? { account: raw.github.account, repository: raw.github.repository }
+      : defaults.github;
+
+    const mergedRouting: ModelRoutingConfig = structuredClone(defaults.routing);
+    if (isRecord(raw.routing)) {
+      const r = raw.routing;
+      if (typeof r.maxHighCallsPerDay === "number") {
+        mergedRouting.maxHighCallsPerDay = Math.min(defaults.routing.maxHighCallsPerDay, Math.max(1, Math.floor(r.maxHighCallsPerDay)));
+      }
+      if (typeof r.highReserve === "number") {
+        mergedRouting.highReserve = Math.min(mergedRouting.maxHighCallsPerDay, Math.max(0, Math.floor(r.highReserve)));
+      }
+      if (typeof r.maxCallsPerRun === "number") {
+        mergedRouting.maxCallsPerRun = Math.min(defaults.routing.maxCallsPerRun, Math.max(1, Math.floor(r.maxCallsPerRun)));
+      }
+      if (typeof r.maxCallsPerTask === "number") {
+        mergedRouting.maxCallsPerTask = Math.min(defaults.routing.maxCallsPerTask, Math.max(1, Math.floor(r.maxCallsPerTask)));
+      }
+      if (typeof r.maxToolsPerTask === "number") {
+        mergedRouting.maxToolsPerTask = Math.min(defaults.routing.maxToolsPerTask, Math.max(1, Math.floor(r.maxToolsPerTask)));
+      }
+    }
+
+    return {
+      ...defaults,
+      pollSeconds: typeof raw.pollSeconds === "number" ? Math.max(60, Math.floor(raw.pollSeconds)) : defaults.pollSeconds,
+      concurrency: typeof raw.concurrency === "number" ? Math.max(1, Math.min(4, Math.floor(raw.concurrency))) : defaults.concurrency,
+      maxRunsPerDay: typeof raw.maxRunsPerDay === "number" ? Math.max(1, Math.floor(raw.maxRunsPerDay)) : defaults.maxRunsPerDay,
+      maxRunSeconds: typeof raw.maxRunSeconds === "number" ? Math.max(30, Math.floor(raw.maxRunSeconds)) : defaults.maxRunSeconds,
+      maxAttempts: typeof raw.maxAttempts === "number" ? Math.max(1, Math.min(5, Math.floor(raw.maxAttempts))) : defaults.maxAttempts,
+      sourceLimit: typeof raw.sourceLimit === "number" ? Math.max(5, Math.min(100, Math.floor(raw.sourceLimit))) : defaults.sourceLimit,
+      paused: typeof raw.paused === "boolean" ? raw.paused : defaults.paused,
+      routing: mergedRouting,
+      github,
+      sources: {
+        calendar: typeof sources.calendar === "boolean" ? sources.calendar : defaults.sources.calendar,
+        mail: typeof sources.mail === "boolean" ? sources.mail : defaults.sources.mail,
+        messages: typeof sources.messages === "boolean" ? sources.messages : defaults.sources.messages,
+        documents: typeof sources.documents === "boolean" ? sources.documents : defaults.sources.documents,
+        tasks: typeof sources.tasks === "boolean" ? sources.tasks : defaults.sources.tasks,
+        github: typeof sources.github === "boolean" ? sources.github : defaults.sources.github,
+        repositories: Array.isArray(sources.repositories)
+          ? sources.repositories.filter((v): v is string => typeof v === "string" && v.length > 0)
+          : defaults.sources.repositories,
+        localInbox: typeof sources.localInbox === "string" && sources.localInbox.trim()
+          ? sources.localInbox.trim()
+          : defaults.sources.localInbox,
+      },
+    };
+  } catch {
+    return defaults;
+  }
+}
