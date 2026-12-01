@@ -638,10 +638,9 @@
             <input name="concurrency" type="number" min="1" max="4" value="${e(c.concurrency)}" required>
           </label>
         </div>
-        <label class="pulse-check">
-          <input name="applyLaunchd" type="checkbox" checked>
-          保存时同步更新本机 <code>app.overload.pulse.plist</code> 周期（当前状态：${ld.pulseInstalled ? '已安装' : '未安装'}${ld.legacyInstalled ? ' · 检测到旧版 watch/brief 待清理' : ''}）
-        </label>
+        <p class="muted">
+          本机 <code>app.overload.pulse.plist</code> 唤醒周期由 <code>scripts/install-launchd.sh</code> 统一管理（当前状态：${ld.pulseInstalled ? '已安装' : '未安装'}${ld.legacyInstalled ? ' · 检测到旧版 watch/brief 待清理' : ''}）。
+        </p>
       </section>
 
       <section class="review-panel">
@@ -1308,7 +1307,6 @@
           maxRunsPerDay: Number(form.elements.maxRunsPerDay.value),
           concurrency: Number(form.elements.concurrency.value),
           briefModel: form.elements.briefModel.value.trim(),
-          applyLaunchd: form.elements.applyLaunchd.checked,
           sources: {
             calendar: form.elements.src_calendar.checked,
             messages: form.elements.src_messages.checked,
@@ -1331,9 +1329,8 @@
             check_expiring_assessments: form.elements.investCheckExpiring.checked,
           },
         };
-        const saved = await post('/api/proactive/config', payload);
-        const synced = saved.launchdSynced?.length ? `（已同步 launchd: ${saved.launchdSynced.join(', ')}）` : '';
-        state.pulseNotice = `配置已保存${synced}`;
+        await post('/api/proactive/config', payload);
+        state.pulseNotice = '配置已保存';
       } finally {
         state.pulseBusy = null;
         await refresh();

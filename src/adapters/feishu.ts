@@ -141,7 +141,7 @@ function decisionLines(decision: NonNullable<ChannelMessage["decision"]>, labels
    : new Date(decision.expiresAt + 8 * 3_600_000).toISOString().slice(0, 19).replace("T", " ") + " (UTC+8)";
  if (labels.length) {
   lines.push(`请点击下方按钮：${labels.map((label) => `「${label}」`).join(" 或 ")}。`);
-  if (deadline) lines.push(decision.detail ? `授权有效期至 ${deadline}。` : `有效期至 ${deadline}；到期前未处理则不会执行，卡片将变为 Expired。`);
+  if (deadline) lines.push(decision.itemId.startsWith("grant:") ? `授权有效期至 ${deadline}。` : `有效期至 ${deadline}；到期前未处理则不会执行，卡片将变为 Expired。`);
  } else if (decision.state === "Expired") {
   lines.push(`审批已过期${deadline ? `（有效期至 ${deadline}）` : ""}，被拦截的操作没有执行。`);
  } else if (decision.state === "Denied") {

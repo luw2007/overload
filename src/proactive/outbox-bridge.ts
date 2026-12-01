@@ -18,7 +18,7 @@ import {
 import { executeProactiveAction } from "./actions";
 import { validateGithubAction } from "./github-action";
 import type { ActionExecutionResult } from "./github-action";
-import type { ProactiveStore } from "./store";
+import { payloadDigest, type ProactiveStore } from "./store";
 import { isRecord, type Action, type Approval, type ProactiveConfig, type Task } from "./types";
 
 export const PROACTIVE_ATTENTION_PREFIX = "proactive:";
@@ -342,7 +342,7 @@ export async function reconcileProactiveOutbox(
     const execAction = options?.executeAction ?? executeProactiveAction;
     const results: ReconcileOutboxItemResult[] = [];
 
-    const candidates = store.listApprovals().filter(a => a.status === "pending" || a.status === "approved");
+    const candidates = store.listApprovals().filter(a => a.status === "pending" || a.status === "approved" || a.status === "uncertain");
     for (const candidate of candidates) {
       const now = options?.now ?? Date.now();
       const task = store.getTask(candidate.taskId);
@@ -416,6 +416,78 @@ export async function reconcileProactiveOutbox(
       }
 
       if (consumed.answer !== "approve") continue;
+
+      if (candidate.status === "uncertain") {
+        const existingItem = getAttention(db, proactiveAttentionId(candidate.id));
+        const needsProjection = Boolean(existingItem && existingItem.effect_state !== "unknown");
+        const needsTaskBlock = Boolean(task && task.status === "waiting_approval");
+        if (!needsProjection && !needsTaskBlock) continue;
+
+        const errText =
+          isRecord(candidate.result) && typeof candidate.result.error === "string"
+            ? candidate.result.error
+            : "Outbox action outcome is unknown after process interruption; do not retry.";
+        store.atomic(() => {
+          const freshTask = store.getTask(candidate.taskId);
+          if (freshTask && freshTask.status === "waiting_approval") {
+            store.updateTask(freshTask.id, { status: "blocked", error: errText });
+            if (freshTask.parentId) store.refreshParent(freshTask.parentId);
+          }
+          if (needsProjection) {
+            observeAndProjectReceiptEffect(db, {
+              receiptId: consumed!.receiptId,
+              toolCallId,
+              attemptId: candidate.id,
+              state: "unknown",
+              evidence: {
+                approval_id: candidate.id,
+                action_kind: candidate.action.kind,
+                digest: candidate.digest,
+                result: candidate.result ?? null,
+                reason: errText,
+              },
+              observedAt: now,
+            });
+          }
+        });
+        results.push({ approval: candidate, decision: "approve" });
+        continue;
+      }
+
+      // Recompute canonical SHA-256 digest and cross-check against both DB row and approval target scope.
+      const recomputedDigest = payloadDigest(candidate.action);
+      const targetDigest = typeof target.scope.digest === "string" ? target.scope.digest : "";
+      if (recomputedDigest !== candidate.digest || (targetDigest && targetDigest !== recomputedDigest)) {
+        const errMsg = `Outbox payload digest mismatch: expected ${targetDigest || candidate.digest}, got ${recomputedDigest}`;
+        const failedApproval = store.atomic(() => {
+          db.query("UPDATE proactive_approvals SET status='failed',result=?,updated_at=? WHERE id=? AND status IN ('pending','approved')")
+            .run(JSON.stringify({ error: errMsg }), new Date(now).toISOString(), candidate.id);
+          const fin = store.getApproval(candidate.id) ?? candidate;
+          const t = store.getTask(fin.taskId);
+          if (t && t.status !== "cancelled") {
+            store.updateTask(t.id, { status: "blocked", error: errMsg });
+            if (t.parentId) store.refreshParent(t.parentId);
+          }
+          observeAndProjectReceiptEffect(db, {
+            receiptId: consumed!.receiptId,
+            toolCallId,
+            attemptId: candidate.id,
+            state: "failed",
+            evidence: {
+              approval_id: candidate.id,
+              action_kind: candidate.action.kind,
+              digest: candidate.digest,
+              recomputed_digest: recomputedDigest,
+              target_digest: targetDigest || null,
+              reason: errMsg,
+            },
+            observedAt: now,
+          });
+          return fin;
+        });
+        results.push({ approval: failedApproval, execution: { status: "failed", result: { error: errMsg } }, decision: "approve" });
+        continue;
+      }
 
       // Pre-execution GitHub policy revalidation (before any external write occurs).
       if (candidate.action.kind === "github_comment" || candidate.action.kind === "github_pull_request") {

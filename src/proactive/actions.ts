@@ -5,7 +5,7 @@ import { link, mkdir, open, readFile, realpath, unlink } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { executeGithubPullRequest, readGithubPolicy, validateGithubAction, type ActionExecutionResult } from "./github-action";
 import { submitAndReconcileOutboxDecision } from "./outbox-bridge";
-import type { ProactiveStore } from "./store";
+import { payloadDigest, type ProactiveStore } from "./store";
 import { isRecord, type Approval, type ProactiveConfig } from "./types";
 
 type CommandResult = { stdout: string; stderr: string; code: number | null };
@@ -234,6 +234,7 @@ export async function executeProactiveAction(
     !persisted
     || persisted.status !== "executing"
     || persisted.digest !== approval.digest
+    || payloadDigest(persisted.action) !== persisted.digest
     || JSON.stringify(persisted.action) !== JSON.stringify(approval.action)
   ) {
     return failed("Claimed immutable approval envelope does not match store");

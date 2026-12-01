@@ -86,26 +86,6 @@ function updateInvestSignalsGlobals(signalsPath: string, patch: Record<string, u
   return true;
 }
 
-function syncPulseLaunchdInterval(config: ProactiveConfig): string[] {
-  const synced: string[] = [];
-  if (!existsSync(PULSE_PLIST)) return synced;
-  const src = readFileSync(PULSE_PLIST, "utf8");
-  const next = src.replace(
-    /(<key>StartInterval<\/key>\s*<integer>)\d+(<\/integer>)/,
-    `$1${config.pollSeconds}$2`,
-  );
-  if (next !== src) {
-    writeFileSync(PULSE_PLIST, next, { mode: 0o644 });
-    const uid = typeof process.getuid === "function" ? process.getuid() : null;
-    if (uid !== null) {
-      Bun.spawnSync(["/bin/launchctl", "bootout", `gui/${uid}/app.overload.pulse`], { stdout: "ignore", stderr: "ignore" });
-      Bun.spawnSync(["/bin/launchctl", "bootstrap", `gui/${uid}`, PULSE_PLIST], { stdout: "ignore", stderr: "ignore" });
-    }
-    synced.push("pulse");
-  }
-  return synced;
-}
-
 export interface ProactiveRouteOptions {
   stateDir?: string;
   controlPath?: string;
@@ -365,7 +345,7 @@ export async function proactiveRoute(
       if (isRecord(body.investSignals)) {
         investUpdated = updateInvestSignalsGlobals(signalsPath, body.investSignals);
       }
-      const launchdSynced = body.applyLaunchd === true && !options?.stateDir ? syncPulseLaunchdInterval(next) : [];
+      const launchdSynced: string[] = [];
       const reloaded = loadProactiveConfig(options?.stateDir, {
         controlPath: options?.controlPath,
         actor: options?.actor,

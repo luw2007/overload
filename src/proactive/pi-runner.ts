@@ -110,6 +110,7 @@ export async function delegateTaskToOrchestrator(
       `- Repository: \`${repo}\``,
       `- BaseRef: \`${baseRef}\``,
       `- DispatchedAt: ${new Date().toISOString()}`,
+      `- Note: Handoff only; track execution & PR status in Overload Orchestrator (/works).`,
     ].join("\n");
     await writeFile(artifactPath, md, { mode: 0o600 });
     store.recordTool({
@@ -122,7 +123,7 @@ export async function delegateTaskToOrchestrator(
     return finishCheckpoint(task, store, state, {
       status: "done",
       artifact: artifactPath,
-      summary: `Delegated repository task to Overload Orchestrator (${orchTask.task_id})`,
+      summary: `Delegated repository task to Overload Orchestrator (${orchTask.task_id}) — handoff only; track final status in Orchestrator /works`,
     });
   } finally {
     orchDb.close();
