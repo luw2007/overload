@@ -683,11 +683,11 @@ export function ingestSignalsToStore(signals: CollectedSignals, store: Proactive
     }
     const obs = signals.items
       .filter(it => it.source === s.source)
-      .map(it => ({
-        id: it.id,
+      .map((it, idx) => ({
+        id: it.id.trim() || `${s.source}:${idx}`,
         source: s.source,
-        externalId: it.id,
-        title: it.title,
+        externalId: it.id.trim() || `${s.source}:${idx}`,
+        title: it.title.trim() || "(无标题)",
         body: it.summary,
         url: it.url,
         occurredAt: it.occurredAt ?? signals.collectedAt,
