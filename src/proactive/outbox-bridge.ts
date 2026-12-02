@@ -12,9 +12,26 @@ import {
   observeAndProjectReceiptEffect,
   receipt,
   reconcileExtensionGateClosures,
+  getExternalMessageReceipt,
+  markExternalMessageRecalled,
+  recordExternalMessageReceipt,
   registerTarget,
   writeHumanAnswer,
+  type ExternalMessageReceipt,
+  type MarkExternalMessageRecalledInput,
+  type MarkExternalMessageRecalledResult,
+  type RecordExternalMessageReceiptInput,
 } from "../decision-bot/mailbox";
+
+export {
+  getExternalMessageReceipt,
+  markExternalMessageRecalled,
+  recordExternalMessageReceipt,
+  type ExternalMessageReceipt,
+  type MarkExternalMessageRecalledInput,
+  type MarkExternalMessageRecalledResult,
+  type RecordExternalMessageReceiptInput,
+};
 import { executeProactiveAction } from "./actions";
 import { validateGithubAction } from "./github-action";
 import type { ActionExecutionResult } from "./github-action";
@@ -305,6 +322,7 @@ export function projectOutboxApproval(
         decision_mode: "human_only",
         evidence: {
           target_version: target.targetVersion,
+          gate_epoch: target.gateEpoch,
           approval_id: approval.id,
           task_id: approval.taskId,
           task_title: task?.title ?? null,
@@ -631,6 +649,23 @@ export async function reconcileProactiveOutbox(
           },
           observedAt,
         });
+        if (execution.status === "succeeded" && isRecord(execution.result)) {
+          const extId =
+            typeof execution.result.externalMessageId === "string" && execution.result.externalMessageId.trim()
+              ? execution.result.externalMessageId.trim()
+              : typeof execution.result.messageId === "string" && execution.result.messageId.trim()
+                ? execution.result.messageId.trim()
+                : "";
+          if (extId) {
+            recordExternalMessageReceipt(db, {
+              receiptId: consumed!.receiptId,
+              consumerOwner: "proactive",
+              approvalId: candidate.id,
+              externalMessageId: extId,
+              nowIso: new Date(observedAt).toISOString(),
+            });
+          }
+        }
         return fin;
       });
       results.push({ approval: finished, execution, decision: "approve" });
@@ -659,6 +694,7 @@ export async function submitAndReconcileOutboxDecision(
   store: ProactiveStore,
   options?: {
     actor?: string;
+    expectedGateEpoch?: number;
     executeAction?: (approval: Approval, config: ProactiveConfig, store: ProactiveStore) => Promise<ActionExecutionResult>;
   },
 ): Promise<{ approval: Approval; execution?: ActionExecutionResult }> {
@@ -688,6 +724,7 @@ export async function submitAndReconcileOutboxDecision(
     actor,
     Date.now(),
     target.targetVersion,
+    options?.expectedGateEpoch !== undefined ? { expectedGateEpoch: options.expectedGateEpoch } : undefined,
   );
   if (!written.ok) {
     throw new Error(`Outbox decision rejected: ${written.reason}`);

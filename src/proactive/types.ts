@@ -1,9 +1,21 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { WorkAuthority, WorkOrigin } from "../control/types";
-import { defaultMailboxPath } from "../decision-bot/mailbox";
-import { loadDomains } from "./domains";
+
+export {
+  migrateLegacyProactiveControlDbIfNeeded,
+  type LegacyControlDbMigrationResult,
+} from "./control-db-migration";
 
 export type ModelRole = "routine" | "complex" | "review";
 export type ModelStage = "discover" | "plan" | "execute" | "verify" | "adjudicate";
@@ -254,22 +266,83 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+export function defaultOverloadStateDir(): string {
+  return process.env.OVERLOAD_STATE_DIR?.trim() || join(homedir(), ".overload");
+}
+
 export function defaultProactiveStateDir(): string {
-  return process.env.OVERLOAD_PROACTIVE_DIR || join(homedir(), ".overload", "proactive");
+  return process.env.OVERLOAD_PROACTIVE_DIR?.trim() || join(defaultOverloadStateDir(), "proactive");
+}
+
+/**
+ * Resolves the single authoritative SQLite control database (`orchestrator-answers.db`)
+ * shared across Web, Adapter daemon, and Proactive modules (INV-03).
+ */
+export function resolveControlDbPath(stateDir?: string): string {
+  const trimmed = stateDir?.trim();
+  const overloadHome = defaultOverloadStateDir();
+  const defaultNestedProactive = join(overloadHome, "proactive");
+  const envOverride =
+    process.env.OVERLOAD_CONTROL_PATH?.trim() ||
+    process.env.OVERLOAD_ANSWERS_PATH?.trim();
+
+  if (!trimmed) {
+    return envOverride || join(overloadHome, "orchestrator-answers.db");
+  }
+
+  if (!process.env.OVERLOAD_PROACTIVE_DIR?.trim() && trimmed === defaultNestedProactive) {
+    return envOverride || join(overloadHome, "orchestrator-answers.db");
+  }
+
+  if (trimmed === overloadHome && envOverride) {
+    return envOverride;
+  }
+
+  return join(trimmed, "orchestrator-answers.db");
 }
 
 export function defaultProactiveControlPath(stateDirOverride?: string): string {
-  if (stateDirOverride && stateDirOverride !== defaultProactiveStateDir()) {
-    return join(stateDirOverride, "control.db");
+  return resolveControlDbPath(stateDirOverride);
+}
+
+function loadDomainRepositories(overloadDir: string): string[] {
+  try {
+    const req = createRequire(import.meta.url);
+    const domainsMod = req("./domains") as {
+      loadDomains?: (dir: string) => Array<{ cwd?: string }>;
+    };
+    if (typeof domainsMod?.loadDomains === "function") {
+      return domainsMod
+        .loadDomains(overloadDir)
+        .map(d => d.cwd)
+        .filter((v): v is string => typeof v === "string" && v.length > 0);
+    }
+  } catch {
+    // Fallback to direct domains.json inspection if ./domains is unavailable
   }
-  return process.env.OVERLOAD_ANSWERS_PATH?.trim() || defaultMailboxPath;
+
+  const domainsPath = join(overloadDir, "domains.json");
+  if (!existsSync(domainsPath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(domainsPath, "utf8")) as unknown;
+    const list = Array.isArray(parsed)
+      ? parsed
+      : isRecord(parsed) && Array.isArray(parsed.domains)
+        ? parsed.domains
+        : [];
+    return list
+      .map(entry => (isRecord(entry) && typeof entry.cwd === "string" ? entry.cwd.trim() : ""))
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
 }
 
 export function loadProactiveConfig(
   stateDirOverride?: string,
   options?: { controlPath?: string; actor?: string },
 ): ProactiveConfig {
-  const overloadDir = join(homedir(), ".overload");
+  const overloadDir = defaultOverloadStateDir();
   const stateDir = stateDirOverride || defaultProactiveStateDir();
   const controlPath = options?.controlPath?.trim() || defaultProactiveControlPath(stateDirOverride);
   const envActor = options?.actor?.trim() || process.env.OVERLOAD_ACTOR?.trim() || "";
@@ -296,7 +369,7 @@ export function loadProactiveConfig(
       documents: true,
       tasks: true,
       github: true,
-      repositories: loadDomains(overloadDir).map(d => d.cwd),
+      repositories: loadDomainRepositories(overloadDir),
       localInbox: join(overloadDir, "inbox"),
     },
     paused: false,
@@ -396,5 +469,8 @@ export function saveProactiveConfig(config: ProactiveConfig): void {
   mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
   const configPath = join(config.stateDir, "config.json");
   const { stateDir: _stateDir, controlPath: _controlPath, ...serializable } = config;
-  writeFileSync(configPath, JSON.stringify(serializable, null, 2) + "\n", { mode: 0o600 });
+  const tmpPath = `${configPath}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(serializable, null, 2) + "\n", { mode: 0o600 });
+  chmodSync(tmpPath, 0o600);
+  renameSync(tmpPath, configPath);
 }

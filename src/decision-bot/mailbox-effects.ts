@@ -52,9 +52,12 @@ function expectedGateItemId(target: ApprovalTarget): string {
 }
 
 function matchingActionGate(db: Database, target: ApprovalTarget, item: AttentionItem): boolean {
+  const versionMatches =
+    item.evidence.target_version === target.targetVersion
+    || (typeof item.evidence.gate_epoch === "number" && item.evidence.gate_epoch === target.gateEpoch);
   if (!isRetirableGateTarget(target)
     || item.item_id !== expectedGateItemId(target) || item.approval_id !== target.approvalId
-    || item.consumer_owner !== target.consumerOwner || item.evidence.target_version !== target.targetVersion
+    || item.consumer_owner !== target.consumerOwner || !versionMatches
     || (target.workId && target.workId !== item.work_id)
     || (target.contractRevision !== undefined && target.contractRevision !== item.contract_revision)) return false;
   const work = getWork(db, item.work_id);
@@ -93,7 +96,7 @@ export function observeAndProjectReceiptEffect(db: Database, observation: Effect
         reason: "gate_denied", actor: decision!.actor,
         evidence: { gate_outcome: "denied", tool_executed: false, gate_closure: {
           receipt_id: observation.receiptId, tool_call_id: observation.toolCallId,
-          target_version: target!.targetVersion, observed_at: accepted.observedAt, evidence: accepted.evidence,
+          target_version: target!.targetVersion, gate_epoch: target!.gateEpoch, observed_at: accepted.observedAt, evidence: accepted.evidence,
         } },
       }, accepted.observedAt);
     }
@@ -172,7 +175,7 @@ export function reconcileExtensionGateClosures(db: Database, now = Date.now()): 
       supersedeAttentionById(db, item.item_id, item.revision, {
         reason: `gate_${row.outcome}`, actor: "extension_gate_reconciler",
         evidence: { gate_outcome: row.outcome, tool_executed: false, gate_closure: {
-          target_version: target.targetVersion, expires_at: target.expiresAt, closed_at: now,
+          target_version: target.targetVersion, gate_epoch: target.gateEpoch, expires_at: target.expiresAt, closed_at: now,
         } },
       }, now);
       count++;
@@ -223,7 +226,7 @@ export function grantApproval(db: Database, owner: ConsumerOwner, id: string): {
   return db.query(`SELECT a.answer,a.actor FROM answers a LEFT JOIN answer_metadata m ON m.approval_id=a.approval_id
     JOIN approval_targets t ON t.approval_id=a.approval_id AND t.consumer_owner=?
     WHERE a.approval_id=? AND (m.consumer_owner=? OR m.consumer_owner IS NULL)
-    AND (m.target_version IS NULL OR m.target_version=t.target_version) LIMIT 1`).get(owner, id, owner) as { answer: string; actor: string } | null;
+    AND (m.target_version IS NULL OR m.target_version=t.target_version OR (m.gate_epoch IS NOT NULL AND m.gate_epoch=t.gate_epoch)) LIMIT 1`).get(owner, id, owner) as { answer: string; actor: string } | null;
 }
 
 export function registerResumeGrant(db: Database, input: {

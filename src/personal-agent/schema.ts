@@ -1,10 +1,11 @@
 import type { Database } from "bun:sqlite";
+import { tableColumns } from "../shared/sqlite-helpers";
 
 /**
  * Authoritative Personal-Agent tables co-located in Overload's single Control DB
- * (`orchestrator-answers.db`) so memory CAS, topic delegation, proactive claims,
- * and outcome return paths participate in atomic IMMEDIATE transactions with
- * `proactive_tasks` and `control_attention`.
+ * (`orchestrator-answers.db`) so memory CAS, revision history, topic delegation,
+ * Feishu thread anchors, proactive claims, and outcome return paths participate in
+ * atomic IMMEDIATE transactions with `proactive_tasks` and `control_attention`.
  */
 export const PERSONAL_AGENT_SCHEMA = `
   CREATE TABLE IF NOT EXISTS personal_memory_docs(
@@ -16,10 +17,20 @@ export const PERSONAL_AGENT_SCHEMA = `
     revision INTEGER NOT NULL DEFAULT 1,
     agent_writes TEXT NOT NULL DEFAULT 'enabled',
     deleted INTEGER NOT NULL DEFAULT 0,
-    max_bytes INTEGER NOT NULL DEFAULT 16384,
+    max_bytes INTEGER NOT NULL DEFAULT 32768,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY(resource, doc_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS personal_memory_revisions(
+    doc_key TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT 'owner',
+    summary TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(doc_key, revision)
   );
 
   CREATE TABLE IF NOT EXISTS personal_topics(
@@ -28,6 +39,9 @@ export const PERSONAL_AGENT_SCHEMA = `
     current_task_id TEXT,
     previous_task_ids TEXT NOT NULL DEFAULT '[]',
     last_invocation_id TEXT,
+    feishu_root_om_id TEXT,
+    feishu_omt_id TEXT,
+    allow_agent_writes INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -82,4 +96,40 @@ export const PERSONAL_AGENT_SCHEMA = `
 export function ensurePersonalAgentSchema(db: Database): void {
   db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
   db.exec(PERSONAL_AGENT_SCHEMA);
+
+  const topicCols = tableColumns(db, "personal_topics");
+  if (!topicCols.has("feishu_root_om_id")) {
+    db.exec("ALTER TABLE personal_topics ADD COLUMN feishu_root_om_id TEXT");
+  }
+  if (!topicCols.has("feishu_omt_id")) {
+    db.exec("ALTER TABLE personal_topics ADD COLUMN feishu_omt_id TEXT");
+  }
+  if (!topicCols.has("allow_agent_writes")) {
+    db.exec("ALTER TABLE personal_topics ADD COLUMN allow_agent_writes INTEGER NOT NULL DEFAULT 1");
+    db.exec(`
+      UPDATE personal_topics
+      SET allow_agent_writes = 0
+      WHERE topic_id IN (
+        SELECT doc_id FROM personal_memory_docs
+        WHERE resource = 'topics' AND agent_writes = 'disabled'
+      )
+    `);
+  }
+
+  const revisionCols = tableColumns(db, "personal_memory_revisions");
+  if (!revisionCols.has("actor")) {
+    db.exec("ALTER TABLE personal_memory_revisions ADD COLUMN actor TEXT NOT NULL DEFAULT 'owner'");
+  }
+  if (!revisionCols.has("summary")) {
+    db.exec("ALTER TABLE personal_memory_revisions ADD COLUMN summary TEXT NOT NULL DEFAULT ''");
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS personal_topics_feishu_root_om_idx
+      ON personal_topics(feishu_root_om_id);
+    CREATE INDEX IF NOT EXISTS personal_topics_feishu_omt_idx
+      ON personal_topics(feishu_omt_id);
+    CREATE INDEX IF NOT EXISTS personal_memory_revisions_lookup_idx
+      ON personal_memory_revisions(doc_key, revision DESC);
+  `);
 }

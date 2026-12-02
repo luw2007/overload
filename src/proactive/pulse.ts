@@ -9,6 +9,19 @@ import {
   runWatch,
   type StructuredBrief,
 } from "./brief";
+import {
+  evaluateAttentionBreaker,
+  type AttentionBreakerConfig,
+  type AttentionBreakerResult,
+  type AttentionBreakerState,
+  type AttentionCandidate,
+} from "./attention-breaker";
+import {
+  freezeEvidenceEnvelope,
+  type EvidenceEnvelope,
+  type EvidenceEnvelopeInput,
+  type FreezeEvidenceOptions,
+} from "./evidence-envelope";
 import type { CollectedSignals, CollectHighSignalOptions } from "./collect";
 import { distillDecisionFriction } from "./distill";
 import { OutcomeReturnPath, runPersonalAgentTick, type PersonalAgentTickSummary } from "../personal-agent";
@@ -63,7 +76,57 @@ export interface PulseSummary {
   personalAgent?: PersonalAgentTickSummary;
   zeroTokenShortCircuit?: boolean;
   distilledProposalId?: string | null;
+  attentionGate?: AttentionBreakerResult;
   heartbeatPath: string;
+}
+
+export type PulseSignalEvidenceInput =
+  | EvidenceEnvelopeInput
+  | {
+      readonly id: string;
+      readonly title: string;
+      readonly summary: string;
+      readonly source?: string;
+      readonly chatId?: string;
+      readonly messageIds?: readonly string[];
+      readonly quotes?: readonly string[];
+      readonly sourceLinks?: readonly string[];
+      readonly timestamp?: string | number | Date;
+      readonly capturedAt?: string | number | Date;
+    };
+
+/** Wave 3B Thin Wiring: evaluates INV-09 5-stage attention breaker for proactive pulse candidates. */
+export function evaluatePulseAttentionGate(
+  candidate: AttentionCandidate,
+  state: AttentionBreakerState,
+  config?: Partial<AttentionBreakerConfig>,
+): AttentionBreakerResult {
+  return evaluateAttentionBreaker(candidate, state, config);
+}
+
+/** Wave 3B Thin Wiring: freezes a proactive signal into a tamper-evident EvidenceEnvelope. */
+export function freezePulseSignalEvidence(
+  signal: PulseSignalEvidenceInput,
+  options?: FreezeEvidenceOptions,
+): EvidenceEnvelope {
+  if ("signalId" in signal) {
+    return freezeEvidenceEnvelope(signal, options);
+  }
+  const chatId = signal.chatId?.trim() || (signal.source ? `source:${signal.source}` : "pulse:unknown");
+  const capturedAt = signal.capturedAt ?? signal.timestamp ?? new Date().toISOString();
+  return freezeEvidenceEnvelope(
+    {
+      signalId: signal.id,
+      chatId,
+      messageIds: signal.messageIds ?? [],
+      title: signal.title,
+      summary: signal.summary,
+      quotes: signal.quotes,
+      sourceLinks: signal.sourceLinks,
+      capturedAt,
+    },
+    options,
+  );
 }
 
 export function resolvePulseHeartbeatPath(stateDir: string, explicitPath?: string): string {
@@ -137,16 +200,37 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
       return summary;
     }
 
-    const watchRes = await runWatch({
-      dryRun: options?.dryRun,
-      stateDir: config.stateDir,
-      controlPath: config.controlPath,
-      store,
-      now,
-      skipInvestScan: options?.skipInvestScan,
-      collectFn: options?.collectFn,
-      sendCard: options?.sendCard,
-    });
+    const pendingGateCount = store.listPendingApprovals().length;
+    const attentionGate = evaluatePulseAttentionGate(
+      {
+        signalId: `pulse-watch:${localCalendarDay(now)}`,
+        kind: "elastic_nudge",
+        dedupKey: `pulse-watch:${now.toISOString()}`,
+      },
+      {
+        now,
+        pendingGateCount,
+        dailyElasticSentCount: 0,
+      },
+      {
+        quietStart: config.quietStart,
+        quietEnd: config.quietEnd,
+      },
+    );
+
+    const watchRes =
+      !options?.dryRun && !options?.force && pendingGateCount > 0 && attentionGate.decision !== "allow"
+        ? { pushed: false, count: 0, reason: attentionGate.reason }
+        : await runWatch({
+            dryRun: options?.dryRun,
+            stateDir: config.stateDir,
+            controlPath: config.controlPath,
+            store,
+            now,
+            skipInvestScan: options?.skipInvestScan,
+            collectFn: options?.collectFn,
+            sendCard: options?.sendCard,
+          });
 
     const personalAgent = runPersonalAgentTick(store, config, {
       now,
@@ -205,6 +289,7 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
         personalAgent,
         zeroTokenShortCircuit: true,
         distilledProposalId: distillRes.nominated?.proposalId ?? null,
+        attentionGate,
         heartbeatPath,
       };
       store.setSetting(PULSE_LAST_TICK_KEY, JSON.stringify(summary));
@@ -282,6 +367,7 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
       personalAgent,
       zeroTokenShortCircuit: false,
       distilledProposalId: distillRes.nominated?.proposalId ?? null,
+      attentionGate,
       heartbeatPath,
     };
 

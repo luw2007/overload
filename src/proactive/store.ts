@@ -4,6 +4,16 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { syncProactiveWork, type Work, type WorkAuthority, type WorkOrigin } from "../control/store";
 import { openMailbox } from "../decision-bot/mailbox";
+import {
+  ensureProactiveReceiptColumns,
+  getExternalMessageReceipt,
+  markExternalMessageRecalled,
+  recordExternalMessageReceipt,
+  type ExternalMessageReceipt,
+  type MarkExternalMessageRecalledInput,
+  type MarkExternalMessageRecalledResult,
+  type RecordExternalMessageReceiptInput,
+} from "../decision-bot/schema";
 import { loadDomains, matchDomainForSignal } from "./domains";
 import { MessageFilterStore, matchesMessageFilter, messageContext } from "./message-filters";
 import {
@@ -42,7 +52,20 @@ import {
   type ToolRecord,
 } from "./types";
 
-export { canonicalJson, ensureProactiveSchema, payloadDigest, PROACTIVE_SCHEMA };
+export {
+  canonicalJson,
+  ensureProactiveSchema,
+  ensureProactiveReceiptColumns,
+  getExternalMessageReceipt,
+  markExternalMessageRecalled,
+  payloadDigest,
+  PROACTIVE_SCHEMA,
+  recordExternalMessageReceipt,
+  type ExternalMessageReceipt,
+  type MarkExternalMessageRecalledInput,
+  type MarkExternalMessageRecalledResult,
+  type RecordExternalMessageReceiptInput,
+};
 
 const now = () => new Date().toISOString();
 const json = (value: unknown) => JSON.stringify(value ?? null);
@@ -83,6 +106,7 @@ export class ProactiveStore {
       this.ownsDb = true;
     }
     ensureProactiveSchema(this.db);
+    ensureProactiveReceiptColumns(this.db);
   }
 
   /** Underlying authoritative Control/Mailbox Database connection for atomic cross-domain transactions. */
@@ -562,7 +586,7 @@ export class ProactiveStore {
       const time = now();
       const d = payloadDigest(action);
       this.db
-        .query("INSERT INTO proactive_approvals VALUES(?,?,?,?,?,?,?,?)")
+        .query("INSERT INTO proactive_approvals(id,task_id,action,digest,status,created_at,updated_at,result) VALUES(?,?,?,?,?,?,?,?)")
         .run(id, taskId, canonicalJson(action), d, "pending", time, time, null);
       const row = this.db.query<ApprovalRow, SQLQueryBindings[]>("SELECT * FROM proactive_approvals WHERE id=?").get(id);
       required(row, "approval not found");
@@ -624,6 +648,14 @@ export class ProactiveStore {
       required(row, "approval not executing");
       return this.mapApproval(row);
     });
+  }
+
+  recordExternalMessageReceipt(input: RecordExternalMessageReceiptInput): ExternalMessageReceipt | null {
+    return recordExternalMessageReceipt(this.db, input);
+  }
+
+  markExternalMessageRecalled(input: MarkExternalMessageRecalledInput): MarkExternalMessageRecalledResult {
+    return markExternalMessageRecalled(this.db, input);
   }
 
   addEvent(kind: string, message: string, entityId?: string, data?: unknown): string {
