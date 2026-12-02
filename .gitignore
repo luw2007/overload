@@ -44,3 +44,6 @@ docs/plans/overload-requirements-synthesis-20260922.md
 
 # Local design drafts (not for release)
 docs/architecture/attention-anomaly-signals-design.md
+
+# Artideck local review artifacts
+.artideck/
