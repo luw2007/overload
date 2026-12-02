@@ -469,7 +469,12 @@ function handleGovernanceState(req: Request, ctx: V2ApiRouteContext): Response {
     pendingGateCount = row?.n ?? 0;
   }
 
-  const quiet = evaluateQuietHours(Date.now(), DEFAULT_ATTENTION_BREAKER_CONFIG);
+  const quiet = evaluateQuietHours(
+    Date.now(),
+    DEFAULT_ATTENTION_BREAKER_CONFIG.quietStart,
+    DEFAULT_ATTENTION_BREAKER_CONFIG.quietEnd,
+    DEFAULT_ATTENTION_BREAKER_CONFIG.timezoneOffsetMinutes,
+  );
   const breaker = {
     quietHoursActive: quiet.inQuietHours,
     quietWindow: `${DEFAULT_ATTENTION_BREAKER_CONFIG.quietStart}–${DEFAULT_ATTENTION_BREAKER_CONFIG.quietEnd}`,
