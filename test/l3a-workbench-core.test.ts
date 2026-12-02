@@ -393,7 +393,7 @@ describe("v2/views/topics: 3-pane rendering, INV-05 write-lock, Feishu anchors &
     expect(chip!.mention).toContain('topic_id="topic-release-01"');
     expect(chip!.mention).toContain('om="om_99887766"');
     expect(chip!.mention).toContain('omt="omt_11223344"');
-    expect(chip!.mention).toContain(">latency p99 > 800ms</mention>");
+    expect(chip!.mention).toContain(">latency p99 &gt; 800ms</mention>");
 
     expect(bus.size).toBe(1);
     expect(events).toEqual(["add"]);

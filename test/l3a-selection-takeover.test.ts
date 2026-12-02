@@ -225,7 +225,7 @@ describe("L3A · INV-08 127.0.0.1 memory-only noVNC TakeoverProxyPool", () => {
       status: string;
     };
     expect(created.sessionHandle).toMatch(/^[a-f0-9]{64}$/);
-    expect(created.entryUrl).toBe(`http://127.0.0.1:6090/takeover/${created.sessionHandle}`);
+    expect(created.entryUrl).toBe(`http://127.0.0.1:6090/takeover/${created.sessionHandle}/`);
     expect(secretRegex.test(created.entryUrl)).toBe(false);
 
     const listRes = await handleTakeoverRoute(
