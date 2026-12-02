@@ -1,13 +1,20 @@
 import { expect, test } from "bun:test";
 import { EventDispatcher, LoggerLevel } from "@larksuiteoapi/node-sdk";
+import { buildInteractiveBriefCard } from "../proactive/brief";
 import { FeishuChannel } from "./feishu";
 import {
   buildDecisionCard,
   buildReplyCard,
+  buildSpawnRootCard,
   buildTurnStreamCard,
+  CARDKIT_MAX_CONTENT_BYTES,
+  splitCardChunks,
+  utf8ByteLength,
 } from "./feishu-cardkit";
 import {
+  classifyFeishuError,
   probeFeishuCardKitPermission,
+  receipt,
   registerFeishuDispatcherHandlers,
   type FeishuRawClient,
 } from "./feishu-helpers";
@@ -217,7 +224,16 @@ test("Card 2.0 builders include config.summary, text_tag_list, hidden empty plac
 
   const emptyStreaming = buildTurnStreamCard({ title: "处理中", statusText: "- 正在读取文件", streaming: true });
   expect(JSON.stringify(emptyStreaming)).not.toContain("正在生成回复");
-  expect(emptyStreaming.body.elements.find((e) => e.element_id === "reply_content")?.content).toBe("");
+  expect(emptyStreaming.body.elements.find((e) => e.element_id === "reply_content")?.content).toBe(" ");
+  expect(emptyStreaming.config.width_mode).toBe("fill");
+  expect(emptyStreaming.config.wide_screen_mode).toBeUndefined();
+  expect(reply.config.width_mode).toBe("fill");
+  expect(reply.config.wide_screen_mode).toBeUndefined();
+  expect(decision.config.width_mode).toBe("fill");
+  expect(decision.config.wide_screen_mode).toBeUndefined();
+  const spawn = buildSpawnRootCard({ label: "派发任务", sourceMessageId: "om_1", promptText: "run" });
+  expect(spawn.config.width_mode).toBe("fill");
+  expect(spawn.config.wide_screen_mode).toBeUndefined();
 
   const terminalCard = buildTurnStreamCard({
     title: "已完成",
@@ -258,4 +274,67 @@ test("missing cardkit:card:write (99991672) downgrades decision card creation to
   const msgReq = requests.find((r) => r.url?.includes("/im/v1/messages"));
   expect(msgReq?.data?.msg_type).toBe("interactive");
   expect(msgReq?.data?.uuid).toBe("overload-dec-perm-1-i");
+});
+
+test("splitCardChunks splits multi-byte CJK text by UTF-8 byte budget without corrupting characters", () => {
+  const cjk = "中".repeat(12_000); // 12k chars = 36,000 UTF-8 bytes > 24,000 byte cap
+  const parts = splitCardChunks(cjk);
+  expect(parts.length).toBeGreaterThan(1);
+  for (const part of parts) {
+    expect(utf8ByteLength(part)).toBeLessThanOrEqual(CARDKIT_MAX_CONTENT_BYTES);
+    expect(part).not.toContain("\uFFFD");
+  }
+  expect(parts.join("")).toBe(cjk);
+});
+
+test("200810 is retryable card_busy, 200860/300302/300315/300316 are format_error, and 200850 reopens streaming", async () => {
+  expect(receipt(httpError(400, 200810))).toEqual({ state: "retryable", reason: "card_busy", retryAfterMs: 500 });
+  for (const code of [200860, 300302, 300315, 300316]) {
+    expect(classifyFeishuError(httpError(400, code)).kind).toBe("format_error");
+  }
+
+  let first = true;
+  const { instance, requests } = realSdk(() => {
+    if (first) {
+      first = false;
+      throw httpError(400, 200850);
+    }
+    return { code: 0, data: {} };
+  });
+  const res = await instance.updateProgress(ROOT, {
+    ...progress,
+    cardId: "card_timeout_1",
+    cardSequence: 2,
+    streamOnly: true,
+    outputText: "resumed chunk",
+  });
+  expect(res).toEqual({ state: "sent", messageId: ROOT, cardId: "card_timeout_1", cardSequence: 5 });
+  expect(requests[1].method).toBe("PATCH");
+  expect(requests[1].url).toEndWith("/open-apis/cardkit/v1/cards/card_timeout_1/settings");
+  expect(JSON.parse(requests[1].data!.settings as string)).toEqual({ config: { streaming_mode: true } });
+  expect(requests[2].method).toBe("PUT");
+  expect(requests[2].url).toEndWith("/open-apis/cardkit/v1/cards/card_timeout_1/elements/reply_content/content");
+});
+
+test("buildInteractiveBriefCard uses width_mode fill and enforces <30KB UTF-8 payload cap", () => {
+  const card = buildInteractiveBriefCard(
+    "简报",
+    {
+      overview: "概览",
+      items: Array.from({ length: 30 }, (_, i) => ({
+        category: "work",
+        title: `超长事项 ${i}`,
+        fact: "事实描述：".repeat(80),
+        suggestion: "建议动作：".repeat(80),
+        actionLabel: "立即推进",
+        actionPrompt: "执行任务 ".repeat(40),
+        ignoreRule: "忽略",
+      })),
+      agenda: ["日程 1"],
+    },
+    "overload:30",
+  );
+  expect((card.config as any).width_mode).toBe("fill");
+  expect((card.config as any).wide_screen_mode).toBeUndefined();
+  expect(Buffer.byteLength(JSON.stringify(card), "utf8")).toBeLessThanOrEqual(30_720);
 });

@@ -35,7 +35,7 @@ test("selection highlights one button, disables its alternatives, and preserves 
   expect(rows[0]!.every(button => button.disabled && !button.behaviors && !button.value && !button.confirm)).toBeTrue();
   expect(rows[0]![2].text.content).toContain("✓ 已选中");
   const selectedColumn = (rendered.body as any).elements.find((element: any) => element.tag === "column_set").columns[2];
-  expect(selectedColumn.elements[0]).toEqual({ tag: "markdown", content: "**<font color='blue'>✓ 已选中</font>**" });
+  expect(selectedColumn.elements[0]).toEqual({ tag: "markdown", content: "<font color='blue'>**✓ 已选中**</font>" });
   expect(rows[1]).toEqual(options[1]);
   expect(rendered.header).toEqual(card.header);
   expect(JSON.stringify(rendered)).toContain("Original overview");

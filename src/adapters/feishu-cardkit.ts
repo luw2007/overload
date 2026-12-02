@@ -2,10 +2,40 @@ import { createHash } from "node:crypto";
 import { decisionLines, field, GATE_LABELS, record, requiredString } from "./feishu-helpers";
 import type { ChannelMessage } from "./types";
 
-export const CARDKIT_MAX_CONTENT_CHARS = 28_000;
+export const CARDKIT_MAX_CONTENT_BYTES = 24_000;
+export const OVERFLOW_NOTICE = "\n\n<font color='grey'>（回复较长，剩余内容已续发在下方）</font>";
+export const STREAMING_CAP_NOTICE = "\n\n<font color='grey'>（内容较长，完成后将自动续发完整内容…）</font>";
 export const PROGRESS_STATUS_ELEMENT_ID = "progress_status";
 export const REPLY_CONTENT_ELEMENT_ID = "reply_content";
 export const DECISION_BODY_ELEMENT_ID = "decision_body";
+
+export function utf8ByteLength(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
+export function sliceUtf8(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !text) return "";
+  if (utf8ByteLength(text) <= maxBytes) return text;
+  let bytes = 0;
+  let out = "";
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > maxBytes) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out;
+}
+
+export function boundStreamingOutput(
+  text: string | undefined,
+  maxBytes = CARDKIT_MAX_CONTENT_BYTES,
+): string | undefined {
+  if (text === undefined) return undefined;
+  if (utf8ByteLength(text) <= maxBytes) return text;
+  const budget = Math.max(0, maxBytes - utf8ByteLength(STREAMING_CAP_NOTICE));
+  return `${sliceUtf8(text, budget)}${STREAMING_CAP_NOTICE}`;
+}
 
 export type CardColorTemplate =
   | "blue"
@@ -205,7 +235,7 @@ export function buildDecisionCard(message: ChannelMessage): FeishuCardJson2 {
   return {
     schema: "2.0",
     config: {
-      wide_screen_mode: true,
+      width_mode: "fill",
       update_multi: true,
       summary: { content: summarizeText(decision.title, "需要决策") },
     },
@@ -250,7 +280,7 @@ export function summarizeText(primary: string | undefined, fallback: string): st
     .find((line) => line.trim().length > 0)
     ?.trim();
   const base = firstLine || fallback;
-  return base.length > 80 ? base.slice(0, 79) + "…" : base;
+  return base.length > 50 ? base.slice(0, 49) + "…" : base;
 }
 
 export function buildTurnStreamCard(params: {
@@ -280,7 +310,7 @@ export function buildTurnStreamCard(params: {
       elements.push({
         tag: "markdown",
         element_id: REPLY_CONTENT_ELEMENT_ID,
-        content: "",
+        content: " ",
       });
     }
   } else if (hasOutput) {
@@ -318,7 +348,7 @@ export function buildTurnStreamCard(params: {
   return {
     schema: "2.0",
     config: {
-      wide_screen_mode: true,
+      width_mode: "fill",
       update_multi: true,
       streaming_mode: params.streaming,
       summary: { content: summaryContent },
@@ -347,7 +377,7 @@ export function buildReplyCard(
   return {
     schema: "2.0",
     config: {
-      wide_screen_mode: true,
+      width_mode: "fill",
       update_multi: true,
       summary: { content: summarizeText(text, opts?.title ?? "Overload 回复") },
     },
@@ -364,7 +394,7 @@ export function buildReplyCard(
         {
           tag: "markdown",
           element_id: REPLY_CONTENT_ELEMENT_ID,
-          content: text,
+          content: text.length > 0 ? text : " ",
         },
       ],
     },
@@ -380,7 +410,7 @@ export function buildSpawnRootCard(params: {
   return {
     schema: "2.0",
     config: {
-      wide_screen_mode: true,
+      width_mode: "fill",
       update_multi: true,
       summary: { content: summarizeText(params.label, "事项专属话题") },
     },
@@ -406,22 +436,28 @@ export function buildSpawnRootCard(params: {
 
 export function splitCardChunks(
   text: string,
-  limit = CARDKIT_MAX_CONTENT_CHARS,
+  maxBytes = CARDKIT_MAX_CONTENT_BYTES,
 ): string[] {
   const out: string[] = [];
   let current = "";
+  let currentBytes = 0;
   for (const line of text.split("\n")) {
-    const next = current ? current + "\n" + line : line;
-    if (next.length <= limit) {
-      current = next;
+    const lineBytes = utf8ByteLength(line);
+    const sepBytes = current ? 1 : 0;
+    if (currentBytes + sepBytes + lineBytes <= maxBytes) {
+      current = current ? `${current}\n${line}` : line;
+      currentBytes += sepBytes + lineBytes;
       continue;
     }
     if (current) out.push(current);
-    current = line;
-    while (current.length > limit) {
-      out.push(current.slice(0, limit));
-      current = current.slice(limit);
+    let rest = line;
+    while (utf8ByteLength(rest) > maxBytes) {
+      const piece = sliceUtf8(rest, maxBytes);
+      out.push(piece);
+      rest = rest.slice(piece.length);
     }
+    current = rest;
+    currentBytes = utf8ByteLength(current);
   }
   out.push(current);
   return out;
@@ -518,6 +554,23 @@ export async function closeCardStreaming(
       settings: JSON.stringify({ config }),
       sequence,
       uuid: boundCardUuid(uuid ?? `s_${cardId}_${sequence}`),
+    },
+  });
+  assertOkResponse(response);
+}
+
+export async function reopenCardStreaming(
+  api: FeishuRawCardKitApi,
+  cardId: string,
+  sequence: number,
+  uuid?: string,
+): Promise<void> {
+  const response = await api.card.settings({
+    path: { card_id: cardId },
+    data: {
+      settings: JSON.stringify({ config: { streaming_mode: true } }),
+      sequence,
+      uuid: boundCardUuid(uuid ?? `r_${cardId}_${sequence}`),
     },
   });
   assertOkResponse(response);

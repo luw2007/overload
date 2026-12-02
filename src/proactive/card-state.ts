@@ -174,7 +174,7 @@ export class ProactiveCardStore {
           // Disabled buttons can be greyed out by Feishu. A static colored badge in
           // the chosen column keeps the selection visibly highlighted on all clients.
           const column = Array.isArray(row.columns) ? row.columns.filter(record).find(column => Array.isArray(column.elements) && column.elements.includes(button)) : undefined;
-          if (column && Array.isArray(column.elements)) column.elements.unshift({ tag: "markdown", content: "**<font color='blue'>✓ 已选中</font>**" });
+          if (column && Array.isArray(column.elements)) column.elements.unshift({ tag: "markdown", content: "<font color='blue'>**✓ 已选中**</font>" });
         }
         delete button.behaviors;
         delete button.value;

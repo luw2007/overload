@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { closeTarget, consumeDecisionResult, openMailbox, registerTarget, writeHumanAnswer } from "../decision-bot/mailbox";
-import { CARDKIT_MAX_CONTENT_CHARS } from "./feishu-cardkit";
+import { CARDKIT_MAX_CONTENT_BYTES, utf8ByteLength } from "./feishu-cardkit";
 import { AdapterService } from "./service";
 import { flushProgressOp } from "./service-progress";
 import { recordRuntimeEventOp } from "./service-runtime";
@@ -569,7 +569,7 @@ test("streamingProgress: terminal output >28k chars caps primary card and enqueu
  const h = harness({ streamingProgress: true });
  h.turn("t1");
  const longText = Array.from({ length: 800 }, (_, i) => `line ${i} ` + "x".repeat(40)).join("\n");
- expect(longText.length).toBeGreaterThan(CARDKIT_MAX_CONTENT_CHARS);
+ expect(utf8ByteLength(longText)).toBeGreaterThan(CARDKIT_MAX_CONTENT_BYTES);
  h.output("t1", longText);
  h.at(200);
  await h.tick();
@@ -583,7 +583,7 @@ test("streamingProgress: terminal output >28k chars caps primary card and enqueu
  h.at(2_000);
  await h.tick();
  expect(h.patches).toHaveLength(1);
- expect(h.patches[0].message.outputText!.length).toBeLessThanOrEqual(CARDKIT_MAX_CONTENT_CHARS);
+ expect(utf8ByteLength(h.patches[0].message.outputText!)).toBeLessThanOrEqual(CARDKIT_MAX_CONTENT_BYTES);
  expect(h.patches[0].message.outputText).toContain("剩余内容已续发在下方");
 
  await h.service.flush();

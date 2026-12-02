@@ -251,18 +251,22 @@ function attachMessageEvidence(brief: StructuredBrief, signals: CollectedSignals
   };
 }
 
-export function buildInteractiveBriefCard(
+const BRIEF_MAX_CARD_BYTES = 29_000;
+
+function renderBriefCardJson(
   title: string,
   brief: StructuredBrief,
+  items: BriefCardItem[],
   sourceLine: string,
-  template: "blue" | "orange" = "blue",
+  template: "blue" | "orange",
+  truncatedNote?: string,
 ): Record<string, unknown> {
   const elements: Record<string, unknown>[] = [];
   if (brief.overview) {
     elements.push({ tag: "markdown", content: brief.overview });
   }
-  for (let i = 0; i < brief.items.length; i++) {
-    const item = brief.items[i]!;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
     const cardItemId = randomUUID();
     elements.push({ tag: "hr" });
     elements.push({
@@ -322,6 +326,10 @@ export function buildInteractiveBriefCard(
       ],
     });
   }
+  if (truncatedNote) {
+    elements.push({ tag: "hr" });
+    elements.push({ tag: "markdown", content: `<font color='grey'>${truncatedNote}</font>` });
+  }
   if (brief.agenda && brief.agenda.length > 0) {
     elements.push({ tag: "hr" });
     elements.push({
@@ -337,7 +345,7 @@ export function buildInteractiveBriefCard(
   return {
     schema: "2.0",
     config: {
-      wide_screen_mode: true,
+      width_mode: "fill",
       update_multi: true,
       summary: { content: summarizeText(brief.overview, title) },
     },
@@ -347,6 +355,45 @@ export function buildInteractiveBriefCard(
     },
     body: { elements },
   };
+}
+
+export function buildInteractiveBriefCard(
+  title: string,
+  brief: StructuredBrief,
+  sourceLine: string,
+  template: "blue" | "orange" = "blue",
+): Record<string, unknown> {
+  let card = renderBriefCardJson(title, brief, brief.items, sourceLine, template);
+  if (Buffer.byteLength(JSON.stringify(card), "utf8") <= BRIEF_MAX_CARD_BYTES) return card;
+
+  for (let count = brief.items.length - 1; count >= 1; count--) {
+    const omitted = brief.items.length - count;
+    card = renderBriefCardJson(
+      title,
+      brief,
+      brief.items.slice(0, count),
+      sourceLine,
+      template,
+      `另有 ${omitted} 条事项因飞书 30KB 卡片上限已折叠，请前往 Web Pulse 查看完整列表。`,
+    );
+    if (Buffer.byteLength(JSON.stringify(card), "utf8") <= BRIEF_MAX_CARD_BYTES) return card;
+  }
+
+  const trimmed = brief.items.slice(0, 1).map((item) => ({
+    ...item,
+    fact: item.fact.slice(0, 120),
+    suggestion: item.suggestion.slice(0, 120),
+  }));
+  return renderBriefCardJson(
+    title,
+    { ...brief, agenda: [] },
+    trimmed,
+    sourceLine,
+    template,
+    brief.items.length > 1
+      ? `另有 ${brief.items.length - 1} 条事项因飞书 30KB 卡片上限已折叠，请前往 Web Pulse 查看完整列表。`
+      : undefined,
+  );
 }
 
 async function synthesizeWithPi(prompt: string, model?: string): Promise<string> {

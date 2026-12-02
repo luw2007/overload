@@ -71,7 +71,7 @@ Native select/confirm receipts verify answer delivery and subsequent runtime com
 
 Deployment acceptance remains separate: SDK construction and local fake-credential failures do not establish real tenant connectivity, event subscriptions, card callback permissions, or successful model execution. Real verification requires a Feishu self-built app configured for persistent WebSocket event/callback subscription, IM message and card-action permissions, an authorized tenant/user mapping, and credentials provisioned in `FEISHU_APP_FILE`. Input/editor dialogs remain unknown rather than exposed as structured approvals; no successful continuation is claimed for these dialogs.
 
-CardKit 2.0 requires the `cardkit:card:write` app scope in addition to IM message and card-action permissions; if `cardkit:card:write` is missing, startup and `doctor` emit a warning and plain replies degrade to `im.v1`. Full Card 2.0 visual features (`collapsible_panel`, `text_tag_list`, streaming typewriter) require Feishu client `>= 7.20`. CardKit entities expire permanently 14 days after creation; expired cards return a Toast directing users to Web Pulse.
+CardKit 2.0 requires the `cardkit:card:write` app scope in addition to IM message and card-action permissions; if `cardkit:card:write` is missing, startup and `doctor` emit a warning and plain replies degrade to `im.v1`. Full Card 2.0 visual features (`collapsible_panel`, `text_tag_list`, streaming typewriter) require Feishu client `>= 7.20`. CardKit entities expire permanently 14 days after creation; expired cards return a Toast directing users to Web Pulse. See [feishu-cardkit-2.0.md](./feishu-cardkit-2.0.md) for the full schema, 30 KB UTF-8 budget, and error-code specification.
 
 ## pi, omp, and prime-agent
 

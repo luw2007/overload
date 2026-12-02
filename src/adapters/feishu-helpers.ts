@@ -387,20 +387,26 @@ export type FeishuErrorKind =
   | "message_not_found"
   | "permission_denied"
   | "sequence_mismatch"
+  | "card_busy"
   | "format_error"
   | "unknown";
 const FEISHU_CODES: Record<number, FeishuErrorKind> = {
   99991400: "rate_limited",
   230020: "rate_limited",
+  200810: "card_busy",
   230011: "target_revoked",
   230019: "target_revoked",
   230110: "message_not_found",
   300301: "message_not_found",
   300304: "message_not_found",
   300305: "message_not_found",
+  200860: "format_error",
   230001: "format_error",
   230025: "format_error",
   230099: "format_error",
+  300302: "format_error",
+  300315: "format_error",
+  300316: "format_error",
   300317: "sequence_mismatch",
   99991672: "permission_denied",
   230002: "permission_denied",
@@ -419,6 +425,7 @@ const SDK_CODES = new Set<string>([
   "message_not_found",
   "permission_denied",
   "sequence_mismatch",
+  "card_busy",
   "format_error",
 ]);
 const NETWORK_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH"]);
@@ -450,6 +457,9 @@ export function extractFeishuNumericCode(error: unknown): number | undefined {
 export function isStreamingClosedError(error: unknown): boolean {
   const code = extractFeishuNumericCode(error);
   return code === 300309 || code === 200850;
+}
+export function isStreamingTimeoutError(error: unknown): boolean {
+  return extractFeishuNumericCode(error) === 200850;
 }
 export function isSequenceMismatchError(error: unknown): boolean {
   return extractFeishuNumericCode(error) === 300317;
@@ -503,6 +513,9 @@ export function classifyFeishuError(error: unknown): {
 export function receipt(error: unknown): DeliveryReceipt {
   const { kind, code, retryAfterMs } = classifyFeishuError(error);
   const reason = kind === "unknown" ? code : kind;
+  if (kind === "card_busy") {
+    return { state: "retryable", reason, retryAfterMs: retryAfterMs ?? 500 };
+  }
   if (kind === "rate_limited" || kind === "not_connected" || kind === "sequence_mismatch")
     return { state: "retryable", reason, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
   if (kind === "unknown") return { state: "unknown", reason };

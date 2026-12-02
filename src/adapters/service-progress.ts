@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { CARDKIT_MAX_CONTENT_CHARS, splitCardChunks } from "./feishu-cardkit";
+import { CARDKIT_MAX_CONTENT_BYTES, OVERFLOW_NOTICE, splitCardChunks, utf8ByteLength } from "./feishu-cardkit";
 import { replyAnchor } from "./feishu-helpers";
 import {
   allocateProgressCardSequence,
@@ -196,11 +196,10 @@ async function patchProgressCard(
   }
   const fullOutput = turn?.output ?? "";
   let overflowParts: string[] = [];
-  if (streaming && view.terminal && fullOutput.length > CARDKIT_MAX_CONTENT_CHARS) {
-    const overflowNotice = "\n\n<font color='grey'>（回复较长，剩余内容已续发在下方）</font>";
-    const parts = splitCardChunks(fullOutput, CARDKIT_MAX_CONTENT_CHARS - overflowNotice.length);
+  if (streaming && view.terminal && utf8ByteLength(fullOutput) > CARDKIT_MAX_CONTENT_BYTES) {
+    const parts = splitCardChunks(fullOutput, CARDKIT_MAX_CONTENT_BYTES - utf8ByteLength(OVERFLOW_NOTICE));
     if (parts.length > 1) {
-      msg.outputText = `${parts[0]}${overflowNotice}`;
+      msg.outputText = `${parts[0]}${OVERFLOW_NOTICE}`;
       overflowParts = parts.slice(1);
     }
   }

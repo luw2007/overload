@@ -8,21 +8,25 @@ import { SignalTriageRuleStore } from "../proactive/triage-rules";
 import { loadProactiveConfig } from "../proactive/types";
 import {
   assertOkResponse,
+  boundStreamingOutput,
   buildDecisionCard,
   buildReplyCard,
   buildSpawnRootCard,
   buildTurnStreamCard,
-  CARDKIT_MAX_CONTENT_CHARS,
+  CARDKIT_MAX_CONTENT_BYTES,
   cardReferenceContent,
   closeCardStreaming,
   createCardEntity,
+  OVERFLOW_NOTICE,
   PROGRESS_STATUS_ELEMENT_ID,
+  reopenCardStreaming,
   REPLY_CONTENT_ELEMENT_ID,
   splitCardChunks,
   streamCardElementContent,
   summarizeText,
   toastResponse,
   updateCardEntity,
+  utf8ByteLength,
   type FeishuCardCallbackResponse,
 } from "./feishu-cardkit";
 import {
@@ -36,6 +40,7 @@ import {
   isEntityExpiredError,
   isSequenceMismatchError,
   isStreamingClosedError,
+  isStreamingTimeoutError,
   missingAnchor,
   rawIdentity,
   receipt,
@@ -876,11 +881,7 @@ export class FeishuChannel implements ChannelAdapter {
   async createProgress(message: ProgressMessage): Promise<DeliveryReceipt> {
     const client = this.transport.client;
     const api = client.im.v1.message;
-    const streamingCap = CARDKIT_MAX_CONTENT_CHARS - 44;
-    const boundedOutput =
-      !message.terminal && message.outputText && message.outputText.length > CARDKIT_MAX_CONTENT_CHARS
-        ? `${message.outputText.slice(0, streamingCap)}\n\n<font color='grey'>（内容较长，完成后将自动续发完整内容…）</font>`
-        : message.outputText;
+    const boundedOutput = !message.terminal ? boundStreamingOutput(message.outputText) : message.outputText;
     const cardJson = buildTurnStreamCard({
       title: message.title,
       statusText: message.text,
@@ -928,13 +929,12 @@ export class FeishuChannel implements ChannelAdapter {
 
         if (message.terminal) {
           const rawOut = message.outputText ?? "";
-          const overflowNotice = "\n\n<font color='grey'>（回复较长，剩余内容已续发在下方）</font>";
           const parts =
-            rawOut.length > CARDKIT_MAX_CONTENT_CHARS
-              ? splitCardChunks(rawOut, CARDKIT_MAX_CONTENT_CHARS - overflowNotice.length)
+            utf8ByteLength(rawOut) > CARDKIT_MAX_CONTENT_BYTES
+              ? splitCardChunks(rawOut, CARDKIT_MAX_CONTENT_BYTES - utf8ByteLength(OVERFLOW_NOTICE))
               : [rawOut];
           const primaryText =
-            parts.length > 1 ? `${parts[0]}${overflowNotice}` : (parts[0] ?? "");
+            parts.length > 1 ? `${parts[0]}${OVERFLOW_NOTICE}` : (parts[0] ?? "");
           try {
             const closeRes = await this.withSequenceRetry(nextSeq, (s) =>
               closeCardStreaming(
@@ -968,13 +968,7 @@ export class FeishuChannel implements ChannelAdapter {
           return { state: "sent", messageId, cardId: message.cardId, cardSequence: lastSeq };
         }
 
-        const streamingCap = CARDKIT_MAX_CONTENT_CHARS - 44;
-        const boundedOutput =
-          message.outputText === undefined
-            ? undefined
-            : message.outputText.length > CARDKIT_MAX_CONTENT_CHARS
-              ? `${message.outputText.slice(0, streamingCap)}\n\n<font color='grey'>（内容较长，完成后将自动续发完整内容…）</font>`
-              : message.outputText;
+        const boundedOutput = boundStreamingOutput(message.outputText);
         const fallbackFullUpdate = async () => {
           const res = await this.withSequenceRetry(nextSeq, (s) =>
             updateCardEntity(
@@ -994,7 +988,7 @@ export class FeishuChannel implements ChannelAdapter {
           lastSeq = res.seq;
         };
 
-        try {
+        const runStreamingStep = async () => {
           if (message.streamOnly && !message.titleChanged && boundedOutput !== undefined) {
             const res = await this.withSequenceRetry(nextSeq, (s) =>
               streamCardElementContent(
@@ -1050,9 +1044,32 @@ export class FeishuChannel implements ChannelAdapter {
             );
             lastSeq = tRes.seq;
           }
+        };
+
+        try {
+          await runStreamingStep();
         } catch (error) {
-          if (!isStreamingClosedError(error)) throw error;
-          await fallbackFullUpdate();
+          if (isStreamingTimeoutError(error)) {
+            try {
+              const reopenRes = await this.withSequenceRetry(nextSeq, (s) =>
+                reopenCardStreaming(
+                  cardkit,
+                  message.cardId!,
+                  s,
+                  derivedUuid(message.deliveryUuid, `-o${s}`),
+                ),
+              );
+              lastSeq = reopenRes.seq;
+              await runStreamingStep();
+            } catch (retryErr) {
+              if (!isStreamingClosedError(retryErr)) throw retryErr;
+              await fallbackFullUpdate();
+            }
+          } else if (isStreamingClosedError(error)) {
+            await fallbackFullUpdate();
+          } else {
+            throw error;
+          }
         }
         return { state: "sent", messageId, cardId: message.cardId, cardSequence: lastSeq };
       }
