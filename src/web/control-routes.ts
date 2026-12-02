@@ -91,14 +91,14 @@ export async function handleControlAndDecisionRoutes(
           finally { db.close(); }
         }
         if (request.method === "GET" && url.pathname === "/api/rules") {
-          const db=openAnswersDb(controlPath);try{return json(rulesReport(db,loadPolicy(options.policyPath,db),Date.now()));}finally{db.close();}
+          const db=openAnswersDb(controlPath);try{return json(rulesReport(db,loadPolicy(policyPath,db),Date.now()));}finally{db.close();}
         }
         if (request.method === "POST" && /^\/api\/rules\/[^/]+\/(approve|enable|disable)$/.test(url.pathname)) {
           const parts=url.pathname.split("/"),id=routeParameter(parts[3]);const db=openAnswersDb(controlPath);
           try {
             const input=await bodyObject(request);
             if(parts[4]==="approve"){const approved=approvePolicyCandidate(db,id,"operator",Date.now()+86400000);return approved?json(getPolicyCandidate(db,id)):json({error:"candidate cannot be approved"},{status:409});}
-            const policy=loadPolicy(options.policyPath,db);
+            const policy=loadPolicy(policyPath,db);
             const result=parts[4]==="disable"?disablePolicyRule(db,policy,id,"operator",typeof input.reason==="string"?input.reason:undefined):enablePolicyRule(db,policy,id,"operator");
             return result.ok?json(result):json({error:result.reason},{status:409});
           }finally{db.close();}
@@ -269,7 +269,7 @@ export async function handleControlAndDecisionRoutes(
                   : undefined,
               attemptId:
                 typeof body.attemptId === "string" ? body.attemptId : undefined,
-            };const policy=loadPolicy(options.policyPath,mailbox);/* Structured asks stay human decisions: no policy rule may let the bot answer them. */if(!binding.humanOnly&&effect!=="ask_answer"&&normalized.scope?.gate!=="ask"&&matchingRule(policy,normalized as any))normalized.decisionMode="scoped_auto";
+            };const policy=loadPolicy(policyPath,mailbox);/* Structured asks stay human decisions: no policy rule may let the bot answer them. */if(!binding.humanOnly&&effect!=="ask_answer"&&normalized.scope?.gate!=="ask"&&matchingRule(policy,normalized as any))normalized.decisionMode="scoped_auto";
             const target = mailbox
               .transaction(() => {
                 const registered = registerTarget(mailbox,normalized);
@@ -358,7 +358,7 @@ export async function handleControlAndDecisionRoutes(
             return json({ closed }, { status: closed ? 200 : 409 });
           } finally { mailbox.close(); }
         }
-        if(request.method==="POST"&&url.pathname.startsWith("/api/decision/consume/")){if(!request.headers.get("sec-fetch-site")&&!request.headers.get("sec-fetch-mode"))return json({error:"forbidden"},{status:403});let body:any;try{body=await request.json();}catch{return json({error:"invalid JSON"},{status:400});}const id=routeParameter(url.pathname.slice("/api/decision/consume/".length));if(!id||body?.consumer_owner!=="extension"||typeof body.target_version!=="string")return json({error:"invalid consume"},{status:400});const mailbox=openAnswersDb(controlPath);try{const policy=loadPolicy(options.policyPath,mailbox);const r=consumeDecisionResult(mailbox,{consumerOwner:"extension",approvalId:id,targetVersion:body.target_version,policyHash:policy.hash,liveValid:()=>true,policyValid:(t,p)=>!!p&&policyAuthorizes(policy,t,p.answer,p.policyHash)});if(r.ok)return json(r.receipt);
+        if(request.method==="POST"&&url.pathname.startsWith("/api/decision/consume/")){if(!request.headers.get("sec-fetch-site")&&!request.headers.get("sec-fetch-mode"))return json({error:"forbidden"},{status:403});let body:any;try{body=await request.json();}catch{return json({error:"invalid JSON"},{status:400});}const id=routeParameter(url.pathname.slice("/api/decision/consume/".length));if(!id||body?.consumer_owner!=="extension"||typeof body.target_version!=="string")return json({error:"invalid consume"},{status:400});const mailbox=openAnswersDb(controlPath);try{const policy=loadPolicy(policyPath,mailbox);const r=consumeDecisionResult(mailbox,{consumerOwner:"extension",approvalId:id,targetVersion:body.target_version,policyHash:policy.hash,liveValid:()=>true,policyValid:(t,p)=>!!p&&policyAuthorizes(policy,t,p.answer,p.policyHash)});if(r.ok)return json(r.receipt);
           // A lost race is a conflict carrying current state (§4.5), not "the answer is not written yet".
           if(isConsumeConflict(r.reason))return json(consumeConflictBody(mailbox,"extension",id,body.target_version,r.reason),{status:409});
           return json({error:"not ready",reason:r.reason},{status:404});}finally{mailbox.close();}}

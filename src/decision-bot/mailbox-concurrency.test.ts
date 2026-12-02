@@ -53,7 +53,7 @@ test("A09 two connections share one target credential and exactly one consumptio
   const second = openMailbox(path);
   try {
     const target = register(first);
-    expect(writeHumanAnswer(first, "extension", "approval-1", "approve", "web", 1)).toEqual({ ok: true });
+    expect(writeHumanAnswer(first, "extension", "approval-1", "approve", "web", 1)).toEqual({ ok: true, gateEpoch: 1, targetVersion: target.targetVersion });
 
     const settled = await Promise.allSettled([
       Promise.resolve().then(() => consume(first, target.targetVersion, 2)),
@@ -77,7 +77,7 @@ test("A15 consumption credential and effect receipt survive restart and replay",
   let db = openMailbox(path);
   try {
     const target = register(db);
-    expect(writeHumanAnswer(db, "extension", "approval-1", "approve", "terminal", 1)).toEqual({ ok: true });
+    expect(writeHumanAnswer(db, "extension", "approval-1", "approve", "terminal", 1)).toEqual({ ok: true, gateEpoch: 1, targetVersion: target.targetVersion });
     const consumed = consume(db, target.targetVersion, 2);
     expect(consumed).not.toBeNull();
     db.close();

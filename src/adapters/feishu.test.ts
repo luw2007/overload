@@ -37,6 +37,14 @@ test("uses the transport and does not report started before connect", async () =
 });
 
 test("normalizes authenticated direct and mentioned group messages with thread identity", async () => {
+ const prevAuthFile = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+ const dir = require("node:fs").mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "feishu-auth-"));
+ const authPath = require("node:path").join(dir, "auth.json");
+ require("node:fs").writeFileSync(authPath, JSON.stringify([
+  { appId: h.config.appId, instanceId: h.config.instanceId, chatId: "dm", userId: "user-2", role: "owner" },
+ ]));
+ process.env.OVERLOAD_CHANNEL_AUTH_FILE = authPath;
+ try {
  const instance = channel();
  const events: ChannelEvent[] = [];
  await instance.start(async (event) => {
@@ -91,6 +99,11 @@ test("normalizes authenticated direct and mentioned group messages with thread i
   text: "direct",
  });
  await instance.stop();
+ } finally {
+  if (prevAuthFile === undefined) delete process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+  else process.env.OVERLOAD_CHANNEL_AUTH_FILE = prevAuthFile;
+  require("node:fs").rmSync(dir, { recursive: true, force: true });
+ }
 });
 
 

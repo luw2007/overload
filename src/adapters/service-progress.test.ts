@@ -113,7 +113,7 @@ test("AdapterService progress projects unexecuted expired, denied and cancelled 
   await h.tick();
   expect(h.creates.at(-1)?.title).toBe("正在处理");
   if (outcome === "denied") {
-   expect(writeHumanAnswer(h.db, "extension", "gate", "deny", "fixture", T0 + 11_000, target.targetVersion)).toEqual({ ok: true });
+   expect(writeHumanAnswer(h.db, "extension", "gate", "deny", "fixture", T0 + 11_000, target.targetVersion)).toEqual({ ok: true, gateEpoch: 1, targetVersion: target.targetVersion });
    expect(consumeDecisionResult(h.db, {
     consumerOwner: "extension", approvalId: "gate", targetVersion: target.targetVersion,
     policyHash: "fixture", now: T0 + 12_000, liveValid: () => true, policyValid: () => false,
@@ -138,7 +138,7 @@ test("AdapterService progress keeps approved and ordinary completions, but any f
   h.at(10_000);
   await h.tick();
   for (const { kind, target } of targets) if (kind === "approve") {
-   expect(writeHumanAnswer(h.db, "extension", target.approvalId, "approve", "fixture", T0 + 11_000, target.targetVersion)).toEqual({ ok: true });
+   expect(writeHumanAnswer(h.db, "extension", target.approvalId, "approve", "fixture", T0 + 11_000, target.targetVersion)).toEqual({ ok: true, gateEpoch: 1, targetVersion: target.targetVersion });
    expect(consumeDecisionResult(h.db, {
     consumerOwner: "extension", approvalId: target.approvalId, targetVersion: target.targetVersion,
     policyHash: "fixture", now: T0 + 12_000, liveValid: () => true, policyValid: () => false,
@@ -171,7 +171,7 @@ test("AdapterService progress applies denied > cancelled > expired independent o
   for (const { kind, target } of targets) {
    if (kind === "cancelled") closeTarget(h.db, "extension", target.approvalId, "cancelled");
    else if (kind === "denied") {
-    expect(writeHumanAnswer(h.db, "extension", target.approvalId, "deny", "fixture", T0 + 11_000, target.targetVersion)).toEqual({ ok: true });
+    expect(writeHumanAnswer(h.db, "extension", target.approvalId, "deny", "fixture", T0 + 11_000, target.targetVersion)).toEqual({ ok: true, gateEpoch: 1, targetVersion: target.targetVersion });
     expect(consumeDecisionResult(h.db, {
      consumerOwner: "extension", approvalId: target.approvalId, targetVersion: target.targetVersion,
      policyHash: "fixture", now: T0 + 12_000, liveValid: () => true, policyValid: () => false,

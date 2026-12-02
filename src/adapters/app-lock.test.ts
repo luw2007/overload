@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -112,9 +112,11 @@ test("unexpected OS holder death terminates the otherwise live parent", async ()
   const root = home();
   const parent = run(root, appId("holder_loss"));
   await parent.acquired;
-  // Linux kernel child inventory observes the real holder, without exposing a test API.
-  const pids = readFileSync(`/proc/${parent.child.pid}/task/${parent.child.pid}/children`, "utf8")
-    .trim().split(/\s+/).filter(Boolean).map(Number);
+  // Observe the real holder child without exposing a test API.
+  const rawPids = process.platform === "linux"
+    ? readFileSync(`/proc/${parent.child.pid}/task/${parent.child.pid}/children`, "utf8")
+    : execFileSync("pgrep", ["-P", String(parent.child.pid)], { encoding: "utf8" });
+  const pids = rawPids.trim().split(/\s+/).filter(Boolean).map(Number);
   expect(pids).toHaveLength(1);
   process.kill(pids[0]!, "SIGKILL");
   expect(await parent.exit).toBe(1);
@@ -150,11 +152,21 @@ test("malformed IDs fail closed", async () => {
 function unsafeNamespace(metadata: string): string {
   return `import { mock } from "bun:test";
     import * as fs from "node:fs/promises";
+    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
     const actual = { ...fs };
-    const namespace = "/run/user/" + process.getuid() + "/overload-channel-locks";
+    const uid = process.getuid();
+    const runtime = "/run/user/" + uid;
+    const namespace = runtime + "/overload-channel-locks";
+    const okDir = (owner) => ({ isDirectory: () => true, isSymbolicLink: () => false, uid: owner, mode: 0o40700 });
     mock.module("node:fs/promises", () => ({ ...actual,
       mkdir: async (path, options) => path === namespace ? undefined : actual.mkdir(path, options),
-      lstat: async path => path === namespace ? (${metadata}) : actual.lstat(path),
+      realpath: async path => (path === "/run" || path === "/run/user" || path === runtime) ? path : actual.realpath(path),
+      lstat: async path => {
+        if (path === namespace) return (${metadata});
+        if (path === "/run" || path === "/run/user") return okDir(0);
+        if (path === runtime) return okDir(uid);
+        return actual.lstat(path);
+      },
     }));`;
 }
 
@@ -190,6 +202,7 @@ function ancestorFixture(overrides: {
 }): string {
   return `import { mock } from "bun:test";
     import * as fs from "node:fs/promises";
+    ${overrides.realMountIdentity ? "" : 'Object.defineProperty(process, "platform", { value: "linux", configurable: true });'}
     const actual = { ...fs };
     const uid = process.getuid();
     const runtime = "/run/user/" + uid;
@@ -314,9 +327,9 @@ test("opened lock file fails closed when mode is not 0600 or uid is foreign", as
   }
 });
 
-test("non-linux platform fails closed", async () => {
-  const fixture = `Object.defineProperty(process, "platform", { value: "darwin", configurable: true });`;
+test("unsupported platform fails closed", async () => {
+  const fixture = `Object.defineProperty(process, "platform", { value: "win32", configurable: true });`;
   const result = run(home(), appId("non_linux"), "release", {}, fixture);
   expect(await result.exit).toBe(1);
-  expect(result.errors()).toContain("Linux systemd-logind runtime directory and flock");
+  expect(result.errors()).toContain("Linux systemd-logind runtime directory or macOS DARWIN_USER_TEMP_DIR");
 });

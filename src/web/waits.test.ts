@@ -9,7 +9,9 @@ import {
   observeConditionWait, openControl, recordWaitRedecision, upsertAttention,
 } from "../control/store";
 import type { Contract, GithubPrMergedCondition, PrBaseline, WaitBaselineSnapshot, WaitSourceAdapter, WaitSourceAdapters } from "../control/types";
-import { startWebServer, type ConditionWaitReadModel } from "./server";
+import { conditionWaitsEnabled } from "../waits/gate";
+import { checkOrigin } from "./http-helpers";
+import { waitRoute, type ConditionWaitReadModel } from "./wait-routes";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SCHEMA_SQL = readFileSync(join(__dirname, "../ingest/schema.sql"), "utf8");
@@ -64,25 +66,27 @@ function adapters(calls: { baseline: number }, fail?: Error): WaitSourceAdapters
 
 /** Waits are enabled unless a test passes `conditionWaits` explicitly (`undefined` = resolve from env). */
 function boot(f: Fixture, options: { actor?: string; waitAdapters?: WaitSourceAdapters; conditionWaits?: boolean } = {}): string {
-  const server = startWebServer({ ledgerPath: f.ledgerPath, controlPath: f.controlPath, orchestratorPath: join(f.root, "orch.db"), spoolRoot: f.root,
-    publishIntervalMs: 60_000, port: 0, actor: options.actor, waitAdapters: options.waitAdapters ?? adapters({ baseline: 0 }),
-    conditionWaits: "conditionWaits" in options ? options.conditionWaits : true });
+  const conditionWaits = "conditionWaits" in options ? (options.conditionWaits ?? conditionWaitsEnabled()) : true;
+  const deps = {
+    controlPath: f.controlPath,
+    ledgerPath: f.ledgerPath,
+    actor: options.actor,
+    adapters: options.waitAdapters ?? adapters({ baseline: 0 }),
+    conditionWaits,
+  };
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (req, srv) => checkOrigin(req, srv.port ?? 0) ?? waitRoute(req, new URL(req.url), deps),
+  });
   servers.push(server);
   return `http://127.0.0.1:${server.port}`;
 }
 
-const waitCookies = new Map<string, string>();
-
 async function call(base: string, path: string, body?: unknown, origin = base): Promise<{ status: number; data: any }> {
-  let cookie = waitCookies.get(base);
-  if (!cookie && body !== undefined) {
-    const landing = await fetch(`${base}/`);
-    cookie = (landing.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
-    if (cookie) waitCookies.set(base, cookie);
-  }
   const response = await fetch(base + path, body === undefined ? undefined : {
     method: "POST",
-    headers: { "content-type": "application/json", origin, ...(cookie ? { cookie } : {}) },
+    headers: { "content-type": "application/json", origin },
     body: JSON.stringify(body),
   });
   return { status: response.status, data: await response.json() };

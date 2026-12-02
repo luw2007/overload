@@ -28,7 +28,7 @@ import { openStore } from "../src/control/store";
 import { SpoolWriter } from "../src/orchestrator/spool";
 import { collectAndSpool, resetCollectorDedup } from "../src/orchestrator/context-collector";
 import { Orchestrator } from "../src/orchestrator/orchestrator";
-import { startWebServer } from "../src/web/server";
+import { contextRoute } from "../src/web/context-routes";
 
 const LEDGER_SCHEMA = readFileSync(join(import.meta.dir, "..", "src", "ingest", "schema.sql"), "utf8");
 
@@ -166,34 +166,29 @@ describe("场景 A：collector→spool→ingest→control→HTTP 全链路", () 
     }, 3);
     cdb.close();
 
-    // 6. 启动真实 web server（随机端口，注入 actor=alice + 同一 spoolRoot）。
+    // 6. 调用 contextRoute（注入 actor=alice）。
     setEnv("OVERLOAD_ORCHESTRATOR_PATH", env.orchPath);
-    // publish loop 会读 ledger（reconcileEffectEvents），先建好带 schema 的 ledger DB。
-    const ledgerPath = join(env.root, "ledger.db");
-    const ldb = new Database(ledgerPath);
-    ldb.exec(LEDGER_SCHEMA);
-    ldb.close();
-    const server = startWebServer({
-      controlPath: env.controlPath, orchestratorPath: env.orchPath, spoolRoot: env.root,
-      ledgerPath, publishIntervalMs: 60_000, port: 0, actor: "alice",
-    });
-    servers.push(server);
-    const base = `http://127.0.0.1:${server.port}`;
+    const base = "http://127.0.0.1:4173";
+    const routeOpts = { controlPath: env.controlPath, orchestratorPath: env.orchPath, actor: "alice" };
 
     // 7. decision-package → trigger_evidence 含该 fact。
     return (async () => {
-      const pkgRes = await fetch(`${base}/api/context/decision-package?item_id=item-a&work_id=${encodeURIComponent(work.work_id)}`);
-      expect(pkgRes.status).toBe(200);
-      const pkg = await pkgRes.json() as Record<string, any>;
+      const pkgUrl = new URL(`${base}/api/context/decision-package?item_id=item-a&work_id=${encodeURIComponent(work.work_id)}`);
+      const pkgRes = await contextRoute(new Request(pkgUrl), pkgUrl, routeOpts);
+      expect(pkgRes).not.toBeNull();
+      expect(pkgRes!.status).toBe(200);
+      const pkg = await pkgRes!.json() as Record<string, any>;
       const ev = (pkg.trigger_evidence as Array<{ reference: string; object_id: string }>)
         .find((e) => e.reference === ref);
       expect(ev).toBeTruthy();
       expect(ev!.object_id).toBe(ver!.object_id);
 
       // 8. fetch-full → 返回原文 payload，content_hash 匹配。
-      const ff = await fetch(`${base}/api/context/fetch-full?object_id=${encodeURIComponent(ver!.object_id)}&revision=${ver!.revision}&work_id=${encodeURIComponent(work.work_id)}&visibility=full`);
-      expect(ff.status).toBe(200);
-      const body = await ff.json() as Record<string, any>;
+      const ffUrl = new URL(`${base}/api/context/fetch-full?object_id=${encodeURIComponent(ver!.object_id)}&revision=${ver!.revision}&work_id=${encodeURIComponent(work.work_id)}&visibility=full`);
+      const ff = await contextRoute(new Request(ffUrl), ffUrl, routeOpts);
+      expect(ff).not.toBeNull();
+      expect(ff!.status).toBe(200);
+      const body = await ff!.json() as Record<string, any>;
       expect(body.payload).toBe(detail);
       expect(body.content_hash).toBe(sha256(detail));
       expect(body.visibility).toBe("full");

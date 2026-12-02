@@ -76,7 +76,7 @@ test("A05 an answer recorded before a defer is never consumed after the original
   const { db, item, target } = fixture();
 
   // A valid human answer is recorded while the approval is still live.
-  expect(writeHumanAnswer(db, "extension", "approval-defer", "approve", "web", T + 2_000)).toEqual({ ok: true });
+  expect(writeHumanAnswer(db, "extension", "approval-defer", "approve", "web", T + 2_000)).toEqual({ ok: true, gateEpoch: 1, targetVersion: target.targetVersion });
 
   // Past the approval's own expiry, but well inside the deferral the user chose.
   const afterExpiry = EXPIRES_AT + 1;

@@ -22,7 +22,7 @@ test('reviewed narrow refuses newly arrived cards; fresh review applies and arch
  const work=createWork(db,{title:'review',source:'test',contract});const item=recordStopCondition(db,work.work_id,'one',{});
  process.env.OVERLOAD_ACTOR='operator'; const server=startWebServer({ledgerPath,controlPath,orchestratorPath:join(root,'orch.db'),spoolRoot:root,port:0});const base=`http://127.0.0.1:${server.port}`;const token=readFileSync(join(root,'web.token'),'utf8').trim();
  const post=(path:string,body:unknown)=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json','Sec-Fetch-Site':'same-origin',Authorization:`Bearer ${token}`},body:JSON.stringify(body)});
- const decisionPackage=()=>fetch(base+`/api/context/decision-package?item_id=${encodeURIComponent(item.item_id)}&work_id=${encodeURIComponent(work.work_id)}`).then(response=>response.json());
+ const decisionPackage=()=>({attention_revision:getAttention(db,item.item_id)!.revision,material_fingerprint:getAttentionMaterial(db,item.item_id)!.fingerprint});
  try{
   const replacement={...contract,objective:'narrowed'};
   const preview=await post(`/api/works/${work.work_id}/contract-preview`,{expected_revision:1,contract:replacement});expect(preview.status).toBe(200);
@@ -95,7 +95,7 @@ test('historical open attention without projected material is repaired before re
   expect(missingFingerprint.status).toBe(409);
   expect(getAttentionMaterial(db,item.item_id)).not.toBeNull();
   expect(getAttention(db,item.item_id)?.state).toBe('open');
-  const pkg=await (await fetch(base+`/api/context/decision-package?item_id=${encodeURIComponent(item.item_id)}&work_id=${encodeURIComponent(work.work_id)}`)).json();
+  const pkg={attention_revision:getAttention(db,item.item_id)!.revision,material_fingerprint:getAttentionMaterial(db,item.item_id)!.fingerprint};
   const resolved=await fetch(base+`/api/attention/${encodeURIComponent(item.item_id)}/resolve`,{method:'POST',headers:{'Content-Type':'application/json',Origin:base,Authorization:`Bearer ${token}`},body:JSON.stringify({attention_revision:pkg.attention_revision,material_fingerprint:pkg.material_fingerprint,selected_option:'continue'})});
   expect(resolved.status).toBe(200);
   expect(getAttention(db,item.item_id)?.state).toBe('resolved');

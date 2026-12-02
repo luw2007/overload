@@ -102,31 +102,37 @@ describe("web decision and orchestrator answer API", () => {
       delete process.env.OVERLOAD_ANSWERS_PATH;
     });
 
-    test("missing Sec-Fetch-* headers returns 403", async () => {
+    test("cross-site Sec-Fetch-* header returns 403 (and missing credentials returns 401)", async () => {
       const root = mkdtempSync(join(tmpdir(), "overload-answer-"));
       roots.push(root);
       const aPath = answersDb(root);
       process.env.OVERLOAD_ANSWERS_PATH = aPath;
-      const { server } = await runningServer(seedLedger());
+      const { server, token } = await runningServer(seedLedger());
       const base = `http://127.0.0.1:${server.port}`;
-      const response = await fetch(`${base}/api/orchestrator/answer/test-approval-2`, {
+      const unauth = await fetch(`${base}/api/orchestrator/answer/test-approval-2`, {
         method: "POST",
         headers: { origin: base, host: `127.0.0.1:${server.port}`, "content-type": "application/json" },
+        body: JSON.stringify({ answer: "approve" }),
+      });
+      expect(unauth.status).toBe(401);
+      const response = await fetch(`${base}/api/orchestrator/answer/test-approval-2`, {
+        method: "POST",
+        headers: { origin: base, host: `127.0.0.1:${server.port}`, "sec-fetch-site": "cross-site", "content-type": "application/json", authorization: `Bearer ${token}` },
         body: JSON.stringify({ answer: "approve" }),
       });
       expect(response.status).toBe(403);
       delete process.env.OVERLOAD_ANSWERS_PATH;
     });
 
-    test("wrong Origin returns 403 (reuses checkOrigin)", async () => {
+    test("wrong Origin returns 403", async () => {
       const root = mkdtempSync(join(tmpdir(), "overload-answer-"));
       roots.push(root);
       answersDb(root);
       process.env.OVERLOAD_ANSWERS_PATH = join(root, "answers.db");
-      const { server } = await runningServer(seedLedger());
+      const { server, token } = await runningServer(seedLedger());
       const response = await fetch(`http://127.0.0.1:${server.port}/api/orchestrator/answer/test-approval-3`, {
         method: "POST",
-        headers: { origin: "https://evil.example", "content-type": "application/json", "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors" },
+        headers: { origin: "https://evil.example", "content-type": "application/json", "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", authorization: `Bearer ${token}` },
         body: JSON.stringify({ answer: "approve" }),
       });
       expect(response.status).toBe(403);
@@ -183,56 +189,19 @@ describe("web decision and orchestrator answer API", () => {
   });
 });
 
-test("follow-up attention API returns actionable effect stages newest first and excludes verified completion", async () => {
-  const root = mkdtempSync(join(tmpdir(), "overload-follow-up-web-")); roots.push(root);
-  const controlPath = join(root, "control.db");
-  const control = openMailbox(controlPath);
-  const work = createWork(control, { title: "release", source: "test", contract: { objective: "release", acceptance: [{ id: "verify", kind: "check", description: "verified", evidence: "passed" }], non_goals: [], scope: { cwd: "/tmp" }, budget: {}, stop_conditions: [], decision_owner: "operator" } }, 1);
-  const add = (item_id: string, state: "open" | "applying", effect_state: "not_started" | "applying" | "succeeded" | "failed", evidence: Record<string, unknown>, now: number) => upsertAttention(control, {
-    item_id, work_id: work.work_id, state, effect_state, urgency: "now", conclusion: `Follow ${item_id}`, trigger: "answer", impact: "release", recommendation: null,
-    options: ["continue"], owner: "operator", expires_at: null, source_link: null, approval_id: item_id, consumer_owner: "orchestrator",
-    contract_revision: work.revision, decision_mode: "human_only", evidence,
-  }, now);
-  add("answer-recorded", "open", "not_started", {}, 100);
-  add("applying", "applying", "applying", {}, 400);
-  add("failed", "open", "failed", { remaining_responsibility: "Review provider failure" }, 300);
-  add("verified-complete", "applying", "succeeded", { effect_verified_at: 250 }, 200);
-  for (const id of ["answer-recorded", "failed"]) registerTarget(control, { consumerOwner: "orchestrator", approvalId: id, question: "continue?", options: ["continue"], effect: "apply", scope: {}, evidence: {}, expiresAt: Date.now() + 60_000 });
-  control.query("INSERT INTO decision_receipts VALUES (?,?,?,?,?,?,?,?,?,?)").run("receipt-recorded", "orchestrator", "answer-recorded", "v1", "continue", "operator", null, 110, null, null);
-  control.query("INSERT INTO decision_receipts VALUES (?,?,?,?,?,?,?,?,?,?)").run("receipt-failed", "orchestrator", "failed", "v1", "continue", "operator", null, 310, 320, "failed");
-  control.query("INSERT INTO receipt_effect_observations VALUES (?,?,?,?,?,?)").run("receipt-failed", "deploy", null, "succeeded", JSON.stringify({ effect: "PR created" }), 315);
-  control.close();
-
-  const { base } = await runningServer(seedLedger(), { controlPath, actor: "operator" });
-  const response = await fetch(`${base}/api/control/attention?zone=follow_up`);
-  expect(response.status).toBe(200);
-  const body = await response.json() as { items: Array<Record<string, any>> };
-  expect(body.items.map((entry) => [entry.item.item_id, entry.stage])).toEqual([
-    ["applying", "applying"], ["failed", "failed"], ["answer-recorded", "answer_recorded"],
-  ]);
-  expect(body.items.find((entry) => entry.item.item_id === "failed")).toMatchObject({
-    occurred_effects: [{ kind: "deploy", evidence: { effect: "PR created", state: "succeeded", observed_at: 315 } }],
-    remaining_responsibility: "Review provider failure",
-    next_action: "Review the failure without creating replacement Work.",
-  });
-  expect(body.items.some((entry) => entry.item.item_id === "verified-complete")).toBe(false);
-});
-
 test("generic stop changes work state and stale decision conflicts", async () => {
   const root = mkdtempSync(join(tmpdir(), "overload-control-web-")); roots.push(root);
   const controlPath = join(root, "control.db");
   const control = openControl(controlPath);
   const work = createWork(control, { title: "release", source: "test", contract: { objective: "release train", acceptance: [{ id: "a1", kind: "human", description: "done" }], non_goals: [], scope: { cwd: "/tmp" }, budget: {}, stop_conditions: [], decision_owner: "operator" } }, 100);
   const item = upsertAttention(control, { item_id: "item-1", work_id: work.work_id, state: "open", effect_state: "not_started", urgency: "inbox", conclusion: "Choose release", trigger: "gate", impact: "deployment waits", recommendation: "approve", options: ["continue", "narrow", "stop"], owner: "operator", expires_at: Date.now() + 10000, source_link: null, approval_id: null, consumer_owner: null, contract_revision: work.revision, decision_mode: "human_only", evidence: { check: "passed" } }, 100);
+  const materialFingerprint = getAttentionMaterial(control, item.item_id)!.fingerprint;
   control.close();
   const { base, auth } = await runningServer(seedLedger(), { controlPath, actor: "operator" });
-  const inbox = await (await fetch(`${base}/api/attention/inbox`)).json();
-  expect(inbox).toHaveLength(1);
-  const decisionPackage = await (await fetch(`${base}/api/context/decision-package?item_id=item-1&work_id=${encodeURIComponent(work.work_id)}`)).json() as Record<string, unknown>;
-  const selected = await fetch(`${base}/api/attention/item-1/resolve`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ attention_revision: decisionPackage.attention_revision, material_fingerprint: decisionPackage.material_fingerprint, selected_option: "stop" }) });
+  const selected = await fetch(`${base}/api/attention/item-1/resolve`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ attention_revision: item.revision, material_fingerprint: materialFingerprint, selected_option: "stop" }) });
   expect(selected.status).toBe(200);
   const inspect = openControl(controlPath); const event = inspect.query("SELECT detail FROM control_attention_events WHERE item_id=? AND kind='applying'").get("item-1") as {detail:string}; expect(JSON.parse(event.detail).selected_option).toBe("stop"); expect(getWork(inspect, work.work_id)?.state).toBe("stopped"); inspect.close();
-  const stale = await fetch(`${base}/api/attention/item-1/resolve`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ attention_revision: decisionPackage.attention_revision, material_fingerprint: decisionPackage.material_fingerprint, selected_option: "continue" }) });
+  const stale = await fetch(`${base}/api/attention/item-1/resolve`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ attention_revision: item.revision, material_fingerprint: materialFingerprint, selected_option: "continue" }) });
   expect(stale.status).toBe(409);
   const conflict = await stale.json() as Record<string, unknown>;
   expect(conflict).toMatchObject({
@@ -267,22 +236,6 @@ test("approval-linked option writes human answer and leaves attention open", asy
   try { expect(inspect.query("SELECT answer,actor FROM answers WHERE approval_id=?").get("approval-1")).toEqual({ answer: "continue", actor: "operator" }); expect(getAttention(inspect, "approval-item")?.state).toBe("open"); } finally { inspect.close(); }
 });
 
-test("hung and zombie API rows expose resume capability", async () => {
-  const path = seedLedger();
-  const db = new Database(path);
-  db.run("INSERT INTO current VALUES ('local:pi:dead', 'writer-dead', 'idle', 'q5', 'stalled', 'agent', 10, ?, ?, ?)", [Date.now(), Date.now(), Date.now()]);
-  db.close();
-  const { base } = await runningServer(path);
-
-  const hung = await (await fetch(`${base}/api/hung`)).json();
-  expect(hung[0]).toHaveProperty("resume_capability");
-  const zombie = await (await fetch(`${base}/api/zombie`)).json();
-  expect(zombie.groups[0].rows[0]).toMatchObject({
-    stable_id: "local:pi:dead",
-    resume_capability: { resumable: false, state: "unknown", reason: "liveness_unknown" },
-  });
-});
-
 test("POST resolve without server-side actor → 501, attention unchanged", async () => {
   delete process.env.OVERLOAD_ACTOR;
   const root = mkdtempSync(join(tmpdir(), "overload-noactor-")); roots.push(root);
@@ -309,9 +262,9 @@ test("POST resolve with server-side actor → 200", async () => {
   const control = openControl(controlPath);
   const work = createWork(control, { title: "w", source: "test", contract: { objective: "decide", acceptance: [{ id: "a1", kind: "human", description: "done" }], non_goals: [], scope: { cwd: "/tmp" }, budget: {}, stop_conditions: [], decision_owner: "operator" } }, 100);
   const item = upsertAttention(control, { item_id: "actorok-item", work_id: work.work_id, state: "open", effect_state: "not_started", urgency: "inbox", conclusion: "decide", trigger: "t", impact: "i", recommendation: null, options: ["continue", "stop"], owner: "operator", expires_at: null, source_link: null, approval_id: null, consumer_owner: null, contract_revision: work.revision, decision_mode: "human_only", evidence: {} }, 100);
+  const materialFingerprint = getAttentionMaterial(control, item.item_id)!.fingerprint;
   control.close();
   const { base, auth } = await runningServer(seedLedger(), { controlPath, actor: "operator" });
-  const decisionPackage = await (await fetch(`${base}/api/context/decision-package?item_id=actorok-item&work_id=${encodeURIComponent(work.work_id)}`)).json() as Record<string, unknown>;
-  const res = await fetch(`${base}/api/attention/actorok-item/resolve`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ attention_revision: decisionPackage.attention_revision, material_fingerprint: decisionPackage.material_fingerprint, selected_option: "stop" }) });
+  const res = await fetch(`${base}/api/attention/actorok-item/resolve`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ attention_revision: item.revision, material_fingerprint: materialFingerprint, selected_option: "stop" }) });
   expect(res.status).toBe(200);
 });

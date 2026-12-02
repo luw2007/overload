@@ -8,7 +8,7 @@ import { openControl, createWork, upsertAttention } from "../control/store";
 import { createObject, getProblem, linkProblemObject, rootProblemId, updateObject } from "../control/context-pool";
 import { ensureContextReducerSchema } from "../control/context-reducer";
 import { clearFetchCache } from "../control/on-demand-fetcher";
-import { startWebServer } from "./server";
+import { contextRoute } from "./context-routes";
 import { renderDecisionCard } from "../cli/overload";
 import type { Contract } from "../control/types";
 
@@ -119,10 +119,13 @@ async function boot(actor?: string): Promise<Booted> {
   writeFileSync(join(root, "host"), "local\n");
   const seed = seedControl(root);
   const ledgerPath = seedLedger(root);
-  const server = startWebServer({
-    ledgerPath, controlPath: seed.controlPath,
-    orchestratorPath: join(root, "orch.db"), spoolRoot: root,
-    publishIntervalMs: 60_000, port: 0, ...(actor === undefined ? {} : { actor }),
+  const orchestratorPath = join(root, "orch.db");
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      return (await contextRoute(req, new URL(req.url), { controlPath: seed.controlPath, orchestratorPath, ...(actor === undefined ? {} : { actor }) })) ?? new Response("not found", { status: 404 });
+    },
   });
   servers.push(server);
   return { base: `http://127.0.0.1:${server.port}`, seed };
@@ -270,7 +273,14 @@ describe("T11 decision card evidence UI (regression)", () => {
     writeFileSync(join(root, "host"), "local\n");
     const seed = seedControl(root);
     const ledgerPath = seedLedger(root);
-    const server = startWebServer({ ledgerPath, controlPath: seed.controlPath, orchestratorPath: join(root, "orch.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0, actor: "alice" });
+    const orchestratorPath = join(root, "orch.db");
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        return (await contextRoute(req, new URL(req.url), { controlPath: seed.controlPath, orchestratorPath, actor: "alice" })) ?? new Response("not found", { status: 404 });
+      },
+    });
     servers.push(server);
     const base = `http://127.0.0.1:${server.port}`;
 

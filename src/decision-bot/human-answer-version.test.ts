@@ -26,7 +26,7 @@ test("an answer from a stale card cannot authorize a newer target", () => {
     f.target("v1");
     f.target("v2");
     expect(writeHumanAnswer(f.db, "extension", "approval", "approve", "owner", 50, "v1"))
-      .toEqual({ ok: false, reason: "target_version_mismatch" });
+      .toEqual({ ok: false, reason: "target_version_mismatch", currentGateEpoch: 1, currentTargetVersion: "v2" });
     expect(f.db.query("SELECT * FROM answers").all()).toEqual([]);
     expect(f.consume("v2")).toBeNull();
   } finally { f.close(); }
@@ -36,11 +36,11 @@ test("a pending answer stays bound to its original question after target replace
   const f = fixture();
   try {
     f.target("v1");
-    expect(writeHumanAnswer(f.db, "extension", "approval", "approve", "owner", 50, "v1")).toEqual({ ok: true });
+    expect(writeHumanAnswer(f.db, "extension", "approval", "approve", "owner", 50, "v1")).toEqual({ ok: true, gateEpoch: 1, targetVersion: "v1" });
     f.target("v2");
     expect(grantApproval(f.db, "extension", "approval")).toBeNull();
     expect(f.consume("v2")).toBeNull();
-    expect(writeHumanAnswer(f.db, "extension", "approval", "deny", "owner", 60, "v2")).toEqual({ ok: true });
+    expect(writeHumanAnswer(f.db, "extension", "approval", "deny", "owner", 60, "v2")).toEqual({ ok: true, gateEpoch: 1, targetVersion: "v2" });
     expect(f.consume("v2")).toMatchObject({ targetVersion: "v2", answer: "deny", actor: "owner" });
   } finally { f.close(); }
 });

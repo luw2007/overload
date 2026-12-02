@@ -35,7 +35,7 @@ export function planStaleRecoveriesOp(
     const toolStepCount = row.session_id
       ? ((db
           .query(
-            "SELECT COUNT(*) AS n FROM channel_runtime_events WHERE session_id=? AND json_extract(event,'$.kind') IN ('tool_started','tool_finished')",
+            "SELECT COUNT(*) AS n FROM channel_runtime_events WHERE session_id=? AND json_extract(payload,'$.kind') IN ('tool_started','tool_finished')",
           )
           .get(row.session_id) as { n: number } | null)?.n ?? 0)
       : 0;

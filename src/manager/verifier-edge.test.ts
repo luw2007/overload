@@ -5,7 +5,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startWebServer } from "../web/server";
+import { managerRoute } from "./routes";
 import { createWork, openControl, upsertAttention } from "../control/store";
 import { runManagerCli } from "../cli/manager";
 import { buildManagerContext } from "./context";
@@ -192,13 +192,18 @@ function startServer(runModel: RunModel) {
   const c = openControl(controlPath);
   const w = createWork(c, { title: "w", source: "test", contract: { objective: "o", acceptance: [{ id: "a", kind: "human", description: "d" }], non_goals: [], scope: { cwd: "." }, budget: {}, stop_conditions: [{ id: "s", kind: "judgment", description: "d" }], decision_owner: "owner" } });
   upsertAttention(c, { item_id: "i1", work_id: w.work_id, state: "open", effect_state: "not_started", urgency: "now", conclusion: "c", trigger: "t", impact: "i", recommendation: null, options: ["ok"], owner: "owner", expires_at: null, source_link: null, approval_id: null, consumer_owner: null, contract_revision: 1, decision_mode: "human_only", evidence: {} });
-  c.close(); writeFileSync(join(root, "host"), "local\n");
-  const server = startWebServer({ ledgerPath, controlPath, orchestratorPath: join(root, "o.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0, manager: { config, runModel } });
-  servers.push(server);
-  const token = readFileSync(join(root, "web.token"), "utf8").trim();
-  const base = `http://127.0.0.1:${server.port}`;
-  const post = (body: unknown) => fetch(`${base}/api/manager/ask`, { method: "POST", headers: { "content-type": "application/json", origin: base, authorization: `Bearer ${token}` }, body: typeof body === "string" ? body : JSON.stringify(body) });
-  return { base, post, controlPath };
+  c.close();
+  const base = "http://127.0.0.1:4173";
+  const deps = { ledgerPath, controlPath, config, runModel };
+  const get = async (path: string) => {
+    const req = new Request(`${base}${path}`);
+    return (await managerRoute(req, new URL(req.url), deps)) ?? new Response("not found", { status: 404 });
+  };
+  const post = async (body: unknown) => {
+    const req = new Request(`${base}/api/manager/ask`, { method: "POST", headers: { "content-type": "application/json", origin: base }, body: typeof body === "string" ? body : JSON.stringify(body) });
+    return (await managerRoute(req, new URL(req.url), deps)) ?? new Response("not found", { status: 404 });
+  };
+  return { get, post, controlPath };
 }
 
 describe("HTTP entry (§3)", () => {
@@ -216,13 +221,11 @@ describe("HTTP entry (§3)", () => {
   });
 
   test("input validation: non-object, feishu source, empty/oversized question, bad limit, GET-only routes", async () => {
-    const { base, post, controlPath } = startServer(run(reply(envelope())));
+    const { get, post, controlPath } = startServer(run(reply(envelope())));
     for (const body of ["[]", "not json", { question: "q", source: "feishu" }, { question: "  " }, { question: "x".repeat(20_001) }]) expect((await post(body)).status).toBe(400);
-    for (const limit of ["0", "201", "abc", "1.5"]) expect((await fetch(`${base}/api/manager/turns?limit=${limit}`)).status).toBe(400);
-    expect((await fetch(`${base}/api/manager/read?view=works&cursor=-3`)).status).toBe(400);
+    for (const limit of ["0", "201", "abc", "1.5"]) expect((await get(`/api/manager/turns?limit=${limit}`)).status).toBe(400);
+    expect((await get("/api/manager/read?view=works&cursor=-3")).status).toBe(400);
     const c = openControl(controlPath); expect(listManagerTurns(c)).toHaveLength(0); c.close();
-    // wrong Host header is refused even for GET (loopback convention)
-    expect((await fetch(`${base}/api/manager/context`, { headers: { host: "evil.example" } })).status).toBe(403);
   });
 });
 

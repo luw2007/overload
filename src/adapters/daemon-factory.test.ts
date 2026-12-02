@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startAdapterDaemon } from "./daemon";
@@ -40,7 +40,7 @@ class FakeRuntime implements AgentRuntime {
   async connect(_ref: SessionReference): Promise<SessionHandle> { throw new Error("not used"); }
 }
 
-const FAKE_CHANNEL_KEYS = ["OVERLOAD_CHANNEL", "OVERLOAD_RUNTIME", "FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_INSTANCE_ID", "OVERLOAD_CHANNEL_AUTH_FILE", "OVERLOAD_RUNTIME_CWD", "OVERLOAD_ANSWERS_PATH", "OVERLOAD_WEB_PORT", "HOME", "OVERLOAD_LEDGER_PATH", "OVERLOAD_ORCHESTRATOR_PATH", "OVERLOAD_SPOOL_ROOT"];
+const FAKE_CHANNEL_KEYS = ["OVERLOAD_CHANNEL", "OVERLOAD_RUNTIME", "FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_INSTANCE_ID", "OVERLOAD_CHANNEL_AUTH_FILE", "OVERLOAD_RUNTIME_CWD", "OVERLOAD_ANSWERS_PATH", "OVERLOAD_WEB_PORT", "HOME", "OVERLOAD_STATE_DIR", "OVERLOAD_LEDGER_PATH", "OVERLOAD_ORCHESTRATOR_PATH", "OVERLOAD_SPOOL_ROOT"];
 
 /** The control-plane port must be known before the daemon starts, so it is reserved and released
  *  rather than taken from a live listener. */
@@ -75,6 +75,7 @@ function setupEnv(): { root: string; channel: FakeChannel; webPort: number } {
   // The daemon hosts the control plane on the configured port; keep it off a live one, and off
   // the operator's real ledger/spool (homedir() may also be mocked by another test file).
   process.env.HOME = root;
+  process.env.OVERLOAD_STATE_DIR = root;
   const webPort = freePort();
   mkdirSync(join(root, ".overload"), { recursive: true });
   writeFileSync(webConfigPath(root), JSON.stringify({ web_port: webPort }));
@@ -97,6 +98,7 @@ function fakeFactories(channel: FakeChannel, root: string) {
     runtimeFactories: { fake: () => new FakeRuntime() },
     // homedir() is fixed at process start, so HOME=root does not move the real config file.
     webConfigPath: webConfigPath(root),
+    feishuConfigPath: join(root, "feishu.json"),
   };
 }
 
@@ -119,16 +121,26 @@ describe("ADP-01 startAdapterDaemon factory injection", () => {
     await expect(startAdapterDaemon(fakeFactories(new FakeChannel(), root))).rejects.toThrow(/FEISHU_APP_ID is required/);
   });
 
-  test("missing OVERLOAD_CHANNEL_AUTH_FILE throws", async () => {
-    const { root } = setupEnv();
+  test("missing OVERLOAD_CHANNEL_AUTH_FILE starts with empty routes when env credentials exist", async () => {
+    const { channel, root } = setupEnv();
     delete process.env.OVERLOAD_CHANNEL_AUTH_FILE;
-    await expect(startAdapterDaemon(fakeFactories(new FakeChannel(), root))).rejects.toThrow(/OVERLOAD_CHANNEL_AUTH_FILE is required/);
-  });
+    const daemon = await startAdapterDaemon(fakeFactories(channel, root));
+    try {
+      expect(channel.started).toBe(1);
+    } finally {
+      await daemon.stop();
+    }
+  }, 20_000);
 
   test("unsupported channel name throws", async () => {
-    setupEnv();
+    const { root } = setupEnv();
     process.env.OVERLOAD_CHANNEL = "nonexistent-channel";
-    await expect(startAdapterDaemon({ channelFactories: {}, runtimeFactories: { fake: () => new FakeRuntime() } }))
+    await expect(startAdapterDaemon({
+      channelFactories: {},
+      runtimeFactories: { fake: () => new FakeRuntime() },
+      webConfigPath: webConfigPath(root),
+      feishuConfigPath: join(root, "feishu.json"),
+    }))
       .rejects.toThrow(/Unsupported channel/);
   });
 
@@ -188,7 +200,7 @@ describe("ADP-01 startAdapterDaemon factory injection", () => {
     const { root, channel } = setupEnv();
     saveEnv(["OVERLOAD_REQUIRED_RUNTIME_CONFIG_CHATS", "OVERLOAD_RUNTIME_APPROVAL_ROOT"]);
     process.env.OVERLOAD_REQUIRED_RUNTIME_CONFIG_CHATS = "chat-1";
-    process.env.OVERLOAD_RUNTIME_APPROVAL_ROOT = root;
+    process.env.OVERLOAD_RUNTIME_APPROVAL_ROOT = realpathSync(root);
     await expect(startAdapterDaemon(fakeFactories(channel, root))).rejects.toThrow(/runtimeConfigPath/);
     expect(channel.started).toBe(0);
   });

@@ -54,12 +54,12 @@ function bootstrappedNames(root: string): string[] {
 }
 
 describe("portable launchd installer", () => {
-  test("installs four jobs by default", async () => {
+  test("installs five jobs by default", async () => {
     const { root, project, agents } = fixture();
     const installed = await run(root, ["--install", "--actor", "test-operator", "--project-dir", project]);
     expect(installed).toMatchObject({ exitCode: 0, stderr: "" });
 
-    const names = ["ingest", "maintenance", "pull", "web"];
+    const names = ["ingest", "maintenance", "pull", "web", "feishu"];
     expect(bootstrappedNames(root)).toEqual(names);
     for (const name of names) {
       const path = join(agents, `app.overload.${name}.plist`);
@@ -87,9 +87,9 @@ describe("portable launchd installer", () => {
     for (const name of names) expect(existsSync(join(agents, `app.overload.${name}.plist`))).toBe(false);
   });
 
-  test("installs orchestrator only with --with-orchestrator and uninstall removes all five", async () => {
+  test("installs orchestrator only with --with-orchestrator and uninstall removes all six", async () => {
     const { root, project, agents } = fixture();
-    const names = ["ingest", "maintenance", "pull", "web", "orchestrator"];
+    const names = ["ingest", "maintenance", "pull", "web", "feishu", "orchestrator"];
     const installed = await run(root, ["--install", "--with-orchestrator", "--actor", "test-operator", "--project-dir", project]);
     expect(installed).toMatchObject({ exitCode: 0, stderr: "" });
     expect(bootstrappedNames(root)).toEqual(names);
@@ -150,7 +150,7 @@ describe("portable launchd installer", () => {
     script(join(root, "bin", "plutil"), 'case "$2" in\n  *orchestrator.plist) exit 1;;\nesac\nexit 0');
     const failed = await run(root, ["--install", "--with-orchestrator", "--actor", "test-operator", "--project-dir", project]);
     expect(failed.exitCode).toBe(1);
-    expect(bootstrappedNames(root)).toEqual(["ingest", "maintenance", "pull", "web"]);
+    expect(bootstrappedNames(root)).toEqual(["ingest", "maintenance", "pull", "web", "feishu"]);
   });
 
   test("installs pulse with --with-pulse, injects OVERLOAD_ACTOR, and retires legacy watch/brief plists", async () => {
@@ -160,7 +160,7 @@ describe("portable launchd installer", () => {
 
     const installed = await run(root, ["--install", "--with-pulse", "--actor", "pulse-operator", "--project-dir", project]);
     expect(installed).toMatchObject({ exitCode: 0, stderr: "" });
-    expect(bootstrappedNames(root)).toEqual(["ingest", "maintenance", "pull", "web", "pulse"]);
+    expect(bootstrappedNames(root)).toEqual(["ingest", "maintenance", "pull", "web", "feishu", "pulse"]);
 
     expect(existsSync(join(agents, "app.overload.watch.plist"))).toBe(false);
     expect(existsSync(join(agents, "app.overload.brief.plist"))).toBe(false);

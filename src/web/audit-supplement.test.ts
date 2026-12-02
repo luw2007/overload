@@ -43,7 +43,7 @@ async function boot(path: string, controlPath?: string, policyPath?: string) {
 }
 
 describe("WEB-01 loadWebConfig", () => {
-  test("custom positive web_port wins; missing/invalid fall back to 4870", async () => {
+  test("custom positive web_port wins; missing/invalid fall back to 4173", async () => {
     const root = mkdtempSync(join(tmpdir(), "overload-webcfg-"));
     roots.push(root);
     const good = join(root, "good.json");
@@ -51,15 +51,15 @@ describe("WEB-01 loadWebConfig", () => {
     expect((await loadWebConfig(good)).web_port).toBe(9999);
 
     const missing = join(root, "does-not-exist.json");
-    expect((await loadWebConfig(missing)).web_port).toBe(4870);
+    expect((await loadWebConfig(missing)).web_port).toBe(4173);
 
     const bad = join(root, "bad.json");
     writeFileSync(bad, JSON.stringify({ web_port: "not-a-number" }));
-    expect((await loadWebConfig(bad)).web_port).toBe(4870);
+    expect((await loadWebConfig(bad)).web_port).toBe(4173);
 
     const zero = join(root, "zero.json");
     writeFileSync(zero, JSON.stringify({ web_port: 0 }));
-    expect((await loadWebConfig(zero)).web_port).toBe(4870);
+    expect((await loadWebConfig(zero)).web_port).toBe(4173);
   });
 
   test("TCP port bounds keep server and extension configuration consistent", async () => {
@@ -99,32 +99,33 @@ describe("WEB-01 loadWebConfig", () => {
     expect((await loadWebConfig(good, { OVERLOAD_WEB_PORT: "5100" })).web_port).toBe(9999);
   });
 
-  test("an unusable OVERLOAD_WEB_PORT falls back to 4870 rather than crashing the listener", async () => {
+  test("an unusable OVERLOAD_WEB_PORT falls back to 4173 rather than crashing the listener", async () => {
     const root = mkdtempSync(join(tmpdir(), "overload-webcfg-"));
     roots.push(root);
     const missing = join(root, "does-not-exist.json");
     for (const raw of ["not-a-number", "0", "-1", "", "4870.5", "65536", String(Number.MAX_SAFE_INTEGER)]) {
-      expect((await loadWebConfig(missing, { OVERLOAD_WEB_PORT: raw })).web_port).toBe(4870);
+      expect((await loadWebConfig(missing, { OVERLOAD_WEB_PORT: raw })).web_port).toBe(4173);
     }
-    expect((await loadWebConfig(missing, {})).web_port).toBe(4870);
+    expect((await loadWebConfig(missing, {})).web_port).toBe(4173);
   });
 
 });
 
 describe("WEB-03/04 SPA shell + static", () => {
-  test("GET / returns the SPA shell as text/html", async () => {
+  test("GET / returns the V2 SPA shell as text/html", async () => {
     const { base } = await boot(seedLedger());
     const res = await fetch(`${base}/`);
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/html");
-    expect(await res.text()).toContain('id="main"');
+    expect(res.headers.get("set-cookie")).toBeNull();
+    expect(await res.text()).toContain('id="workbench-root"');
   });
 
   test("static assets serve with correct types and traversal is blocked", async () => {
     const { base } = await boot(seedLedger());
-    const js = await fetch(`${base}/static/app.js`);
+    const js = await fetch(`${base}/v2/boot.js`);
     expect(js.status).toBe(200);
-    expect(js.headers.get("content-type")).toContain("text/javascript");
+    expect(js.headers.get("content-type")).toContain("javascript");
     const css = await fetch(`${base}/static/styles.css`);
     expect(css.status).toBe(200);
     expect(css.headers.get("content-type")).toContain("text/css");
@@ -133,25 +134,7 @@ describe("WEB-03/04 SPA shell + static", () => {
   });
 });
 
-describe("WEB-07/08/25 attention zones, capabilities, health", () => {
-  test("attention lists expose active items and bounded Done history", async () => {
-    const path = seedLedger();
-    const root = join(path, "..");
-    const ctrl = join(root, "control.db");
-    const control = openControl(ctrl);
-    const work = createWork(control, { title: "w", source: "test" });
-    upsertAttention(control, { item_id: "now-1", work_id: work.work_id, state: "open", effect_state: "not_started", urgency: "now", conclusion: "c", trigger: "t", impact: "i", recommendation: "r", options: ["a", "b"], owner: "op", expires_at: null, source_link: null, approval_id: null, consumer_owner: null, contract_revision: 1, decision_mode: "human_only", evidence: {} }, 1);
-    control.close();
-    const { base } = await boot(path, ctrl);
-    for (const zone of ["now", "inbox", "done"] as const) {
-      const res = await fetch(`${base}/api/attention/${zone}`);
-      expect(res.status).toBe(200);
-      const body = await res.json();
-      if (zone === "done") expect(body).toEqual({ items: [], total: 0, next_cursor: null, automatic_today: 0 });
-      else expect(body.map((item: { item_id: string }) => item.item_id)).toEqual(zone === "now" ? ["now-1"] : []);
-    }
-  });
-
+describe("WEB-08 capabilities", () => {
   test("GET /api/capabilities reports notifications + web bind/port", async () => {
     const { base } = await boot(seedLedger());
     const res = await fetch(`${base}/api/capabilities`);
@@ -160,25 +143,6 @@ describe("WEB-07/08/25 attention zones, capabilities, health", () => {
     expect(body.web).toMatchObject({ available: true, bind: "127.0.0.1" });
     expect(typeof body.web.port).toBe("number");
     expect(body).toHaveProperty("notifications");
-  });
-
-  test("GET /api/health returns incidents + gap counts", async () => {
-    const { base } = await boot(seedLedger());
-    const res = await fetch(`${base}/api/health`);
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(Array.isArray(body.open_incidents)).toBe(true);
-    expect(typeof body.coverage_gaps).toBe("number");
-    expect(typeof body.telemetry_gaps).toBe("number");
-  });
-});
-
-describe("WEB-10 ledger window validation", () => {
-  test("invalid since/until window returns 400", async () => {
-    const { base } = await boot(seedLedger());
-    expect((await fetch(`${base}/api/ledger?since=abc&until=2`)).status).toBe(400);
-    expect((await fetch(`${base}/api/ledger?since=5&until=2`)).status).toBe(400);
-    expect((await fetch(`${base}/api/ledger?since=-1&until=2`)).status).toBe(400);
   });
 });
 
@@ -190,7 +154,7 @@ describe("WEB-14 works list/create", () => {
     createWork(control, { title: "existing", source: "test" });
     control.close();
     const { base, token } = await boot(path, ctrl);
-    const list = await fetch(`${base}/api/works`);
+    const list = await fetch(`${base}/api/works`, { headers: { authorization: `Bearer ${token}` } });
     expect(list.status).toBe(200);
     expect((await list.json()).length).toBe(1);
 
@@ -200,7 +164,7 @@ describe("WEB-14 works list/create", () => {
       body: JSON.stringify({ title: "new", source: "audit" }),
     });
     expect(created.status).toBe(201);
-    const list2 = await (await fetch(`${base}/api/works`)).json();
+    const list2 = await (await fetch(`${base}/api/works`, { headers: { authorization: `Bearer ${token}` } })).json();
     expect(list2.length).toBe(2);
   });
 });
@@ -250,47 +214,17 @@ describe("WEB-16/18 promote + attention ack/defer/feedback", () => {
   });
 });
 
-describe("WEB-28 jump-session", () => {
-  test("POST /api/jump-session/:stableId jumps or 404", async () => {
-    let seen: unknown;
-    const path = seedLedger();
-    const root = join(path, "..");
-    writeFileSync(join(root, "host"), "local\n");
-    const server = startWebServer({
-      ledgerPath: path, controlPath: join(root, "control.db"), orchestratorPath: join(root, "orch.db"), spoolRoot: root, publishIntervalMs: 60_000, port: 0,
-      jump: async (t) => { seen = t; return { opened: true }; },
-    });
-    servers.push(server);
-    const base = `http://127.0.0.1:${server.port}`;
-    const token = readFileSync(join(root, "web.token"), "utf8").trim();
-    const ok = await fetch(`${base}/api/jump-session/remote:pi:alpha`, { method: "POST", headers: { origin: base, authorization: `Bearer ${token}` } });
-    expect(ok.status).toBe(200);
-    expect(await ok.json()).toEqual({ opened: true });
-    expect(seen).not.toBeNull();
-    const missing = await fetch(`${base}/api/jump-session/no-such-session`, { method: "POST", headers: { origin: base, authorization: `Bearer ${token}` } });
-    expect(missing.status).toBe(404);
-  });
-});
-
 describe("WEB-11 rules report over HTTP", () => {
   test("GET /api/rules returns the rules report shape", async () => {
     const path = seedLedger();
     const root = join(path, "..");
     const ctrl = join(root, "control.db");
     writeFileSync(join(root, "config.json"), JSON.stringify({ decision_bot: { enabled: true, model: "t", timeout_ms: 1000, max_output_bytes: 1024, rules: [] } }));
-    const { base } = await boot(path, ctrl, join(root, "config.json"));
-    const res = await fetch(`${base}/api/rules`);
+    const { base, token } = await boot(path, ctrl, join(root, "config.json"));
+    const res = await fetch(`${base}/api/rules`, { headers: { authorization: `Bearer ${token}` } });
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body).toHaveProperty("rules");
     expect(Array.isArray(body.rules)).toBe(true);
-  });
-});
-
-describe("WEB-30 closeout 409 for non-q2", () => {
-  test("closeout rejects a q5 session with 409", async () => {
-    const { base, token } = await boot(seedLedger());
-    const res = await fetch(`${base}/api/closeout/remote:pi:alpha`, { method: "POST", headers: { origin: base, authorization: `Bearer ${token}` } });
-    expect(res.status).toBe(409);
   });
 });

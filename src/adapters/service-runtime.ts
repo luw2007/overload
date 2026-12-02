@@ -335,7 +335,7 @@ export function finalizeLostRuntimeOp(
       const toolStepCount = expectedSessionId
         ? ((db
             .query(
-              "SELECT COUNT(*) AS n FROM channel_runtime_events WHERE session_id=? AND json_extract(event,'$.kind') IN ('tool_started','tool_finished')",
+              "SELECT COUNT(*) AS n FROM channel_runtime_events WHERE session_id=? AND json_extract(payload,'$.kind') IN ('tool_started','tool_finished')",
             )
             .get(expectedSessionId) as { n: number } | null)?.n ?? 0)
         : 0;

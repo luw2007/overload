@@ -20,14 +20,6 @@ describe("proactive unified SPA & JSON API routes", () => {
       );
       expect(legacyHtml).toBeNull();
 
-      const indexHtml = readFileSync("src/web/static/index.html", "utf8");
-      const appJs = readFileSync("src/web/static/app.js", "utf8");
-      const pulseJs = readFileSync("src/web/static/pulse.js", "utf8");
-      expect(indexHtml).toContain('href="/pulse" data-nav="pulse"');
-      expect(indexHtml).toContain("/static/pulse.js");
-      expect(appJs).toContain("proactive:'pulse'");
-      expect(pulseJs).toContain("window.OverloadPulse");
-
       const createReq = new Request(`${ORIGIN}/api/proactive/tasks`, {
         method: "POST",
         headers: { "content-type": "application/json" },

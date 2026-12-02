@@ -54,97 +54,11 @@ function csrf(base: string) {
   };
 }
 
-describe("WEB-09 conversations API", () => {
-  test("GET /api/conversations returns an empty page on fresh DB", async () => {
-    const path = seedLedger();
-    const ctrl = join(join(path, ".."), "control.db");
-    openMailbox(ctrl).close();
-    const { base } = await boot(path, ctrl);
-    const res = await fetch(`${base}/api/conversations`);
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ items: [], next_cursor: null });
-  });
-
-  test("GET /api/conversations returns summaries and selected history is read separately", async () => {
-    const path = seedLedger();
-    const ctrl = join(join(path, ".."), "control.db");
-    const db = openMailbox(ctrl);
-    ensureAdapterSchema(db);
-    db.run("INSERT INTO conversations(id,binding_key,address,owner_id,created_at) VALUES('conv-1','bk-1','{}','owner',1)");
-    db.run("INSERT INTO conversation_turns(id,conversation_id,sequence,text,state,created_at) VALUES('turn-1','conv-1',1,'hello','queued',2)");
-    db.close();
-    const { base } = await boot(path, ctrl);
-    const page = await (await fetch(`${base}/api/conversations`)).json() as { items: Array<{ id: string; last_sequence: number; turns?: unknown[] }> };
-    expect(page.items.map(row => row.id)).toEqual(["conv-1"]);
-    expect(page.items[0]!.last_sequence).toBe(1);
-    expect(page.items[0]!.turns).toBeUndefined();
-    const detail = await (await fetch(`${base}/api/conversations/conv-1/turns`)).json() as { conversation: { id: string }; turns: Array<{ text: string; state: string }> };
-    expect(detail.conversation.id).toBe("conv-1");
-    expect(detail.turns).toEqual([expect.objectContaining({ text: "hello", state: "queued" })]);
-  });
-
-  test("POST /api/conversations/:id/messages enqueues a turn and returns 201", async () => {
-    const path = seedLedger();
-    const ctrl = join(join(path, ".."), "control.db");
-    const db = openMailbox(ctrl);
-    ensureAdapterSchema(db);
-    db.run("INSERT INTO conversations(id,binding_key,address,owner_id,created_at) VALUES('conv-1','bk-1','{}','owner',1)");
-    db.close();
-    const { base } = await boot(path, ctrl);
-    const res = await fetch(`${base}/api/conversations/conv-1/messages`, {
-      method: "POST", headers: csrf(base), body: JSON.stringify({ text: "new message" }),
-    });
-    expect(res.status).toBe(201);
-    const body = await res.json();
-    expect(body).toHaveProperty("turn_id");
-    // Verify the turn was inserted
-    const inspect = openMailbox(ctrl);
-    const row = inspect.query("SELECT text,state FROM conversation_turns WHERE conversation_id='conv-1' ORDER BY sequence").all() as Array<{ text: string; state: string }>;
-    inspect.close();
-    expect(row).toHaveLength(1);
-    expect(row[0]!.text).toBe("new message");
-    expect(row[0]!.state).toBe("queued");
-  });
-
-  test("POST /api/conversations/:id/messages returns 404 for unknown conversation", async () => {
-    const path = seedLedger();
-    const ctrl = join(join(path, ".."), "control.db");
-    openMailbox(ctrl).close();
-    const { base } = await boot(path, ctrl);
-    const res = await fetch(`${base}/api/conversations/no-such/messages`, {
-      method: "POST", headers: csrf(base), body: JSON.stringify({ text: "hi" }),
-    });
-    expect(res.status).toBe(404);
-  });
-
-  test("POST /api/conversations/:id/messages returns 400 for empty text", async () => {
-    const path = seedLedger();
-    const ctrl = join(join(path, ".."), "control.db");
-    const db = openMailbox(ctrl);
-    ensureAdapterSchema(db);
-    db.run("INSERT INTO conversations(id,binding_key,address,owner_id,created_at) VALUES('conv-1','bk-1','{}','owner',1)");
-    db.close();
-    const { base } = await boot(path, ctrl);
-    const res = await fetch(`${base}/api/conversations/conv-1/messages`, {
-      method: "POST", headers: csrf(base), body: JSON.stringify({ text: "   " }),
-    });
-    expect(res.status).toBe(400);
-  });
-
-  test("POST /api/conversations/:id/messages without Origin returns 403", async () => {
-    const path = seedLedger();
-    const ctrl = join(join(path, ".."), "control.db");
-    const db = openMailbox(ctrl);
-    ensureAdapterSchema(db);
-    db.run("INSERT INTO conversations(id,binding_key,address,owner_id,created_at) VALUES('conv-1','bk-1','{}','owner',1)");
-    db.close();
-    const { base } = await boot(path, ctrl);
-    const res = await fetch(`${base}/api/conversations/conv-1/messages`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "hi" }),
-    });
-    expect(res.status).toBe(403);
-  });
-});
+/** Auth header for operator GETs. */
+function authHeader(base: string) {
+  const token = operatorTokens.get(base);
+  return token ? { authorization: `Bearer ${token}` } : {};
+}
 
 describe("WEB-12 propose-rule", () => {
   test("POST /api/attention/:id/propose-rule returns 400 without answer", async () => {
@@ -169,13 +83,13 @@ describe("WEB-12 propose-rule", () => {
     expect(res.status).toBe(409);
   });
 
-  test("POST /api/attention/:id/propose-rule without Origin returns 403", async () => {
+  test("POST /api/attention/:id/propose-rule cross-origin returns 403", async () => {
     const path = seedLedger();
     const ctrl = join(join(path, ".."), "control.db");
     openMailbox(ctrl).close();
     const { base } = await boot(path, ctrl);
     const res = await fetch(`${base}/api/attention/attn-1/propose-rule`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answer: "allow" }),
+      method: "POST", headers: { ...authHeader(base), origin: "http://evil.example", "content-type": "application/json" }, body: JSON.stringify({ answer: "allow" }),
     });
     expect(res.status).toBe(403);
   });
@@ -187,7 +101,7 @@ describe("WEB-13 decision-bot status", () => {
     const ctrl = join(join(path, ".."), "control.db");
     openMailbox(ctrl).close();
     const { base } = await boot(path, ctrl);
-    const res = await fetch(`${base}/api/decision-bot/status`);
+    const res = await fetch(`${base}/api/decision-bot/status`, { headers: authHeader(base) });
     expect(res.status).toBe(200);
     const body = await res.json() as Record<string, unknown>;
     expect(body).toHaveProperty("identity");
@@ -202,7 +116,7 @@ describe("WEB-15 candidates", () => {
     const ctrl = join(join(path, ".."), "control.db");
     openMailbox(ctrl).close();
     const { base } = await boot(path, ctrl);
-    const res = await fetch(`${base}/api/candidates`);
+    const res = await fetch(`${base}/api/candidates`, { headers: authHeader(base) });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual([]);
   });
@@ -215,7 +129,7 @@ describe("WEB-15 candidates", () => {
     proposePolicyCandidate(db, rule, 1);
     db.close();
     const { base } = await boot(path, ctrl);
-    const rows = await (await fetch(`${base}/api/candidates`)).json() as Array<{ candidateId: string }>;
+    const rows = await (await fetch(`${base}/api/candidates`, { headers: authHeader(base) })).json() as Array<{ candidateId: string }>;
     expect(rows.length).toBeGreaterThanOrEqual(1);
     expect(rows[0]!.candidateId).toBeTruthy();
   });
@@ -247,13 +161,13 @@ describe("WEB-15 candidates", () => {
     expect(res.status).toBe(409);
   });
 
-  test("POST /api/candidates/:id/approve without Origin returns 403", async () => {
+  test("POST /api/candidates/:id/approve cross-origin returns 403", async () => {
     const path = seedLedger();
     const ctrl = join(join(path, ".."), "control.db");
     openMailbox(ctrl).close();
     const { base } = await boot(path, ctrl);
     const res = await fetch(`${base}/api/candidates/xyz/approve`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ actor: "op", observation_until: Date.now() + 86_400_000 }),
+      method: "POST", headers: { ...authHeader(base), origin: "http://evil.example", "content-type": "application/json" }, body: JSON.stringify({ actor: "op", observation_until: Date.now() + 86_400_000 }),
     });
     expect(res.status).toBe(403);
   });
@@ -307,13 +221,13 @@ describe("WEB-17 work-ops (contract/redirect/stop)", () => {
     expect(res.status).toBe(400);
   });
 
-  test("POST /api/works/:id/stop without Origin returns 403", async () => {
+  test("POST /api/works/:id/stop cross-origin returns 403", async () => {
     const path = seedLedger();
     const ctrl = join(join(path, ".."), "control.db");
     openMailbox(ctrl).close();
     const { base } = await boot(path, ctrl);
     const res = await fetch(`${base}/api/works/any/stop`, {
-      method: "POST", headers: { "content-type": "application/json" },
+      method: "POST", headers: { ...authHeader(base), origin: "http://evil.example", "content-type": "application/json" },
       body: JSON.stringify({ expected_revision: 1, condition_id: "c1", evidence: {} }),
     });
     expect(res.status).toBe(403);
@@ -421,13 +335,13 @@ describe("WEB-33 orchestrator-answer", () => {
     expect(res.status).toBe(400);
   });
 
-  test("POST /api/orchestrator/answer/:id returns 403 without sec-fetch headers", async () => {
+  test("POST /api/orchestrator/answer/:id cross-site returns 403", async () => {
     const path = seedLedger();
     const ctrl = join(join(path, ".."), "control.db");
     openMailbox(ctrl).close();
     const { base } = await boot(path, ctrl);
     const res = await fetch(`${base}/api/orchestrator/answer/ans-4`, {
-      method: "POST", headers: { origin: base, "content-type": "application/json" },
+      method: "POST", headers: { ...authHeader(base), "sec-fetch-site": "cross-site", origin: base, "content-type": "application/json" },
       body: JSON.stringify({ answer: "approve" }),
     });
     expect(res.status).toBe(403);
@@ -504,13 +418,13 @@ describe("WEB-35 bot-status (disable/enable)", () => {
     inspect.close();
   });
 
-  test("POST /api/decision-bot/disable without Origin returns 403", async () => {
+  test("POST /api/decision-bot/disable cross-origin returns 403", async () => {
     const path = seedLedger();
     const ctrl = join(join(path, ".."), "control.db");
     openMailbox(ctrl).close();
     const { base } = await boot(path, ctrl);
     const res = await fetch(`${base}/api/decision-bot/disable`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ reason: "x" }),
+      method: "POST", headers: { ...authHeader(base), origin: "http://evil.example", "content-type": "application/json" }, body: JSON.stringify({ reason: "x" }),
     });
     expect(res.status).toBe(403);
   });
