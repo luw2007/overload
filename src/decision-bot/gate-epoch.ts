@@ -293,6 +293,17 @@ export function upsertGateTarget(
   });
 }
 
+export const FREEFORM_OPTION = "__freeform__";
+
+export function isAllowedAnswer(target: GateTargetRecord, answer: string): boolean {
+  return (
+    target.options.includes(answer) ||
+    (target.decisionMode === "human_only" &&
+      target.options.includes(FREEFORM_OPTION) &&
+      answer.trim().length > 0)
+  );
+}
+
 /**
  * Records a human gate decision while supporting non-destructive `expectedGateEpoch` validation:
  * - When `expectedGateEpoch` is supplied, answers succeed across non-material display refreshes
@@ -355,7 +366,7 @@ export function submitGateAnswer(
       return { ok: false, reason: "expired" };
     }
 
-    if (!target.options.includes(answer)) {
+    if (!isAllowedAnswer(target, answer)) {
       return { ok: false, reason: "invalid_option" };
     }
 

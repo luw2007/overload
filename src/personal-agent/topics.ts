@@ -576,8 +576,8 @@ export class PersonalTopicService {
 
   listTopics(): TopicSummary[] {
     const docs = this.memory.list("topics");
-    const rows = this.db.query<TopicRow, []>("SELECT * FROM personal_topics").all();
-    const byId = new Map(rows.map(r => [r.topic_id, mapTopicRow(r)]));
+    const rows = this.db.query("SELECT * FROM personal_topics").all() as TopicRow[];
+    const byId = new Map<string, TopicRecord>(rows.map(r => [r.topic_id, mapTopicRow(r)]));
     return docs.map(doc => {
       const rec = byId.get(doc.id);
       const currentTask = rec?.currentTaskId ? this.store.getTask(rec.currentTaskId) : undefined;

@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { createWork, getAttention, getWork, upsertAttention } from "../control/store";
 import { FREEFORM_OPTION, observeAndProjectReceiptEffect, registerTarget } from "../decision-bot/mailbox";
 import { dropSessionSecret, endGrantsForSession } from "../decision-bot/permission-grants";
+import { classifyStaleSessionRecovery } from "../personal-agent/session-recovery";
 import { recordProgressActivity, recordProgressOutput } from "./progress";
 import { enqueueDelivery, type Conversation, type StoredTurn } from "./store";
 import type { ChannelAddress, RuntimeEvent, SessionHandle, SessionReference } from "./types";
@@ -331,12 +332,29 @@ export function finalizeLostRuntimeOp(
           if (lease.expires_at <= now) return;
         }
       }
+      const toolStepCount = expectedSessionId
+        ? ((db
+            .query(
+              "SELECT COUNT(*) AS n FROM channel_runtime_events WHERE session_id=? AND json_extract(event,'$.kind') IN ('tool_started','tool_finished')",
+            )
+            .get(expectedSessionId) as { n: number } | null)?.n ?? 0)
+        : 0;
       const turns = db
         .query(
           "SELECT * FROM conversation_turns WHERE conversation_id=? AND state IN ('submitting','running','cancelling')",
         )
         .all(conversationId) as StoredTurn[];
       for (const turn of turns) {
+        const recovery = classifyStaleSessionRecovery(
+          {
+            sessionId: expectedSessionId ?? conversationId,
+            taskId: turn.id,
+            status: "running",
+            toolStepCount,
+            lastActivityAtMs: turn.created_at,
+          },
+          Math.max(0, now - turn.created_at),
+        );
         const finalReason = turn.state === "cancelling" ? "cancelled_effects_unconfirmed" : reason;
         const finalText =
           turn.state === "cancelling"
@@ -392,7 +410,7 @@ export function finalizeLostRuntimeOp(
             {
               ...values,
               expected_revision: revision,
-              recommendation: "先返回原会话核实结果；不要重复提交或执行原决定。",
+              recommendation: `先返回原会话核实结果；不要重复提交或执行原决定。（${recovery.pole}: ${recovery.reason}）`,
             },
             now,
           );

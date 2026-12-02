@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import type { Database } from "bun:sqlite";
 import { ProactiveStore } from "../proactive/store";
 import { loadProactiveConfig } from "../proactive/types";
 import {
@@ -8,20 +8,12 @@ import {
   buildReplyCard,
   buildSpawnRootCard,
   buildTurnStreamCard,
-  CARDKIT_MAX_CONTENT_BYTES,
   cardReferenceContent,
-  closeCardStreaming,
   createCardEntity,
-  OVERFLOW_NOTICE,
-  PROGRESS_STATUS_ELEMENT_ID,
-  reopenCardStreaming,
-  REPLY_CONTENT_ELEMENT_ID,
+  executeCardKitProgressUpdate,
   splitCardChunks,
-  streamCardElementContent,
-  summarizeText,
   toastResponse,
   updateCardEntity,
-  utf8ByteLength,
   type FeishuCardCallbackResponse,
 } from "./feishu-cardkit";
 import {
@@ -33,8 +25,6 @@ import {
   field,
   isCardKitPermissionError,
   isSequenceMismatchError,
-  isStreamingClosedError,
-  isStreamingTimeoutError,
   missingAnchor,
   rawIdentity,
   receipt,
@@ -49,9 +39,30 @@ import {
   type FeishuTransportFactory,
 } from "./feishu-helpers";
 import { FORM_SUBMIT_ANSWER, decodeFormAnswer, extractFormValue } from "./feishu-forms";
-import { handleProactiveCardAction } from "./feishu-proactive-action";
-import { decideFeishuRoute } from "./feishu-route";
-import { ChatModeCache, classifyChatMode, decideFeishuEntity, resolveFeishuQuote } from "./feishu-topology";
+import {
+  handleProactiveCardAction,
+  isFeishuChannelOwnerAuthorized,
+  resolveFeishuChannelOwnerIds,
+} from "./feishu-proactive-action";
+import {
+  ChatModeCache,
+  classifyChatMode,
+  decideFeishuEntity,
+  toChatContainerMode,
+} from "./feishu-router";
+import { spawnTopicThreadTx } from "./feishu-thread-tx";
+import {
+  adaptOutboundLedgerRow,
+  createFeishuMessageRecallTransport,
+  createFeishuRecallTransportFromClient,
+  createFeishuTransportPortFromClient,
+  createFeishuTransportPortFromConfig,
+  extractFeishuInboundEvent,
+  routeFeishuInboundV2,
+  type FeishuRawClientLike,
+  type RecallMessageTransport,
+  type RouteFeishuInboundV2Context,
+} from "./feishu-transport-adapter";
 import { lookupOutboundMessage, type OutboundLedgerEntry } from "./store";
 import type {
   ChannelAdapter,
@@ -65,11 +76,19 @@ import type {
 export {
   assertValidFeishuReplyTo,
   classifyFeishuError,
+  createFeishuMessageRecallTransport,
+  createFeishuRecallTransportFromClient,
+  createFeishuTransportPortFromClient,
+  createFeishuTransportPortFromConfig,
   replyAnchor,
+  routeFeishuInboundV2,
   type FeishuChannelConfig,
   type FeishuErrorKind,
+  type FeishuRawClientLike,
   type FeishuTransport,
   type FeishuTransportFactory,
+  type RecallMessageTransport,
+  type RouteFeishuInboundV2Context,
 };
 
 function rawMessageId(response: unknown): string {
@@ -265,21 +284,6 @@ export class FeishuChannel implements ChannelAdapter {
   private async handleMessage(message: FeishuSdkMessage): Promise<void> {
     if (!this.accept) return;
     const identity = rawIdentity(message.raw, message.messageId);
-    // Support both nested raw envelopes (raw.event.message) and EventDispatcher flattened payloads (raw.message).
-    const rawEvent = field(message.raw, "event");
-    const rawMsg = field(rawEvent, "message") ?? field(message.raw, "message");
-    const rawSender = field(rawEvent, "sender") ?? field(message.raw, "sender");
-    const senderType = typeof field(rawSender, "sender_type") === "string" ? String(field(rawSender, "sender_type")) : undefined;
-    const parentId = typeof field(rawMsg, "parent_id") === "string" ? String(field(rawMsg, "parent_id")) : undefined;
-    const quotedSender = field(rawMsg, "quoted_sender") ?? field(field(rawMsg, "parent"), "sender");
-    const quotedSenderType =
-      typeof field(quotedSender, "sender_type") === "string" ? String(field(quotedSender, "sender_type")) : undefined;
-    const quotedSenderId =
-      typeof field(field(quotedSender, "sender_id"), "open_id") === "string"
-        ? String(field(field(quotedSender, "sender_id"), "open_id"))
-        : typeof field(quotedSender, "id") === "string"
-          ? String(field(quotedSender, "id"))
-          : undefined;
     const chatId = requiredString(message.chatId, "chat");
     const chatMode = await classifyChatMode(
       chatId,
@@ -287,6 +291,7 @@ export class FeishuChannel implements ChannelAdapter {
       this.transport.client.im.v1,
       this.chatModeCache,
     );
+    const chatContainerMode = toChatContainerMode(chatMode);
     const lookupOutbound =
       this.config.lookupOutbound ??
       ((id: string) => {
@@ -302,36 +307,47 @@ export class FeishuChannel implements ChannelAdapter {
           return null;
         }
       });
-    const quoteTrace = resolveFeishuQuote({
-      chatMode,
-      rootId: message.rootId,
-      parentId,
-      threadId: message.threadId,
-      quotedSenderType,
-      quotedSenderId,
-      botOpenId: this.config.botOpenId,
-      lookupOutbound,
+    const ownerOpenIds = resolveFeishuChannelOwnerIds({
+      appId: this.config.appId,
+      instanceId: this.instanceId,
+      tenantId: identity.tenantId,
+      chatId,
     });
-    if (quoteTrace.kind === "foreign_bot") return;
-    const inKnownThread = (quoteTrace.kind === "in_thread" || quoteTrace.kind === "cross_thread") && quoteTrace.fromLedger;
-    const route = decideFeishuRoute({
+    const inboundEvent = extractFeishuInboundEvent(message, identity.eventId, chatId);
+    const decision = routeFeishuInboundV2(inboundEvent, {
+      selfOpenId: this.config.botOpenId ?? "",
       chatMode,
-      senderType,
-      senderId: message.senderId,
-      botOpenId: this.config.botOpenId,
-      mentionedBot: message.mentionedBot,
-      inKnownThread,
+      chatModeCache: this.chatModeCache,
+      ...(ownerOpenIds.length ? { ownerOpenIds } : {}),
+      followOpenIds: this.config.followOpenIds,
       ambientWake: this.config.ambientWake,
-      followOpenIds: this.config.followOpenIds ? new Set(this.config.followOpenIds) : undefined,
-      text: message.content ?? "",
+      ledgerLookup: (id) => adaptOutboundLedgerRow(lookupOutbound(id)),
     });
-    if (route.action === "ignore") return;
+    if (decision.kind === "ignore" || decision.kind === "ambient_observe" || decision.kind === "vip_follow_signal") {
+      return;
+    }
+    if (decision.kind === "reject_unauthorized") {
+      const rejectAddr: ChannelAddress = {
+        instanceId: this.instanceId,
+        tenantId: identity.tenantId,
+        chatId,
+        ...(message.rootId ? { rootMessageId: message.rootId } : {}),
+        ...(message.threadId ? { threadId: message.threadId } : {}),
+      };
+      const rejectTarget = message.rootId ?? message.messageId;
+      const notice =
+        decision.reason === "command_owner_mismatch"
+          ? "仅会话 Owner 可以执行该命令。"
+          : "此会话尚未获得 Overload 执行授权，消息未提交给 Agent。请联系操作员配置访问权限。";
+      await this.sendPlainCardOrFallback(rejectAddr, rejectTarget, buildReplyCard(notice), notice, undefined);
+      return;
+    }
     const entity = decideFeishuEntity({
       chatMode,
       messageId: message.messageId,
       rootId: message.rootId,
       threadId: message.threadId,
-      quoteTrace,
+      quote: decision.quote,
     });
     const rootMessageId = entity.rootMessageId;
     const threadId = entity.threadId;
@@ -356,7 +372,7 @@ export class FeishuChannel implements ChannelAdapter {
         messageId: requiredString(message.messageId, "message"),
         text: requiredString(message.content, "content"),
         receivedAt: receivedAt(message.createTime),
-        chatMode,
+        chatMode: chatContainerMode,
         ...(entity.kind === "reuse_thread" && entity.workId ? { quotedWorkId: entity.workId } : {}),
         ...(entity.kind === "reuse_thread" && entity.crossThreadQuoteId ? { crossThreadQuoteId: entity.crossThreadQuoteId } : {}),
       });
@@ -412,15 +428,14 @@ export class FeishuChannel implements ChannelAdapter {
     }
     if (value.kind === "undo_action") {
       const token = requiredString(value.undoToken, "undo_token");
-      const authFile = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
-      if (authFile) {
-        let allowed = false;
-        try {
-          const rows = JSON.parse(readFileSync(authFile, "utf8")) as Array<{ appId?: string; instanceId?: string; tenantId?: string; userId?: string; chatId?: string; role?: string }>;
-          allowed = rows.some((r) => r.appId === this.config.appId && r.instanceId === this.instanceId && r.tenantId === identity.tenantId && r.userId === action.operator.openId && r.chatId === action.chatId && (r.role === undefined || r.role === "owner"));
-        } catch { allowed = false; }
-        if (!allowed) return toastResponse("warning", "仅会话 Owner 可以撤销此操作。");
-      }
+      const allowed = isFeishuChannelOwnerAuthorized({
+        appId: this.config.appId,
+        instanceId: this.instanceId,
+        tenantId: identity.tenantId,
+        userId: requiredString(action.operator.openId, "operator"),
+        chatId: requiredString(action.chatId, "chat"),
+      });
+      if (!allowed) return toastResponse("warning", "仅会话 Owner 可以撤销此操作。");
       const result = this.config.executeUndo ? this.config.executeUndo(token) : { ok: false, summary: "撤销能力未配置。" };
       if (result.ok) {
         await this.transport.client.im.v1.message.patch({
@@ -714,15 +729,45 @@ export class FeishuChannel implements ChannelAdapter {
       promptText: string;
       uuid: string;
       workId?: string;
+      db?: Database;
+      topicId?: string;
+      guardrails?: ReadonlyArray<string>;
       recordLedger?: (entry: OutboundLedgerEntry) => void;
       onInitThread?: (rootMessageId: string) => Promise<void>;
     },
-  ): Promise<{ rootMessageId: string }> {
+  ): Promise<{ rootMessageId: string; threadId?: string }> {
     const client = this.transport.client;
+    if (opts.db && opts.topicId) {
+      const txResult = await spawnTopicThreadTx({
+        db: opts.db,
+        transport: createFeishuTransportPortFromClient(client as unknown as FeishuRawClientLike),
+        chatId: address.chatId,
+        topicId: opts.topicId,
+        workId: opts.workId,
+        title: opts.label,
+        workspaceSummary: opts.cwd ?? "default",
+        workspacePath: opts.cwd ?? "",
+        guardrails: opts.guardrails ?? [],
+      });
+      if (!txResult.ok) {
+        throw new Error(`spawn_topic_thread_tx_failed:${txResult.stage}:${txResult.error}`);
+      }
+      const ledgerEntry: OutboundLedgerEntry = {
+        messageId: txResult.m0MessageId,
+        chatId: address.chatId,
+        rootMessageId: txResult.m0MessageId,
+        workId: opts.workId ?? null,
+        cardKind: "spawn_root",
+        identityMode: "bot",
+      };
+      if (opts.recordLedger) opts.recordLedger(ledgerEntry);
+      else this.config.recordOutbound?.(ledgerEntry);
+      return { rootMessageId: txResult.m0MessageId, threadId: txResult.threadId };
+    }
     const spawnCard = buildSpawnRootCard({
       label: opts.label,
-      sourceBriefId: opts.sourceBriefId,
-      cwd: opts.cwd,
+      sourceMessageId: opts.sourceBriefId ?? opts.uuid,
+      targetCwd: opts.cwd,
       promptText: opts.promptText,
     });
     const spawnRes = await client.im.v1.message.create({
@@ -770,160 +815,10 @@ export class FeishuChannel implements ChannelAdapter {
     const client = this.transport.client;
     try {
       if (message.cardId) {
-        let localSeq = message.cardSequence ?? 0;
-        const nextSeq = message.allocateSequence ?? (() => ++localSeq);
-        let lastSeq = localSeq;
-        const cardkit = client.cardkit.v1;
-
-        if (message.terminal) {
-          const rawOut = message.outputText ?? "";
-          const parts =
-            utf8ByteLength(rawOut) > CARDKIT_MAX_CONTENT_BYTES
-              ? splitCardChunks(rawOut, CARDKIT_MAX_CONTENT_BYTES - utf8ByteLength(OVERFLOW_NOTICE))
-              : [rawOut];
-          const primaryText =
-            parts.length > 1 ? `${parts[0]}${OVERFLOW_NOTICE}` : (parts[0] ?? "");
-          try {
-            const closeRes = await this.withSequenceRetry(nextSeq, (s) =>
-              closeCardStreaming(
-                cardkit,
-                message.cardId!,
-                s,
-                summarizeText(primaryText, message.title),
-                derivedUuid(message.deliveryUuid, `-s${s}`),
-              ),
-            );
-            lastSeq = closeRes.seq;
-          } catch (error) {
-            if (!isStreamingClosedError(error)) throw error;
-          }
-          const updateRes = await this.withSequenceRetry(nextSeq, (s) =>
-            updateCardEntity(
-              cardkit,
-              message.cardId!,
-              buildTurnStreamCard({
-                title: message.title,
-                statusText: message.text,
-                outputText: primaryText,
-                state: message.state,
-                streaming: false,
-                reviewUrl: message.reviewUrl,
-              }),
-              s,
-              derivedUuid(message.deliveryUuid, `-u${s}`),
-            ),
-          );
-          lastSeq = updateRes.seq;
-          return { state: "sent", messageId, cardId: message.cardId, cardSequence: lastSeq };
-        }
-
-        const boundedOutput = boundStreamingOutput(message.outputText);
-        const fallbackFullUpdate = async () => {
-          const res = await this.withSequenceRetry(nextSeq, (s) =>
-            updateCardEntity(
-              cardkit,
-              message.cardId!,
-              buildTurnStreamCard({
-                title: message.title,
-                statusText: message.text,
-                outputText: boundedOutput,
-                state: message.state,
-                streaming: false,
-                reviewUrl: message.reviewUrl,
-              }),
-              s,
-              derivedUuid(message.deliveryUuid, `-f${s}`),
-            ),
-          );
-          lastSeq = res.seq;
-        };
-
-        const runStreamingStep = async () => {
-          if (message.streamOnly && !message.titleChanged && boundedOutput !== undefined) {
-            const res = await this.withSequenceRetry(nextSeq, (s) =>
-              streamCardElementContent(
-                cardkit,
-                message.cardId!,
-                REPLY_CONTENT_ELEMENT_ID,
-                boundedOutput,
-                s,
-                derivedUuid(message.deliveryUuid, `-r${s}`),
-              ),
-            );
-            lastSeq = res.seq;
-          } else if (!message.titleChanged) {
-            const pRes = await this.withSequenceRetry(nextSeq, (s) =>
-              streamCardElementContent(
-                cardkit,
-                message.cardId!,
-                PROGRESS_STATUS_ELEMENT_ID,
-                message.text,
-                s,
-                derivedUuid(message.deliveryUuid, `-p${s}`),
-              ),
-            );
-            lastSeq = pRes.seq;
-            if (boundedOutput !== undefined) {
-              const rRes = await this.withSequenceRetry(nextSeq, (s) =>
-                streamCardElementContent(
-                  cardkit,
-                  message.cardId!,
-                  REPLY_CONTENT_ELEMENT_ID,
-                  boundedOutput,
-                  s,
-                  derivedUuid(message.deliveryUuid, `-r${s}`),
-                ),
-              );
-              lastSeq = rRes.seq;
-            }
-          } else {
-            const tRes = await this.withSequenceRetry(nextSeq, (s) =>
-              updateCardEntity(
-                cardkit,
-                message.cardId!,
-                buildTurnStreamCard({
-                  title: message.title,
-                  statusText: message.text,
-                  outputText: boundedOutput,
-                  state: message.state,
-                  streaming: true,
-                }),
-                s,
-                derivedUuid(message.deliveryUuid, `-t${s}`),
-              ),
-            );
-            lastSeq = tRes.seq;
-          }
-        };
-
-        try {
-          await runStreamingStep();
-        } catch (error) {
-          if (isStreamingTimeoutError(error)) {
-            try {
-              const reopenRes = await this.withSequenceRetry(nextSeq, (s) =>
-                reopenCardStreaming(
-                  cardkit,
-                  message.cardId!,
-                  s,
-                  derivedUuid(message.deliveryUuid, `-o${s}`),
-                ),
-              );
-              lastSeq = reopenRes.seq;
-              await runStreamingStep();
-            } catch (retryErr) {
-              if (!isStreamingClosedError(retryErr)) throw retryErr;
-              await fallbackFullUpdate();
-            }
-          } else if (isStreamingClosedError(error)) {
-            await fallbackFullUpdate();
-          } else {
-            throw error;
-          }
-        }
-        return { state: "sent", messageId, cardId: message.cardId, cardSequence: lastSeq };
+        return await executeCardKitProgressUpdate(client.cardkit.v1, messageId, message, (nextSeq, fn) =>
+          this.withSequenceRetry(nextSeq, fn),
+        );
       }
-
       const response = await client.im.v1.message.patch({
         path: { message_id: messageId },
         data: {

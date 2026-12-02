@@ -107,7 +107,7 @@ export function loadPolicy(path = join(homedir(), ".overload", "config.json"), d
         }
       } catch { /* A missing/old mailbox cannot grant candidate authority. */ }
     }
-    const config: BotConfig = { enabled: source.enabled, model: String(source.model ?? ""), timeout_ms: timeoutMs, max_output_bytes: maxOutputBytes, rules: activeRules };
+    const config: BotConfig = { enabled: Boolean(source.enabled), model: String(source.model ?? ""), timeout_ms: timeoutMs, max_output_bytes: maxOutputBytes, rules: activeRules };
     return { config, hash: digest(config), configuredRules, ruleStates: [...states.values()] };
   } catch (error) { const config = disabledConfig(); return { config, hash: digest(config), error: error instanceof Error ? error.message : String(error) }; }
 }
@@ -122,7 +122,7 @@ export function candidateScopeHash(rule: BotRule): string { return digest({ cons
 function historicalSampleCount(db: Database, rule: BotRule): number {
   const rows = db.query("SELECT t.*,r.answer FROM decision_receipts r JOIN approval_targets t ON t.consumer_owner=r.consumer_owner AND t.approval_id=r.approval_id AND t.target_version=r.target_version WHERE r.actor='human'").all() as DbRow[];
   return new Set(rows.filter((row) => {
-    const target: ApprovalTarget = { consumerOwner: row.consumer_owner === "orchestrator" ? "orchestrator" : row.consumer_owner === "proactive" ? "proactive" : "extension", approvalId: String(row.approval_id), targetVersion: String(row.target_version), question: String(row.question), options: JSON.parse(String(row.options)) as string[], effect: String(row.effect), scope: JSON.parse(String(row.scope)) as Record<string, unknown>, evidence: JSON.parse(String(row.evidence)) as Record<string, unknown>, evidenceHash: String(row.evidence_hash), expiresAt: Number(row.expires_at), state: row.state === "consumed" ? "consumed" : "active" };
+    const target: ApprovalTarget = { consumerOwner: row.consumer_owner === "orchestrator" ? "orchestrator" : row.consumer_owner === "proactive" ? "proactive" : "extension", approvalId: String(row.approval_id), targetVersion: String(row.target_version), gateEpoch: typeof row.gate_epoch === "number" && row.gate_epoch >= 1 ? row.gate_epoch : 1, question: String(row.question), options: JSON.parse(String(row.options)) as string[], effect: String(row.effect), scope: JSON.parse(String(row.scope)) as Record<string, unknown>, evidence: JSON.parse(String(row.evidence)) as Record<string, unknown>, evidenceHash: String(row.evidence_hash), expiresAt: Number(row.expires_at), state: row.state === "consumed" ? "consumed" : "active" };
     return matchingRule({ config: { enabled: true, model: "candidate", timeout_ms: 60_000, max_output_bytes: 262_144, rules: [rule] }, hash: "candidate" }, target)?.answers.includes(String(row.answer));
   }).map((row) => `${String(row.consumer_owner)}:${String(row.approval_id)}:${String(row.target_version)}`)).size;
 }

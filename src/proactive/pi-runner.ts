@@ -243,11 +243,11 @@ export async function executeScopedReadTaskWithPiRuntime(
       commandTimeoutMs: Math.min(60_000, config.maxRunSeconds * 1000),
     });
 
-  let outputText = "";
-  let blockedReason: string | undefined;
-  let terminalKind: "completed" | "failed" | "unknown" | "blocked" = "unknown";
-
-  await session.call("execute", async (choice, requestId) => {
+  type ReadOnlyTerminalKind = "completed" | "failed" | "unknown" | "blocked";
+  const { outputText, blockedReason, terminalKind } = await session.call("execute", async (choice, requestId) => {
+    let outputText = "";
+    let blockedReason: string | undefined;
+    let terminalKind: ReadOnlyTerminalKind = "unknown";
     const sessionId = `proactive-read-${run.id}`;
     const ownerId = `proactive:${task.id}`;
     const { provider, model } = splitProviderModel(choice.model);
@@ -309,6 +309,7 @@ export async function executeScopedReadTaskWithPiRuntime(
       output: { terminalKind, reason: blockedReason ?? null, outputBytes: Buffer.byteLength(outputText, "utf8") },
       status: terminalKind === "completed" ? "succeeded" : "failed",
     });
+    return { outputText, blockedReason, terminalKind };
   });
 
   if (terminalKind === "blocked") {

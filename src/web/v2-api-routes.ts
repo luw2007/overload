@@ -1,4 +1,6 @@
-import type { Database } from "bun:sqlite";
+import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import {
   recallExternalMessage,
   type RecallExternalMessageResult,
@@ -8,16 +10,23 @@ import type { ConsumerOwner } from "../decision-bot/schema";
 import {
   listMemoryRevisions,
   patchMemoryDoc,
+  PersonalMemoryStore,
   rollbackMemoryDoc,
   TopicWriteLockedError,
   type MemoryActor,
   type MemoryPatchOperation,
+  type MemoryResource,
 } from "../personal-agent/memory";
+import { PersonalTopicService } from "../personal-agent/topics";
+import { DEFAULT_ATTENTION_BREAKER_CONFIG, evaluateQuietHours } from "../proactive/attention-breaker";
+import { ProactiveStore } from "../proactive/store";
+import { tableExists } from "../shared/sqlite-helpers";
 import {
   requireOperatorMutationAuth,
   verifyOperatorSession,
   type OperatorAuthOptions,
 } from "./auth-middleware";
+import type { TakeoverProxyPool } from "./takeover-proxy";
 
 export type V2EventCategory = "focus" | "topic" | "memory" | "governance";
 const VALID_CATEGORIES = new Set<V2EventCategory>(["focus", "topic", "memory", "governance"]);
@@ -43,6 +52,8 @@ export interface V2EventBus extends V2EventStreamSource {
 export interface V2ApiRouteContext {
   readonly db: Database;
   readonly auth: OperatorAuthOptions;
+  readonly stateDir?: string;
+  readonly takeoverPool?: TakeoverProxyPool;
   readonly recallTransport?: RecallMessageTransport;
   readonly recallOwnerId?: string;
   readonly recallAuthorizedActors?: readonly string[];
@@ -293,6 +304,185 @@ function handleEventsStream(req: Request, url: URL, ctx: V2ApiRouteContext): Res
   });
 }
 
+function handleFocusList(req: Request, ctx: V2ApiRouteContext): Response {
+  const session = verifyOperatorSession(req, ctx.auth);
+  if (!session.ok) return jsonRes({ ok: false, error: "unauthorized", reason: session.reason }, 401);
+
+  const items: Array<Record<string, unknown>> = [];
+  if (tableExists(ctx.db, "control_attention")) {
+    const rows = ctx.db.query<Record<string, unknown>, []>(
+      "SELECT item_id, title, summary, reason, category, state, created_at, approval_id, work_id FROM control_attention WHERE state IN ('open', 'pending', 'deferred') ORDER BY created_at DESC LIMIT 50",
+    ).all();
+    for (const row of rows) {
+      const rawCat = String(row.category || "").toLowerCase();
+      const category = rawCat.includes("hung") || rawCat.includes("now") ? "now" : "gate";
+      items.push({
+        id: String(row.item_id),
+        category,
+        title: String(row.title || row.item_id),
+        summary: String(row.summary || row.reason || ""),
+        status: row.state === "deferred" ? "deferred" : "pending",
+        ...(row.work_id ? { topicId: String(row.work_id) } : {}),
+        ...(row.created_at ? { waitingSince: new Date(Number(row.created_at)).toISOString() } : {}),
+      });
+    }
+  }
+  if (tableExists(ctx.db, "proactive_tasks")) {
+    const rows = ctx.db.query<Record<string, unknown>, []>(
+      "SELECT id, title, description, status, updated_at FROM proactive_tasks WHERE status IN ('waiting_human', 'blocked', 'paused') ORDER BY updated_at DESC LIMIT 30",
+    ).all();
+    for (const row of rows) {
+      items.push({
+        id: `task:${String(row.id)}`,
+        category: "now",
+        pole: "B",
+        sessionId: String(row.id),
+        title: String(row.title || row.id),
+        summary: String(row.description || ""),
+        status: "pending",
+        ...(row.updated_at ? { waitingSince: String(row.updated_at) } : {}),
+      });
+    }
+  }
+  return jsonRes({ ok: true, items }, 200);
+}
+
+function handleTopicsList(req: Request, url: URL, ctx: V2ApiRouteContext): Response {
+  const session = verifyOperatorSession(req, ctx.auth);
+  if (!session.ok) return jsonRes({ ok: false, error: "unauthorized", reason: session.reason }, 401);
+
+  if (!tableExists(ctx.db, "personal_memory_docs")) {
+    return jsonRes({ ok: true, topics: [], activeTopicId: null, timeline: [], evidence: null }, 200);
+  }
+  const store = new ProactiveStore(ctx.stateDir ?? join(homedir(), ".overload"), { db: ctx.db });
+  const service = new PersonalTopicService(store);
+  const topics = service.listTopics();
+  const requestedId = url.searchParams.get("topicId")?.trim() || null;
+  const activeTopic = (requestedId ? topics.find((t) => t.id === requestedId) : null) ?? topics[0] ?? null;
+  const activeTopicId = activeTopic?.id ?? null;
+
+  const timeline: Array<Record<string, unknown>> = [];
+  if (activeTopicId && tableExists(ctx.db, "proactive_events")) {
+    const detail = service.getTopicDetail(activeTopicId);
+    const taskIds = [detail?.topic.currentTaskId, ...(detail?.topic.previousTaskIds ?? [])].filter(
+      (id): id is string => Boolean(id),
+    );
+    if (taskIds.length > 0) {
+      const placeholders = taskIds.map(() => "?").join(",");
+      const events = ctx.db.query<Record<string, unknown>, SQLQueryBindings[]>(
+        `SELECT kind, message, task_id, created_at FROM proactive_events WHERE task_id IN (${placeholders}) ORDER BY id DESC LIMIT 30`,
+      ).all(...taskIds);
+      for (const ev of events) {
+        timeline.push({
+          kind: String(ev.kind || "progress"),
+          body: String(ev.message || ""),
+          at: ev.created_at ? String(ev.created_at) : undefined,
+        });
+      }
+    }
+  }
+  return jsonRes({ ok: true, topics, activeTopicId, timeline, evidence: null }, 200);
+}
+
+async function handleTopicContinue(req: Request, topicId: string, ctx: V2ApiRouteContext): Promise<Response> {
+  const auth = requireOperatorMutationAuth(req, ctx.auth);
+  if (!auth.ok) return auth.response;
+  const body = (await readJsonObject(req)) ?? {};
+
+  const store = new ProactiveStore(ctx.stateDir ?? join(homedir(), ".overload"), { db: ctx.db });
+  const service = new PersonalTopicService(store);
+  const detail = service.getTopicDetail(topicId);
+  if (!detail) return jsonRes({ ok: false, error: "topic_not_found", topicId }, 404);
+  if (!detail.topic.allowAgentWrites) {
+    return jsonRes({ ok: false, error: "topic_write_locked", topicId }, 403);
+  }
+
+  const prompt = typeof body.prompt === "string" && body.prompt.trim()
+    ? body.prompt.trim()
+    : `Continue topic ${detail.topic.title}`;
+  const invocationId = typeof body.invocationId === "string" && body.invocationId.trim()
+    ? body.invocationId.trim()
+    : `web-continue-${topicId}-${Date.now()}`;
+
+  const result = service.startTopic({ topicId, task: prompt, invocationId });
+  if (result.status === "refused") {
+    return jsonRes({ ok: false, error: result.reason, topicId }, result.reason === "write_locked" ? 403 : 400);
+  }
+  const bus = ctx.eventSource as V2EventBus | undefined;
+  if (bus && typeof bus.publish === "function") {
+    bus.publish({ category: "topic", event: "topic_continued", payload: { topicId, taskId: result.taskId } });
+  }
+  return jsonRes({ ok: true, ...result }, 200);
+}
+
+function handleMemoryDoc(req: Request, url: URL, ctx: V2ApiRouteContext): Response {
+  const session = verifyOperatorSession(req, ctx.auth);
+  if (!session.ok) return jsonRes({ ok: false, error: "unauthorized", reason: session.reason }, 401);
+
+  const docKey = url.searchParams.get("docKey")?.trim() || "user";
+  const rawResource = url.searchParams.get("resource")?.trim();
+  const resource: MemoryResource = rawResource === "topics" ? "topics" : "core";
+  if (!tableExists(ctx.db, "personal_memory_docs")) {
+    return jsonRes({ ok: true, docKey, revision: 1, content: "", maxBytes: 16384, bytes: 0, revisions: [] }, 200);
+  }
+  const store = new PersonalMemoryStore(ctx.db);
+  const doc = store.get(resource, docKey);
+  const revisions = listMemoryRevisions(ctx.db, docKey, 20);
+  return jsonRes({
+    ok: true,
+    docKey,
+    revision: doc?.revision ?? 1,
+    content: doc?.text ?? "",
+    maxBytes: doc?.maxBytes ?? 16384,
+    bytes: doc ? Buffer.byteLength(doc.text, "utf8") : 0,
+    revisions,
+  }, 200);
+}
+
+function handleGovernanceState(req: Request, ctx: V2ApiRouteContext): Response {
+  const session = verifyOperatorSession(req, ctx.auth);
+  if (!session.ok) return jsonRes({ ok: false, error: "unauthorized", reason: session.reason }, 401);
+
+  const receipts: Array<Record<string, unknown>> = [];
+  if (tableExists(ctx.db, "decision_receipts")) {
+    const rows = ctx.db.query<Record<string, unknown>, []>(
+      "SELECT receipt_id, consumer_owner, approval_id, external_message_id, effect_state, consumed_at, recalled_at, recall_actor FROM decision_receipts ORDER BY consumed_at DESC LIMIT 50",
+    ).all();
+    for (const row of rows) {
+      receipts.push({
+        receiptId: row.receipt_id ? String(row.receipt_id) : undefined,
+        externalMessageId: row.external_message_id ? String(row.external_message_id) : "",
+        effectState: row.recalled_at ? "recalled" : String(row.effect_state || "sent"),
+        channel: row.consumer_owner ? String(row.consumer_owner) : undefined,
+        sentAt: row.consumed_at ? String(row.consumed_at) : undefined,
+        recalledAt: row.recalled_at ? String(row.recalled_at) : undefined,
+        recallActor: row.recall_actor ? String(row.recall_actor) : undefined,
+      });
+    }
+  }
+
+  let pendingGateCount = 0;
+  if (tableExists(ctx.db, "control_attention")) {
+    const row = ctx.db.query<{ n: number }, []>(
+      "SELECT COUNT(*) AS n FROM control_attention WHERE state IN ('open', 'pending')",
+    ).get();
+    pendingGateCount = row?.n ?? 0;
+  }
+
+  const quiet = evaluateQuietHours(Date.now(), DEFAULT_ATTENTION_BREAKER_CONFIG);
+  const breaker = {
+    quietHoursActive: quiet.inQuietHours,
+    quietWindow: `${DEFAULT_ATTENTION_BREAKER_CONFIG.quietStart}–${DEFAULT_ATTENTION_BREAKER_CONFIG.quietEnd}`,
+    pendingGateCount,
+    pendingGateLimit: 3,
+    dailyElasticSentCount: 0,
+    dailyQuota: DEFAULT_ATTENTION_BREAKER_CONFIG.maxDailyElasticPushes,
+  };
+
+  const takeoverSessions = ctx.takeoverPool?.listPublicSessions() ?? [];
+  return jsonRes({ ok: true, receipts, breaker, takeoverSessions }, 200);
+}
+
 /** Framework-agnostic v2 API router (Web Request / Response). Returns `null` if unmatched. */
 export async function handleV2ApiRoute(req: Request, ctx: V2ApiRouteContext): Promise<Response | null> {
   const url = new URL(req.url);
@@ -300,6 +490,24 @@ export async function handleV2ApiRoute(req: Request, ctx: V2ApiRouteContext): Pr
 
   if (pathname === "/api/proactive/context" && (req.method === "GET" || req.method === "POST")) {
     return jsonRes({ error: "route_removed", replacement: "/api/v2/events/stream" }, 410);
+  }
+  if (pathname === "/api/v2/focus") {
+    return req.method === "GET" ? handleFocusList(req, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+  }
+  if (pathname === "/api/v2/topics") {
+    return req.method === "GET" ? handleTopicsList(req, url, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+  }
+  const topicContinueMatch = pathname.match(/^\/api\/v2\/topics\/([^/]+)\/continue$/);
+  if (topicContinueMatch) {
+    return req.method === "POST"
+      ? handleTopicContinue(req, decodeURIComponent(topicContinueMatch[1]), ctx)
+      : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+  }
+  if (pathname === "/api/v2/memory/doc") {
+    return req.method === "GET" ? handleMemoryDoc(req, url, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+  }
+  if (pathname === "/api/v2/governance") {
+    return req.method === "GET" ? handleGovernanceState(req, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
   }
   if (pathname === "/api/v2/memory/patch") {
     return req.method === "POST" ? handleMemoryPatch(req, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);

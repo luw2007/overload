@@ -4,8 +4,15 @@
  */
 
 export type FeishuChatMode = "p2p" | "normal_group" | "topic_group";
+export type ChatContainerMode = "p2p" | "group" | "topic";
 export type FeishuActorRole = "owner" | "requester" | "unauthorized";
 export type MechanicalCommandName = "cancel" | "revoke" | "status" | "new" | "next";
+
+export function toChatContainerMode(mode: FeishuChatMode): ChatContainerMode {
+  if (mode === "p2p") return "p2p";
+  if (mode === "topic_group") return "topic";
+  return "group";
+}
 
 export interface FeishuMessageSample {
   message_id?: string | null | undefined;
@@ -697,4 +704,151 @@ function stripMentionPlaceholders(
     if (isSelf && m.key) out = out.split(m.key).join(" ");
   }
   return out.replace(/@_user_\d+/g, " ").replace(/\s+/g, " ");
+}
+
+const READ_ONLY_QUESTION_PREFIX =
+  /^(为什么|为何|怎么查看|如何查看|解释|什么是|请问|帮我看看|查看一下|查一下|读一下|why\b|what\b|how to check\b|explain\b)/i;
+const WRITE_INTENT_PATTERN =
+  /(修改|改动|重构|删除|删掉|部署|发布|合并|提交|推送|重启|执行迁移|改配置|授权|新建|写入|改代码|修复并提交|\b(edit|modify|delete|remove|deploy|push|merge|commit|restart|migrate|write|apply|patch|create|update)\b)/i;
+
+/** Classifies a group requester's message into read-only query vs mutating write request. */
+export function classifyRequesterIntent(text: string): "read_only" | "write_request" {
+  const trimmed = text.trim();
+  if (!trimmed) return "read_only";
+  if (READ_ONLY_QUESTION_PREFIX.test(trimmed) && !/(请|帮我)(修改|删除|部署|合并|推送|重启|写入)/.test(trimmed)) {
+    return "read_only";
+  }
+  return WRITE_INTENT_PATTERN.test(trimmed) ? "write_request" : "read_only";
+}
+
+export type ChatModeProbeApi = {
+  chat?: {
+    get(payload: { path: { chat_id: string } }): Promise<unknown>;
+  };
+  message?: {
+    list?(payload: {
+      params: { container_id_type: "chat"; container_id: string; page_size?: number; sort_type?: string };
+    }): Promise<unknown>;
+  };
+};
+
+function prop(obj: unknown, key: string): unknown {
+  return obj && typeof obj === "object" ? (obj as Record<string, unknown>)[key] : undefined;
+}
+
+/**
+ * Classifies a Feishu chat into p2p / normal_group / topic_group using a 3-layer probe:
+ * 1) p2p shortcut (0 API calls), 2) chat.get (chat_mode / group_message_type="thread"),
+ * 3) 20-message sample where >=90% non-system items carry thread_id.
+ */
+export async function classifyChatMode(
+  chatId: string,
+  chatType: string | undefined,
+  api: ChatModeProbeApi | undefined,
+  cache: ChatModeCache,
+  now = Date.now(),
+): Promise<FeishuChatMode> {
+  if (chatType === "p2p" || chatType === "private") return "p2p";
+  const cached = cache.get(chatId, now);
+  if (cached) return cached;
+  if (!api?.chat?.get) return "normal_group";
+  try {
+    const chatRes = await api.chat.get({ path: { chat_id: chatId } });
+    const data = prop(chatRes, "data") ?? chatRes;
+    const chatMode = prop(data, "chat_mode");
+    const groupMsgType = prop(data, "group_message_type");
+    if (chatMode === "p2p") return cache.set(chatId, "p2p", now);
+    if (chatMode === "topic" || groupMsgType === "thread") {
+      return cache.set(chatId, "topic_group", now);
+    }
+    if (api.message?.list) {
+      const listRes = await api.message.list({
+        params: { container_id_type: "chat", container_id: chatId, page_size: 20, sort_type: "ByCreateTimeDesc" },
+      });
+      const items = prop(prop(listRes, "data"), "items");
+      if (Array.isArray(items)) {
+        const nonSystem = items.filter((item) => prop(item, "msg_type") !== "system");
+        if (nonSystem.length >= 3) {
+          const withThread = nonSystem.filter((item) => {
+            const tid = prop(item, "thread_id");
+            return typeof tid === "string" && tid.length > 0;
+          }).length;
+          if (withThread / nonSystem.length >= 0.9) {
+            return cache.set(chatId, "topic_group", now);
+          }
+        }
+      }
+    }
+    return cache.set(chatId, "normal_group", now);
+  } catch {
+    return "normal_group";
+  }
+}
+
+export type EntityDecision =
+  | { kind: "direct_chat"; rootMessageId?: undefined; threadId?: undefined }
+  | {
+      kind: "reuse_thread";
+      rootMessageId: string;
+      threadId?: string;
+      workId?: string;
+      crossThreadQuoteId?: string;
+    };
+
+export function decideFeishuEntity(input: {
+  chatMode: FeishuChatMode | ChatContainerMode;
+  messageId: string;
+  rootId?: string;
+  threadId?: string;
+  quote: FeishuQuoteResolution;
+}): EntityDecision {
+  const { quote } = input;
+  const hasQuoteAnchor =
+    quote.tier === 1 || quote.tier === 2 || quote.matchKind === "cross_thread_quote";
+  const resolvedRoot = quote.rootMessageId ?? quote.anchorMessageId ?? input.rootId ?? input.messageId;
+  const resolvedThreadId = input.threadId ?? quote.threadId;
+
+  if (input.chatMode === "p2p") {
+    if (hasQuoteAnchor) {
+      return {
+        kind: "reuse_thread",
+        rootMessageId: resolvedRoot,
+        ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+        ...(quote.targetWorkId ? { workId: quote.targetWorkId } : {}),
+        ...(quote.crossThreadQuoteId ? { crossThreadQuoteId: quote.crossThreadQuoteId } : {}),
+      };
+    }
+    return { kind: "direct_chat" };
+  }
+  if (input.chatMode === "topic_group" || input.chatMode === "topic") {
+    return {
+      kind: "reuse_thread",
+      rootMessageId: hasQuoteAnchor ? resolvedRoot : (input.rootId ?? input.messageId),
+      ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+      ...(hasQuoteAnchor && quote.targetWorkId ? { workId: quote.targetWorkId } : {}),
+    };
+  }
+  // Normal group mode
+  if (quote.crossThreadQuoteId) {
+    return {
+      kind: "reuse_thread",
+      rootMessageId: resolvedRoot,
+      ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+      ...(quote.targetWorkId ? { workId: quote.targetWorkId } : {}),
+      crossThreadQuoteId: quote.crossThreadQuoteId,
+    };
+  }
+  if (quote.tier === 1 || quote.tier === 2) {
+    return {
+      kind: "reuse_thread",
+      rootMessageId: resolvedRoot,
+      ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+      ...(quote.targetWorkId ? { workId: quote.targetWorkId } : {}),
+    };
+  }
+  return {
+    kind: "reuse_thread",
+    rootMessageId: input.rootId ?? input.messageId,
+    ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+  };
 }

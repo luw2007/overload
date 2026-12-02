@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import type { FeishuCardV2 } from "../adapters/cards-v2";
 import {
   isQuietHours,
   loadPulseNotifyState,
@@ -46,7 +47,7 @@ export interface PulseOptions {
   now?: Date;
   collectFn?: (windowHours: number, options?: CollectHighSignalOptions) => Promise<CollectedSignals>;
   synthesizeFn?: (prompt: string, model?: string) => Promise<string>;
-  sendCard?: (card: Record<string, unknown>) => Promise<string>;
+  sendCard?: (card: FeishuCardV2) => Promise<string>;
   invokeModel?: (prompt: string, signal: AbortSignal) => Promise<string>;
   codeDeps?: PiCodeRunnerDeps;
 }
@@ -77,6 +78,7 @@ export interface PulseSummary {
   zeroTokenShortCircuit?: boolean;
   distilledProposalId?: string | null;
   attentionGate?: AttentionBreakerResult;
+  evidenceEnvelopes?: EvidenceEnvelope[];
   heartbeatPath: string;
 }
 
@@ -149,6 +151,21 @@ function writePulseHeartbeat(path: string, summary: PulseSummary): void {
   renameSync(tmp, path);
 }
 
+function countTodayElasticSends(store: ProactiveStore, now: Date): number {
+  const exists = store.database
+    .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_outbound_ledger'")
+    .get();
+  if (!exists) return 0;
+  const startOfDayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const endOfDayMs = startOfDayMs + 86_400_000;
+  const row = store.database
+    .query<{ n: number }, [number, number]>(
+      "SELECT count(*) AS n FROM channel_outbound_ledger WHERE card_kind = 'watch' AND created_at >= ? AND created_at < ?",
+    )
+    .get(startOfDayMs, endOfDayMs);
+  return row?.n ?? 0;
+}
+
 function shouldTriggerDailyBrief(
   now: Date,
   briefHour: number,
@@ -201,25 +218,28 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
     }
 
     const pendingGateCount = store.listPendingApprovals().length;
+    const dailyElasticSentCount = countTodayElasticSends(store, now);
+    const dayKey = localCalendarDay(now);
     const attentionGate = evaluatePulseAttentionGate(
       {
-        signalId: `pulse-watch:${localCalendarDay(now)}`,
+        signalId: `pulse-watch:${dayKey}`,
         kind: "elastic_nudge",
-        dedupKey: `pulse-watch:${now.toISOString()}`,
+        dedupKey: `pulse-watch:${dayKey}`,
       },
       {
         now,
         pendingGateCount,
-        dailyElasticSentCount: 0,
+        dailyElasticSentCount,
       },
       {
         quietStart: config.quietStart,
         quietEnd: config.quietEnd,
+        timezoneOffsetMinutes: -now.getTimezoneOffset(),
       },
     );
 
     const watchRes =
-      !options?.dryRun && !options?.force && pendingGateCount > 0 && attentionGate.decision !== "allow"
+      !options?.dryRun && !options?.force && attentionGate.decision !== "allow"
         ? { pushed: false, count: 0, reason: attentionGate.reason }
         : await runWatch({
             dryRun: options?.dryRun,
@@ -231,6 +251,25 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
             collectFn: options?.collectFn,
             sendCard: options?.sendCard,
           });
+
+    const frozenEvidence: EvidenceEnvelope[] = [];
+    if (watchRes.pushed && watchRes.signals?.items.length) {
+      for (const item of watchRes.signals.items.filter(s => s.urgent).slice(0, 4)) {
+        frozenEvidence.push(
+          freezePulseSignalEvidence({
+            id: item.id,
+            title: item.title,
+            summary: item.summary,
+            source: item.source,
+            chatId: item.message?.chatId,
+            messageIds: [item.id],
+            quotes: item.message?.text ? [item.message.text] : undefined,
+            sourceLinks: item.url ? [item.url] : undefined,
+            capturedAt: item.occurredAt ?? now.toISOString(),
+          }),
+        );
+      }
+    }
 
     const personalAgent = runPersonalAgentTick(store, config, {
       now,
@@ -368,6 +407,7 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
       zeroTokenShortCircuit: false,
       distilledProposalId: distillRes.nominated?.proposalId ?? null,
       attentionGate,
+      ...(frozenEvidence.length > 0 ? { evidenceEnvelopes: frozenEvidence } : {}),
       heartbeatPath,
     };
 

@@ -1,7 +1,18 @@
 import { createHash } from "node:crypto";
+import { enforceCardByteBudget } from "./card-budget";
+import type { FeishuCardV2 } from "./cards-v2";
 import { buildCollapsibleDetailElement, buildDecisionFormElement, isFormDecision } from "./feishu-forms";
-import { decisionLines, field, GATE_LABELS, record, requiredString } from "./feishu-helpers";
-import type { ChannelMessage } from "./types";
+import {
+  decisionLines,
+  derivedUuid,
+  field,
+  GATE_LABELS,
+  isStreamingClosedError,
+  isStreamingTimeoutError,
+  record,
+  requiredString,
+} from "./feishu-helpers";
+import type { ChannelMessage, DeliveryReceipt, ProgressMessage } from "./types";
 
 export const CARDKIT_MAX_CONTENT_BYTES = 24_000;
 export const OVERFLOW_NOTICE = "\n\n<font color='grey'>（回复较长，剩余内容已续发在下方）</font>";
@@ -240,7 +251,7 @@ export function buildDecisionCard(message: ChannelMessage): FeishuCardJson2 {
     decision.detail && (decision.detail.length > 240 || decision.detail.split("\n").length > 4),
   );
   const tag = decisionStateTag(decision.state);
-  return {
+  const card: FeishuCardJson2 = {
     schema: "2.0",
     config: {
       width_mode: "fill",
@@ -282,6 +293,7 @@ export function buildDecisionCard(message: ChannelMessage): FeishuCardJson2 {
       ],
     },
   };
+  return enforceCardByteBudget(card as unknown as FeishuCardV2, decision.reviewUrl) as unknown as FeishuCardJson2;
 }
 
 export function summarizeText(primary: string | undefined, fallback: string): string {
@@ -360,7 +372,7 @@ export function buildTurnStreamCard(params: {
   if (params.state === "stale" && params.reviewUrl) {
     elements.push({ tag: "markdown", content: `[查看 Web 现场](${params.reviewUrl})` });
   }
-  return {
+  const card: FeishuCardJson2 = {
     schema: "2.0",
     config: {
       width_mode: "fill",
@@ -383,13 +395,14 @@ export function buildTurnStreamCard(params: {
     },
     body: { elements },
   };
+  return enforceCardByteBudget(card as unknown as FeishuCardV2, params.reviewUrl) as unknown as FeishuCardJson2;
 }
 
 export function buildReplyCard(
   text: string,
   opts?: { title?: string; template?: CardColorTemplate },
 ): FeishuCardJson2 {
-  return {
+  const card: FeishuCardJson2 = {
     schema: "2.0",
     config: {
       width_mode: "fill",
@@ -414,6 +427,13 @@ export function buildReplyCard(
       ],
     },
   };
+  if (card.header || utf8ByteLength(JSON.stringify(card)) > 27_744) {
+    const withHeader = card.header
+      ? card
+      : { ...card, header: { title: { tag: "plain_text", content: opts?.title ?? "Overload 回复" }, template: opts?.template ?? "blue" } };
+    return enforceCardByteBudget(withHeader as unknown as FeishuCardV2) as unknown as FeishuCardJson2;
+  }
+  return card;
 }
 
 export function buildSpawnRootCard(params: {
@@ -422,7 +442,7 @@ export function buildSpawnRootCard(params: {
   targetCwd?: string;
   promptText: string;
 }): FeishuCardJson2 {
-  return {
+  const card: FeishuCardJson2 = {
     schema: "2.0",
     config: {
       width_mode: "fill",
@@ -447,6 +467,7 @@ export function buildSpawnRootCard(params: {
       ],
     },
   };
+  return enforceCardByteBudget(card as unknown as FeishuCardV2) as unknown as FeishuCardJson2;
 }
 
 export function splitCardChunks(
@@ -589,4 +610,157 @@ export async function reopenCardStreaming(
     },
   });
   assertOkResponse(response);
+}
+
+export async function executeCardKitProgressUpdate(
+  cardkit: FeishuRawCardKitApi,
+  messageId: string,
+  message: ProgressMessage,
+  withSequenceRetry: <T>(nextSeq: () => number, fn: (seq: number) => Promise<T>) => Promise<{ result: T; seq: number }>,
+): Promise<DeliveryReceipt> {
+  let localSeq = message.cardSequence ?? 0;
+  const nextSeq = message.allocateSequence ?? (() => ++localSeq);
+  let lastSeq = localSeq;
+
+  if (message.terminal) {
+    const rawOut = message.outputText ?? "";
+    const parts =
+      utf8ByteLength(rawOut) > CARDKIT_MAX_CONTENT_BYTES
+        ? splitCardChunks(rawOut, CARDKIT_MAX_CONTENT_BYTES - utf8ByteLength(OVERFLOW_NOTICE))
+        : [rawOut];
+    const primaryText = parts.length > 1 ? `${parts[0]}${OVERFLOW_NOTICE}` : (parts[0] ?? "");
+    try {
+      const closeRes = await withSequenceRetry(nextSeq, (s) =>
+        closeCardStreaming(
+          cardkit,
+          message.cardId!,
+          s,
+          summarizeText(primaryText, message.title),
+          derivedUuid(message.deliveryUuid, `-s${s}`),
+        ),
+      );
+      lastSeq = closeRes.seq;
+    } catch (error) {
+      if (!isStreamingClosedError(error)) throw error;
+    }
+    const updateRes = await withSequenceRetry(nextSeq, (s) =>
+      updateCardEntity(
+        cardkit,
+        message.cardId!,
+        buildTurnStreamCard({
+          title: message.title,
+          statusText: message.text,
+          outputText: primaryText,
+          state: message.state,
+          streaming: false,
+          reviewUrl: message.reviewUrl,
+        }),
+        s,
+        derivedUuid(message.deliveryUuid, `-u${s}`),
+      ),
+    );
+    lastSeq = updateRes.seq;
+    return { state: "sent", messageId, cardId: message.cardId, cardSequence: lastSeq };
+  }
+
+  const boundedOutput = boundStreamingOutput(message.outputText);
+  const fallbackFullUpdate = async () => {
+    const res = await withSequenceRetry(nextSeq, (s) =>
+      updateCardEntity(
+        cardkit,
+        message.cardId!,
+        buildTurnStreamCard({
+          title: message.title,
+          statusText: message.text,
+          outputText: boundedOutput,
+          state: message.state,
+          streaming: false,
+          reviewUrl: message.reviewUrl,
+        }),
+        s,
+        derivedUuid(message.deliveryUuid, `-f${s}`),
+      ),
+    );
+    lastSeq = res.seq;
+  };
+
+  const runStreamingStep = async () => {
+    if (message.streamOnly && !message.titleChanged && boundedOutput !== undefined) {
+      const res = await withSequenceRetry(nextSeq, (s) =>
+        streamCardElementContent(
+          cardkit,
+          message.cardId!,
+          REPLY_CONTENT_ELEMENT_ID,
+          boundedOutput,
+          s,
+          derivedUuid(message.deliveryUuid, `-r${s}`),
+        ),
+      );
+      lastSeq = res.seq;
+    } else if (!message.titleChanged) {
+      const pRes = await withSequenceRetry(nextSeq, (s) =>
+        streamCardElementContent(
+          cardkit,
+          message.cardId!,
+          PROGRESS_STATUS_ELEMENT_ID,
+          message.text,
+          s,
+          derivedUuid(message.deliveryUuid, `-p${s}`),
+        ),
+      );
+      lastSeq = pRes.seq;
+      if (boundedOutput !== undefined) {
+        const rRes = await withSequenceRetry(nextSeq, (s) =>
+          streamCardElementContent(
+            cardkit,
+            message.cardId!,
+            REPLY_CONTENT_ELEMENT_ID,
+            boundedOutput,
+            s,
+            derivedUuid(message.deliveryUuid, `-r${s}`),
+          ),
+        );
+        lastSeq = rRes.seq;
+      }
+    } else {
+      const tRes = await withSequenceRetry(nextSeq, (s) =>
+        updateCardEntity(
+          cardkit,
+          message.cardId!,
+          buildTurnStreamCard({
+            title: message.title,
+            statusText: message.text,
+            outputText: boundedOutput,
+            state: message.state,
+            streaming: true,
+          }),
+          s,
+          derivedUuid(message.deliveryUuid, `-t${s}`),
+        ),
+      );
+      lastSeq = tRes.seq;
+    }
+  };
+
+  try {
+    await runStreamingStep();
+  } catch (error) {
+    if (isStreamingTimeoutError(error)) {
+      try {
+        const reopenRes = await withSequenceRetry(nextSeq, (s) =>
+          reopenCardStreaming(cardkit, message.cardId!, s, derivedUuid(message.deliveryUuid, `-o${s}`)),
+        );
+        lastSeq = reopenRes.seq;
+        await runStreamingStep();
+      } catch (retryErr) {
+        if (!isStreamingClosedError(retryErr)) throw retryErr;
+        await fallbackFullUpdate();
+      }
+    } else if (isStreamingClosedError(error)) {
+      await fallbackFullUpdate();
+    } else {
+      throw error;
+    }
+  }
+  return { state: "sent", messageId, cardId: message.cardId, cardSequence: lastSeq };
 }

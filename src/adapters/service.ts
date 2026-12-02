@@ -7,6 +7,7 @@ import {
  getAttention,
  getAttentionMaterial,
  resolveAttention,
+ upsertAttention,
 } from "../control/store";
 import {
  endGrantsForSession,
@@ -42,9 +43,15 @@ import type {
  CoordinatorBinding,
 } from "./types";
 import type { AttentionItem } from "../control/types";
+import type { StaleRecoveryPlan } from "../personal-agent/session-recovery";
 import {
- markProgressDegraded,
- repairProgressOnStart,
+ cancelSessionProcessGroupOp,
+ planStaleRecoveriesOp,
+ reconcileOutcomeReturnPathsOp,
+} from "./service-lifecycle-bridge";
+import {
+  markProgressDegraded,
+  repairProgressOnStart,
 } from "./progress";
 import { finalizeLostRuntimeOp, recordRuntimeEventOp } from "./service-runtime";
 import { flushProgressOp, projectProgressViewsOp } from "./service-progress";
@@ -123,6 +130,7 @@ export class AdapterService {
   ).all(now) as Array<{ conversation_id: string; expected_session_id: string | null }>;
   for (const row of lostRows)
    this.finalizeLostRuntime(row.conversation_id, row.expected_session_id, "owner_lost_before_receipt", true);
+  this.planStaleRecoveries(now);
   this.db.run(
    "UPDATE channel_deliveries SET state='unknown',reason='delivery_receipt_lost' WHERE state='sending'",
   );
@@ -580,6 +588,9 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
    } catch {
     reason = "取消结果未知；不会自动重跑。";
    }
+  } else {
+   const pgMessage = await cancelSessionProcessGroupOp(c.session_reference);
+   if (pgMessage) reason = pgMessage;
   }
   enqueueDelivery(
    this.db,
@@ -875,6 +886,7 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
   await Promise.all(conversations.map((c) => this.pump(c.id)));
   await this.consumeAnswers();
   await this.consumeProactiveOutbox();
+  await this.reconcileOutcomeReturnPaths();
   reconcileExtensionGateClosures(this.db, this.clock());
   syncGrantCards(this.db, this.clock());
   this.projectGateTargets();
@@ -934,6 +946,20 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
  private async consumeProactiveOutbox(): Promise<void> {
   if (this.stopping) return;
   await consumeProactiveOutboxOp(this.db, this.config.proactiveStateDir, () => this.clock());
+ }
+ planStaleRecoveries(nowMs = this.clock(), staleAfterMs = 60_000): StaleRecoveryPlan {
+  return planStaleRecoveriesOp(this.db, nowMs, staleAfterMs);
+ }
+ private async reconcileOutcomeReturnPaths(): Promise<void> {
+  if (this.stopping) return;
+  await reconcileOutcomeReturnPathsOp({
+   db: this.db,
+   proactiveStateDir: this.config.proactiveStateDir,
+   channels: this.config.channels,
+   webBaseUrl: this.config.webBaseUrl,
+   ownerDmAddress: this.config.ownerDmAddress,
+   nowMs: this.clock(),
+  });
  }
  private async consumeAnswers(): Promise<void> {
   await consumeAnswersOp(this.db, this.handles, this.token);

@@ -80,6 +80,10 @@ function parseUpstreamUrl(rawUrl: string): URL {
   try { parsed = new URL(rawUrl.trim()); } catch { throw new Error("upstreamUrl must be a valid http(s) URL"); }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error(`Unsupported upstreamUrl protocol: ${parsed.protocol}`);
   if (parsed.username || parsed.password) throw new Error("INV-08 violation: upstreamUrl must not embed credentials in URL");
+  const host = parsed.hostname.trim().toLowerCase();
+  if (!ALLOWED_LOOPBACK_HOSTS.has(host) && host !== "[::1]" && host !== "::1") {
+    throw new Error(`INV-08 violation: upstreamUrl host "${parsed.hostname}" is not in loopback allowlist (127.0.0.1, localhost)`);
+  }
   return parsed;
 }
 
@@ -100,6 +104,7 @@ function combineUpstreamUrl(base: URL, normalizedPath: string): string {
 export class TakeoverProxyPool {
   readonly bindHost: "127.0.0.1" | "localhost";
   readonly port: number;
+  #publicPort: number | null;
   readonly #defaultTtlMs: number;
   readonly #now: () => number;
   readonly #fetcher: TakeoverFetcher;
@@ -109,9 +114,15 @@ export class TakeoverProxyPool {
   constructor(options: TakeoverProxyPoolOptions = {}) {
     this.bindHost = assertLoopbackHost(options.bindHost ?? DEFAULT_TAKEOVER_HOST);
     this.port = assertValidPort(options.port ?? DEFAULT_TAKEOVER_PORT);
+    this.#publicPort = options.port !== undefined ? this.port : null;
     this.#defaultTtlMs = options.defaultTtlMs ?? DEFAULT_TAKEOVER_TTL_MS;
     this.#now = options.now ?? (() => Date.now());
     this.#fetcher = options.fetcher ?? ((url, init) => fetch(url, init));
+  }
+
+  /** Updates the bound server port used to derive `entryUrl` after `Bun.serve` binds. */
+  setBoundPort(port: number): void {
+    this.#publicPort = assertValidPort(port);
   }
 
   get activeCount(): number {
@@ -144,9 +155,12 @@ export class TakeoverProxyPool {
   }
 
   toPublicView(session: Pick<TakeoverSessionInternal, "sessionHandle" | "topicId" | "createdAt" | "expiresAt">): TakeoverSessionPublicView {
+    const entryUrl = this.#publicPort !== null
+      ? `http://${this.bindHost}:${this.#publicPort}/takeover/${session.sessionHandle}/`
+      : `/takeover/${session.sessionHandle}/`;
     return {
       sessionHandle: session.sessionHandle, topicId: session.topicId,
-      entryUrl: `http://127.0.0.1:${this.port}/takeover/${session.sessionHandle}`,
+      entryUrl,
       createdAt: session.createdAt, expiresAt: session.expiresAt, status: "active",
     };
   }

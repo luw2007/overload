@@ -6,3 +6,5 @@ export * from "./upcoming";
 export * from "./topics";
 export * from "./return-path";
 export * from "./engine";
+export * from "./coordinator-profile";
+export * from "./session-recovery";

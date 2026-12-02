@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { createWork, getWork, upsertAttention } from "../control/store";
-import { classifyRequesterIntent } from "./feishu-route";
+import { classifyRequesterIntent } from "./feishu-router";
 import { acceptCommand, acceptMessage, bindingKey, clearQueuedTurns, enqueueDelivery } from "./store";
 import type { ChannelAddress, ChannelEvent } from "./types";
 

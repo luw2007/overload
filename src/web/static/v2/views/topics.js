@@ -70,17 +70,17 @@ export function captureTopicSelectionChip(topic, selectedText, options = {}) {
     : undefined;
   const chipId = options.id || `topic:${topicId}:${shortHash(snippet)}`;
 
-  const attrs = [`kind="topic-evidence"`, `topic_id="${topicId}"`];
-  if (omId) attrs.push(`om="${omId}"`);
-  if (omtId) attrs.push(`omt="${omtId}"`);
-  if (envelopeDigest) attrs.push(`digest="${envelopeDigest.slice(0, 12)}"`);
+  const attrs = [`kind="topic-evidence"`, `topic_id="${escapeHtml(topicId)}"`];
+  if (omId) attrs.push(`om="${escapeHtml(omId)}"`);
+  if (omtId) attrs.push(`omt="${escapeHtml(omtId)}"`);
+  if (envelopeDigest) attrs.push(`digest="${escapeHtml(envelopeDigest.slice(0, 12))}"`);
 
   const chip = Object.freeze({
     id: chipId,
     kind: String(options.kind || "topic-evidence"),
     label: title,
     text: snippet,
-    mention: `<mention ${attrs.join(" ")}>${snippet}</mention>`,
+    mention: `<mention ${attrs.join(" ")}>${escapeHtml(snippet)}</mention>`,
     sourcePane: "topics",
     topicId,
     feishuRootOmId: omId || undefined,
@@ -181,6 +181,7 @@ function renderCenterPane(activeTopic, timeline = []) {
     `<header class="v2-pane-head">`,
     `<h2>${escapeHtml(activeTopic.title || activeTopic.id)}</h2>`,
     `<div class="v2-topic-head-badges">${renderFeishuBadges(activeTopic)}${renderWriteLockBadge(activeTopic)}</div>`,
+    `<button type="button" class="v2-btn-continue" data-action="continue-topic" data-topic-id="${escapeHtml(activeTopic.id)}"${locked ? " disabled" : ""}>继续推进</button>`,
     `</header>`,
     lockBanner,
     entriesHtml,

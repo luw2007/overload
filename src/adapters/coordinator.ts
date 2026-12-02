@@ -2,14 +2,29 @@ import {Database} from 'bun:sqlite';
 import {randomUUID,timingSafeEqual} from 'node:crypto';
 import {getWork} from '../control/store';
 import {Coordinator} from '../orchestrator/coordinator';
+import {
+ buildCoordinatorToolProfile,
+ buildOutcomeSynthesizerProfile,
+ guardToolCall,
+ ToolPolicyViolationError,
+ type CoordinatorRole,
+} from '../personal-agent/coordinator-profile';
 import {executePersonalTool} from './personal-tools';
 import {ensureAdapterSchema,type Conversation} from './store';
 import type {CoordinatorBinding,SessionReference} from './types';
 import type {Server} from 'bun';
 import type {AttentionItem} from '../control/types';
+const ENDPOINT_TOOL_MAP:Record<string,string>={
+ '/coordinator_status':'query_topic_status',
+ '/coordinator_dispatch':'dispatch_topic',
+ '/coordinator_review':'query_schedule_claims',
+ '/coordinator_deliver':'propose_memory_patch',
+};
 function object(value:unknown):Record<string,unknown>{if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('object_required');return value as Record<string,unknown>;}
 export class CoordinatorBridge{
  readonly coordinator:Coordinator;
+ readonly coordinatorProfile=buildCoordinatorToolProfile();
+ readonly synthesizerProfile=buildOutcomeSynthesizerProfile();
  private server:Server<undefined>|null=null;
  constructor(readonly db:Database,readonly orchestratorDb:Database,readonly proactiveStateDir?:string){
   ensureAdapterSchema(db);
@@ -42,6 +57,11 @@ export class CoordinatorBridge{
    const binding=this.db.query('SELECT * FROM channel_coordinators WHERE work_id=?').get(workId) as {token:string;contract_revision:number}|null;const supplied=request.headers.get('authorization')??'';const expected=binding?'Bearer '+binding.token:'';if(!binding||Buffer.byteLength(supplied)!==Buffer.byteLength(expected)||!timingSafeEqual(Buffer.from(supplied),Buffer.from(expected)))return new Response('Forbidden',{status:403});
    const work=getWork(this.db,workId);if(!work||!['active','completed'].includes(work.state)||work.revision!==binding.contract_revision)return Response.json({error:'contract_superseded'},{status:409});
    const method=new URL(request.url).pathname;let result:unknown;
+   const roleHeader=request.headers.get('x-coordinator-role');
+   const role:CoordinatorRole=(roleHeader==='outcome_synthesizer'||input.role==='outcome_synthesizer')?'outcome_synthesizer':'coordinator';
+   const mappedTool=ENDPOINT_TOOL_MAP[method]??method.slice(1);
+   if(role==='outcome_synthesizer'){guardToolCall('outcome_synthesizer',mappedTool);}
+   else if(!method.startsWith('/personal_')){guardToolCall('coordinator',mappedTool);}
    if(work.state==='completed'&&method!=='/coordinator_status')return Response.json({error:'work_completed'},{status:409});
    if(method==='/coordinator_status')result=this.coordinator.status(workId);
    else if(method==='/coordinator_dispatch')result=await this.coordinator.dispatch(input);
@@ -49,7 +69,10 @@ export class CoordinatorBridge{
    else if(method==='/coordinator_deliver')result=await this.coordinator.deliver(input);
    else if(method.startsWith('/personal_'))result=executePersonalTool(this.db,method.slice(1),input,{owner:work.contract.decision_owner,proactiveStateDir:this.proactiveStateDir,invocationSeed:`coord:${workId}:${String(input.tool_call_id??randomUUID())}`});
    else return new Response('Not found',{status:404});return Response.json(result);
-  }catch(error){return Response.json({error:error instanceof Error?error.message:'coordinator_error'},{status:400});}
+  }catch(error){
+   if(error instanceof ToolPolicyViolationError)return Response.json({error:error.code,invariant:error.invariant,message:error.message},{status:403});
+   return Response.json({error:error instanceof Error?error.message:'coordinator_error'},{status:400});
+  }
  }
  tick():void{
   this.db.run(`INSERT OR IGNORE INTO channel_card_bindings(item_id,conversation_id) SELECT a.item_id,c.conversation_id FROM control_attention a JOIN channel_coordinators c ON c.work_id=a.work_id WHERE a.owner=(SELECT json_extract(contract,'$.decision_owner') FROM control_works WHERE work_id=a.work_id)`);

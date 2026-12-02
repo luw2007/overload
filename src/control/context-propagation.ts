@@ -1,7 +1,94 @@
 import { Database } from "bun:sqlite";
-import { ControlError, ensureControlSchema, getWork } from "./store";
+import { ControlError, ensureControlSchema, enqueueControlEvent, getWork } from "./store";
 import type { AttentionDecisionInput, AttentionItem } from "./types";
 import { resolveAttentionDecision, actOnAttention } from "./store";
+
+// ========== 失效传播 ==========
+
+/**
+ * 对象更新版本后，标记所有直接引用该对象的问题为 stale。
+ * 只更新直接引用方（problem_objects 中的 problem），不递归更新子问题。
+ * 发出 context.updated 事件。
+ */
+export function markObjectUpdated(db: Database, objectId: string, newRevision: number, nowTs = Date.now()): void {
+  ensureControlSchema(db);
+  if (!objectId) throw new ControlError("invalid", "objectId is required");
+  if (!Number.isSafeInteger(newRevision) || newRevision < 1) throw new ControlError("invalid", "newRevision must be a positive integer");
+
+  const tx = db.transaction(() => {
+    const refs = db.query(
+      "SELECT problem_id FROM control_context_problem_objects WHERE object_id=?",
+    ).all(objectId) as Array<{ problem_id: string }>;
+
+    const problemIds = refs.map((r) => r.problem_id);
+    for (const pid of problemIds) {
+      db.query("UPDATE control_context_problems SET updated_at=? WHERE problem_id=?").run(nowTs, pid);
+    }
+
+    enqueueControlEvent(db, {
+      entity_id: objectId,
+      entity_version: newRevision,
+      kind: "context.updated",
+      payload: {
+        object_id: objectId,
+        new_revision: newRevision,
+        stale_problem_ids: problemIds,
+      },
+    }, nowTs);
+  });
+  tx.immediate();
+}
+
+// ========== stale 检测 ==========
+
+export type StaleObject = {
+  object_id: string;
+  current_revision: number;
+  linked_revision: number;
+};
+
+/**
+ * 检查该问题关联的对象是否有新版本（problem_objects 锁定的 revision < objects 当前 revision）。
+ * sinceRevision 可选：只检查该 revision 之后是否有更新。
+ */
+export function isStale(db: Database, problemId: string, sinceRevision?: number): boolean {
+  ensureControlSchema(db);
+  const rows = db.query(`
+    SELECT po.object_id, po.revision AS linked_revision, o.revision AS current_revision
+    FROM control_context_problem_objects po
+    JOIN control_context_objects o ON o.object_id = po.object_id
+    WHERE po.problem_id = ?
+  `).all(problemId) as Array<{ object_id: string; linked_revision: number; current_revision: number }>;
+
+  for (const row of rows) {
+    if (row.linked_revision < row.current_revision) {
+      if (sinceRevision === undefined || row.linked_revision < sinceRevision) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 返回该问题下所有已出新版的关联对象列表。
+ */
+export function getStaleObjects(db: Database, problemId: string): StaleObject[] {
+  ensureControlSchema(db);
+  const rows = db.query(`
+    SELECT po.object_id, po.revision AS linked_revision, o.revision AS current_revision
+    FROM control_context_problem_objects po
+    JOIN control_context_objects o ON o.object_id = po.object_id
+    WHERE po.problem_id = ? AND po.revision < o.revision
+    ORDER BY po.object_id
+  `).all(problemId) as Array<{ object_id: string; linked_revision: number; current_revision: number }>;
+
+  return rows.map((r) => ({
+    object_id: r.object_id,
+    current_revision: r.current_revision,
+    linked_revision: r.linked_revision,
+  }));
+}
 
 // ========== 三入口同步复验 ==========
 
@@ -45,7 +132,7 @@ export function reverifyBeforeAction(db: Database, input: ReverifyInput): Reveri
     // 跨 work share 授权：必须精确绑定 object_id + revision + shared_with_work。
     // 旧实现 `WHERE shared_with_work=? LIMIT 1` 不绑对象——A work 的任意 share 即可
     // 授权 B work 对象。现改为 fail-closed：无法定位被授权对象即不授权。
-    if (!input.object_id || !Number.isSafeInteger(input.revision) || input.revision < 1) {
+    if (!input.object_id || input.revision === undefined || !Number.isSafeInteger(input.revision) || input.revision < 1) {
       return {
         allowed: false,
         reason: "actor is not decision_owner; share authorization requires bound object_id and revision",

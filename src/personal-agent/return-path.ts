@@ -1,5 +1,11 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import {
+  deliverOutcomeReturnPath,
+  type ChannelDeliveryDispatchDeps,
+  type OutcomeReturnDeliveryInput,
+  type OutcomeReturnDeliveryResult,
+} from "../adapters/outcome-return";
 import type { ProactiveStore } from "../proactive/store";
 import type { Task } from "../proactive/types";
 import { ProactiveClaimStore } from "./claims";
@@ -261,5 +267,46 @@ export class OutcomeReturnPath {
     return this.db
       .query("UPDATE personal_coordinator_events SET acknowledged=1 WHERE acknowledged=0")
       .run().changes;
+  }
+
+  async deliverChannelOutcomes(
+    outcomes: readonly DeliveredOutcome[],
+    deps: ChannelDeliveryDispatchDeps,
+    resolveRoute: (
+      outcome: DeliveredOutcome,
+    ) => Omit<
+      OutcomeReturnDeliveryInput,
+      "topicId" | "runId" | "outcomeId" | "title" | "status" | "conclusionLines"
+    > | null,
+  ): Promise<OutcomeReturnDeliveryResult[]> {
+    const results: OutcomeReturnDeliveryResult[] = [];
+    for (const outcome of outcomes) {
+      if (!outcome.topicId) continue;
+      const route = resolveRoute(outcome);
+      if (!route) continue;
+      const topic = this.topics.getTopicDetail(outcome.topicId)?.topic;
+      const runId = outcome.runId ?? outcome.taskId;
+      const status =
+        outcome.status === "failed" || outcome.status === "cancelled"
+          ? "failed"
+          : outcome.status === "blocked"
+            ? "partial"
+            : "succeeded";
+      results.push(
+        await deliverOutcomeReturnPath(
+          {
+            ...route,
+            topicId: outcome.topicId,
+            runId,
+            outcomeId: outcome.outcomeKey,
+            title: topic?.title ?? outcome.topicId,
+            status,
+            conclusionLines: [outcome.summary],
+          },
+          deps,
+        ),
+      );
+    }
+    return results;
   }
 }

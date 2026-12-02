@@ -116,7 +116,7 @@ export function relevantContext(task: Task, store: ProactiveStore): unknown {
     .list({ includeDisabled: false })
     .slice(0, 20)
     .map(r => ({ source: r.source, matchKind: r.matchKind, pattern: r.pattern, effect: r.effect, targetDomain: r.targetDomain }));
-  const memoryDoc = new PersonalMemoryStore(store.database).get("core", "memory");
+  const memoryDoc = new PersonalMemoryStore(store.database).get("memory", "default");
   const leads = task.origin
     ? [
         {

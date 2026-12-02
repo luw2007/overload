@@ -123,6 +123,8 @@ export function createWorkbenchShellState(initialTabOrLink = "focus", options = 
     chips: Object.freeze(Array.isArray(options.chips) ? [...options.chips] : []),
     badges: Object.freeze({ ...(options.badges || {}) }),
     sseStatus: String(options.sseStatus || "connected"),
+    paletteOpen: Boolean(options.paletteOpen),
+    paletteQuery: String(options.paletteQuery || ""),
   });
 }
 
@@ -164,6 +166,45 @@ export function renderSelectionChipTray(chips = []) {
   ].join("");
 }
 
+/** Renders the ⌘K / Ctrl+K Command Palette overlay when open. */
+export function renderCommandPalette(state) {
+  if (!state?.paletteOpen) return "";
+  const query = String(state.paletteQuery || "").trim().toLowerCase();
+  const commands = [
+    ...WORKBENCH_TABS.map((tabId) => ({
+      id: `tab:${tabId}`,
+      action: "palette-go-tab",
+      tab: tabId,
+      label: `切换到 ${WORKBENCH_TAB_META[tabId].label} (${WORKBENCH_TAB_META[tabId].subtitle})`,
+    })),
+    { id: "capture", action: "capture-selection-chip", label: "捕获当前选区为 <mention> 芯片" },
+    { id: "compose", action: "compose-chips", label: "组合发送已选 <mention> 芯片" },
+    { id: "clear", action: "clear-chips", label: "清空选区芯片托盘" },
+  ].filter((cmd) => !query || cmd.label.toLowerCase().includes(query) || cmd.id.includes(query));
+
+  const itemsHtml = commands.length > 0
+    ? commands.map((cmd) => [
+      `<li class="v2-palette-item">`,
+      `<button type="button" data-action="${escapeHtml(cmd.action)}"${cmd.tab ? ` data-palette-tab="${escapeHtml(cmd.tab)}"` : ""}>`,
+      escapeHtml(cmd.label),
+      `</button>`,
+      `</li>`,
+    ].join("")).join("")
+    : `<li class="v2-palette-empty">无匹配命令</li>`;
+
+  return [
+    `<div class="v2-command-palette" data-component="command-palette" role="dialog" aria-modal="true" aria-label="Command Palette">`,
+    `<div class="v2-command-palette__panel">`,
+    `<div class="v2-command-palette__head">`,
+    `<input type="search" class="v2-command-palette__input" data-field="palette-query" value="${escapeHtml(state.paletteQuery || "")}" placeholder="输入命令或切换栏位 (Esc 关闭)…" autofocus />`,
+    `<button type="button" data-action="close-palette" aria-label="关闭">Esc</button>`,
+    `</div>`,
+    `<ul class="v2-command-palette__list">${itemsHtml}</ul>`,
+    `</div>`,
+    `</div>`,
+  ].join("");
+}
+
 /** Renders the 4-tab Workbench Shell wrapping the active pane HTML content. */
 export function renderWorkbenchShell(state, activeContentHtml = "") {
   const safeState =
@@ -194,10 +235,12 @@ export function renderWorkbenchShell(state, activeContentHtml = "") {
     `<header class="v2-shell-header">`,
     `<div class="v2-shell-brand">Overload v2</div>`,
     `<nav class="v2-shell-nav" role="tablist" aria-label="Workbench Views">${navButtons}</nav>`,
+    `<button type="button" class="v2-palette-trigger" data-action="toggle-palette" title="Command Palette (⌘K / Ctrl+K)"><kbd>⌘K</kbd></button>`,
     `<div class="v2-shell-status" data-sse-status="${escapeHtml(safeState.sseStatus)}">SSE: ${escapeHtml(safeState.sseStatus)}</div>`,
     `</header>`,
     renderSelectionChipTray(safeState.chips),
     `<main class="v2-shell-main" data-pane-host="${escapeHtml(safeState.activeTab)}">${activeContentHtml}</main>`,
+    renderCommandPalette(safeState),
     `</div>`,
   ].join("");
 }

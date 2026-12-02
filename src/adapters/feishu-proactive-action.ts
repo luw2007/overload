@@ -7,6 +7,11 @@ import { ProactiveStore } from "../proactive/store";
 import { SignalTriageRuleStore } from "../proactive/triage-rules";
 import { loadProactiveConfig } from "../proactive/types";
 import {
+  isFeishuOwnerAuthorized,
+  loadFeishuConfig,
+  toFeishuAuthorizationEntries,
+} from "./feishu-config";
+import {
   assertOkResponse,
   buildSpawnRootCard,
   toastResponse,
@@ -48,6 +53,110 @@ export type ProactiveActionHost = {
   ) => Promise<{ result: T; seq: number }>;
 };
 
+export function isFeishuChannelOwnerAuthorized(params: {
+  appId: string;
+  instanceId: string;
+  tenantId: string;
+  userId: string;
+  chatId: string;
+}): boolean {
+  const authFile = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+  if (authFile) {
+    try {
+      const rows = JSON.parse(readFileSync(authFile, "utf8")) as Array<{
+        appId?: string;
+        instanceId?: string;
+        tenantId?: string;
+        userId?: string;
+        chatId?: string;
+        role?: string;
+      }>;
+      return rows.some(
+        (r) =>
+          r.appId === params.appId &&
+          r.instanceId === params.instanceId &&
+          r.tenantId === params.tenantId &&
+          r.userId === params.userId &&
+          r.chatId === params.chatId &&
+          (r.role === undefined || r.role === "owner"),
+      );
+    } catch {
+      return false;
+    }
+  }
+  const cfg = loadFeishuConfig();
+  if (!cfg) return false;
+  const entries = toFeishuAuthorizationEntries(cfg);
+  if (
+    entries.some(
+      (r) =>
+        (!r.appId || r.appId === params.appId) &&
+        (!r.instanceId || r.instanceId === params.instanceId) &&
+        (!r.tenantId || r.tenantId === params.tenantId) &&
+        r.userId === params.userId &&
+        r.chatId === params.chatId &&
+        (r.role === undefined || r.role === "owner"),
+    )
+  ) {
+    return true;
+  }
+  return isFeishuOwnerAuthorized(cfg, params);
+}
+
+export function resolveFeishuChannelOwnerIds(params: {
+  appId: string;
+  instanceId: string;
+  tenantId?: string;
+  chatId?: string;
+}): string[] {
+  const owners = new Set<string>();
+  const authFile = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+  if (authFile) {
+    try {
+      const rows = JSON.parse(readFileSync(authFile, "utf8")) as Array<{
+        appId?: string;
+        instanceId?: string;
+        tenantId?: string;
+        userId?: string;
+        chatId?: string;
+        role?: string;
+      }>;
+      for (const r of rows) {
+        if (
+          r.appId === params.appId &&
+          r.instanceId === params.instanceId &&
+          (!params.tenantId || !r.tenantId || r.tenantId === params.tenantId) &&
+          (!params.chatId || !r.chatId || r.chatId === params.chatId) &&
+          (r.role === undefined || r.role === "owner") &&
+          typeof r.userId === "string" &&
+          r.userId.trim()
+        ) {
+          owners.add(r.userId.trim());
+        }
+      }
+    } catch {
+      // ignore malformed auth file
+    }
+  }
+  const cfg = loadFeishuConfig();
+  if (cfg) {
+    if (cfg.ownerOpenId?.trim()) owners.add(cfg.ownerOpenId.trim());
+    for (const r of toFeishuAuthorizationEntries(cfg)) {
+      if (
+        (!r.appId || r.appId === params.appId) &&
+        (!r.instanceId || r.instanceId === params.instanceId) &&
+        (!params.tenantId || !r.tenantId || r.tenantId === params.tenantId) &&
+        (!params.chatId || !r.chatId || r.chatId === params.chatId) &&
+        (r.role === undefined || r.role === "owner") &&
+        r.userId?.trim()
+      ) {
+        owners.add(r.userId.trim());
+      }
+    }
+  }
+  return [...owners];
+}
+
 export async function handleProactiveCardAction(
   host: ProactiveActionHost,
   action: FeishuSdkAction,
@@ -60,31 +169,13 @@ export async function handleProactiveCardAction(
   const chatId = requiredString(action.chatId, "chat");
   const messageId = requiredString(action.messageId, "message");
   const userId = requiredString(action.operator.openId, "operator");
-  const authFile = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
-  const authorized = (() => {
-    if (!authFile) return false;
-    try {
-      const rows = JSON.parse(readFileSync(authFile, "utf8")) as Array<{
-        appId?: string;
-        instanceId?: string;
-        tenantId?: string;
-        userId?: string;
-        chatId?: string;
-        role?: string;
-      }>;
-      return rows.some(
-        (r) =>
-          r.appId === host.config.appId &&
-          r.instanceId === host.instanceId &&
-          r.tenantId === identity.tenantId &&
-          r.userId === userId &&
-          r.chatId === chatId &&
-          (r.role === undefined || r.role === "owner"),
-      );
-    } catch {
-      return false;
-    }
-  })();
+  const authorized = isFeishuChannelOwnerAuthorized({
+    appId: host.config.appId,
+    instanceId: host.instanceId,
+    tenantId: identity.tenantId,
+    userId,
+    chatId,
+  });
   if (!authorized) {
     return toastResponse("warning", "仅会话 Owner 可以操作此卡片。");
   }

@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 
 export const SELECTION_PANELS = ["focus", "topics", "memory", "governance"] as const;
@@ -14,6 +15,7 @@ export type RouteAuthCheck = (
 ) => boolean | Response | null | undefined | Promise<boolean | Response | null | undefined>;
 
 export interface SelectionChipStoreOptions {
+  readonly db?: Database;
   readonly maxBytesPerChip?: number;
   readonly maxChipsPerSession?: number;
   readonly defaultTtlMs?: number;
@@ -104,6 +106,7 @@ function sanitizeOptionalMeta(raw: unknown, maxLen: number): string | undefined 
 }
 
 export class SelectionChipStore {
+  readonly #db: Database | null;
   readonly #maxBytesPerChip: number;
   readonly #maxChipsPerSession: number;
   readonly #defaultTtlMs: number;
@@ -112,10 +115,72 @@ export class SelectionChipStore {
   readonly #sessionOrder = new Map<string, string[]>();
 
   constructor(options: SelectionChipStoreOptions = {}) {
+    this.#db = options.db ?? null;
     this.#maxBytesPerChip = options.maxBytesPerChip ?? MAX_CHIP_UTF8_BYTES;
     this.#maxChipsPerSession = options.maxChipsPerSession ?? MAX_CHIPS_PER_SESSION;
     this.#defaultTtlMs = options.defaultTtlMs ?? DEFAULT_CHIP_TTL_MS;
     this.#now = options.now ?? (() => Date.now());
+    if (this.#db) {
+      this.#initSchemaAndHydrate(this.#db);
+    }
+  }
+
+  #initSchemaAndHydrate(db: Database): void {
+    db.exec("PRAGMA busy_timeout=5000;");
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS web_selection_chips (
+        chip_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        panel TEXT NOT NULL,
+        text TEXT NOT NULL,
+        byte_length INTEGER NOT NULL,
+        truncated INTEGER NOT NULL DEFAULT 0,
+        mention_tag TEXT NOT NULL,
+        source_ref TEXT,
+        label TEXT,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS web_selection_chips_session_idx
+        ON web_selection_chips(session_id, created_at);
+    `);
+    const nowMs = this.#now();
+    db.query("DELETE FROM web_selection_chips WHERE expires_at <= ?").run(nowMs);
+    const rows = db.query<{
+      chip_id: string;
+      session_id: string;
+      panel: string;
+      text: string;
+      byte_length: number;
+      truncated: number;
+      mention_tag: string;
+      source_ref: string | null;
+      label: string | null;
+      created_at: number;
+      expires_at: number;
+    }, [number]>(
+      "SELECT chip_id, session_id, panel, text, byte_length, truncated, mention_tag, source_ref, label, created_at, expires_at FROM web_selection_chips WHERE expires_at > ? ORDER BY created_at ASC, chip_id ASC",
+    ).all(nowMs);
+    for (const row of rows) {
+      if (!isSelectionPanel(row.panel)) continue;
+      const chip: SelectionChip = {
+        chipId: row.chip_id,
+        sessionId: row.session_id,
+        panel: row.panel,
+        text: row.text,
+        byteLength: row.byte_length,
+        truncated: row.truncated !== 0,
+        mentionTag: row.mention_tag,
+        ...(row.source_ref ? { sourceRef: row.source_ref } : {}),
+        ...(row.label ? { label: row.label } : {}),
+        createdAt: row.created_at,
+        expiresAt: row.expires_at,
+      };
+      this.#chipsById.set(chip.chipId, chip);
+      const order = this.#sessionOrder.get(chip.sessionId) ?? [];
+      order.push(chip.chipId);
+      this.#sessionOrder.set(chip.sessionId, order);
+    }
   }
 
   capture(input: CaptureSelectionInput): SelectionChip {
@@ -147,10 +212,30 @@ export class SelectionChipStore {
     order.push(chipId);
     while (order.length > this.#maxChipsPerSession) {
       const evictedId = order.shift();
-      if (evictedId) this.#chipsById.delete(evictedId);
+      if (evictedId) {
+        this.#chipsById.delete(evictedId);
+        this.#db?.query("DELETE FROM web_selection_chips WHERE chip_id = ?").run(evictedId);
+      }
     }
     this.#sessionOrder.set(sessionId, order);
     this.#chipsById.set(chipId, chip);
+    this.#db?.query(
+      `INSERT OR REPLACE INTO web_selection_chips (
+        chip_id, session_id, panel, text, byte_length, truncated, mention_tag, source_ref, label, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      chip.chipId,
+      chip.sessionId,
+      chip.panel,
+      chip.text,
+      chip.byteLength,
+      chip.truncated ? 1 : 0,
+      chip.mentionTag,
+      chip.sourceRef ?? null,
+      chip.label ?? null,
+      chip.createdAt,
+      chip.expiresAt,
+    );
     return chip;
   }
 
@@ -238,6 +323,7 @@ export class SelectionChipStore {
 
   #removeInternal(chipId: string, sessionId: string): void {
     this.#chipsById.delete(chipId);
+    this.#db?.query("DELETE FROM web_selection_chips WHERE chip_id = ?").run(chipId);
     const order = this.#sessionOrder.get(sessionId);
     if (!order) return;
     const idx = order.indexOf(chipId);

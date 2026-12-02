@@ -1,16 +1,32 @@
-import * as Lark from "@larksuiteoapi/node-sdk";
+import type { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
-  cardCallbackButton,
-  cardReferenceContent,
-  createCardEntity,
-  summarizeText,
-  type FeishuRawCardKitApi,
-} from "../adapters/feishu-cardkit";
-import { isCardKitPermissionError } from "../adapters/feishu-helpers";
+  buildMorningBriefCardV2,
+  cbBtn,
+  col,
+  colSet,
+  enforceCardByteBudget,
+  hr,
+  md,
+  plain,
+  type FeishuCardV2,
+  type FeishuCardV2Element,
+  type FeishuColumnElement,
+  type MorningBriefItemV2,
+  type MorningBriefVariant,
+} from "../adapters/cards-v2";
+import { loadFeishuConfig, type FeishuConfigOptions } from "../adapters/feishu-config";
+import { createFeishuTransportPortFromConfig } from "../adapters/feishu";
+import type { FeishuTransportPort } from "../adapters/feishu-ports";
+import { adaptFeishuTransportToChannelCardPort } from "../adapters/feishu-transport-adapter";
+import {
+  dispatchChannelDelivery,
+  type ChannelCardTransportPort,
+  type ChannelDeliveryDispatchResult,
+} from "../adapters/outcome-return";
 import { recordOutboundMessage } from "../adapters/store";
 import {
   collectHighSignal,
@@ -30,8 +46,6 @@ import { defaultProactiveStateDir, loadProactiveConfig } from "./types";
 
 const OVERLOAD_DIR = join(homedir(), ".overload");
 const PROFILE_PATH = join(OVERLOAD_DIR, "USER_PROFILE.md");
-const APP_FILE = join(OVERLOAD_DIR, "feishu-app.json");
-const AUTH_FILE = join(OVERLOAD_DIR, "feishu-auth.json");
 const LEGACY_STATE_FILE = join(OVERLOAD_DIR, "proactive-state.json");
 const PI_BIN = existsSync("/opt/homebrew/bin/pi") ? "/opt/homebrew/bin/pi" : "pi";
 const DEFAULT_INVEST_CONFIG_PATH = join(homedir(), ".local", "share", "invest-tools", "signals.json");
@@ -92,13 +106,15 @@ export function localCalendarDay(date = new Date()): string {
 
 export function loadPulseNotifyState(store: ProactiveStore, allowLegacyFallback = false): PulseNotifyState {
   const raw = store.getSetting(NOTIFY_STATE_SETTING_KEY);
-  if (raw) {
+  if (typeof raw === "string") {
     try {
       const parsed = JSON.parse(raw) as PulseNotifyState;
       if (parsed && typeof parsed === "object" && parsed.notifiedIds) {
         return parsed;
       }
     } catch {}
+  } else if (raw && typeof raw === "object" && "notifiedIds" in raw) {
+    return raw as PulseNotifyState;
   }
   if (allowLegacyFallback && existsSync(LEGACY_STATE_FILE)) {
     try {
@@ -147,85 +163,135 @@ export function isQuietHours(now = new Date(), quietStart = "22:30", quietEnd = 
   return start > end ? (mins >= start || mins < end) : (mins >= start && mins < end);
 }
 
-function readFeishuTarget(): { appId: string; appSecret: string; chatId: string } {
-  const app = JSON.parse(readFileSync(APP_FILE, "utf8")) as { app_id: string; app_secret: string };
-  const auth = JSON.parse(readFileSync(AUTH_FILE, "utf8")) as Array<{ chatId: string; appId: string; role?: string }>;
-  const owner = auth.find(a => a.appId === app.app_id && a.role === "owner") ?? auth[0];
-  if (!app.app_id || !app.app_secret || !owner?.chatId) throw new Error("Missing Feishu app or owner chatId in ~/.overload/");
-  return { appId: app.app_id, appSecret: app.app_secret, chatId: owner.chatId };
+export interface UnifiedMorningBriefDeliveryInput {
+  readonly cardId: string;
+  readonly businessKey: string;
+  readonly chatId?: string | undefined;
+  readonly conversationId?: string | undefined;
+  readonly variant?: MorningBriefVariant | undefined;
+  readonly title?: string | undefined;
+  readonly dateLabel?: string | undefined;
+  readonly items: ReadonlyArray<MorningBriefItemV2>;
+  readonly fallbackWebUrl?: string | undefined;
+  readonly feishuConfigOptions?: FeishuConfigOptions | string | undefined;
+  readonly nowMs?: number | undefined;
 }
 
-export async function sendFeishuInteractiveCard(
-  card: Record<string, unknown>,
-  ledger?: { store: ProactiveStore; cardKind: "brief" | "watch" },
-): Promise<string> {
-  const { appId, appSecret, chatId } = readFeishuTarget();
-  const client = new Lark.Client({ appId, appSecret });
-  let cardId: string | undefined;
-  let content: string;
-  try {
-    cardId = await createCardEntity(client.cardkit.v1 as unknown as FeishuRawCardKitApi, card);
-    content = cardReferenceContent(cardId);
-  } catch (error) {
-    if (!isCardKitPermissionError(error)) throw error;
-    console.warn("[feishu] cardkit:card:write permission missing; sending proactive brief via im.v1 fallback");
-    content = JSON.stringify(card);
+function isFeishuTransportPort(
+  transport: FeishuTransportPort | ChannelCardTransportPort,
+): transport is FeishuTransportPort {
+  return "patchCard" in transport && typeof transport.patchCard === "function";
+}
+
+function toChannelCardPort(
+  transport: FeishuTransportPort | ChannelCardTransportPort,
+): ChannelCardTransportPort {
+  return isFeishuTransportPort(transport)
+    ? adaptFeishuTransportToChannelCardPort(transport)
+    : transport;
+}
+
+/** Resolves the owner brief delivery chatId from unified `loadFeishuConfig` (with legacy fallback). */
+export function resolveBriefFeishuChatId(options?: FeishuConfigOptions | string): string {
+  const cfg = loadFeishuConfig(options);
+  const route = cfg?.routes?.find(r => r.role === "owner" || r.role === undefined) ?? cfg?.routes?.[0];
+  const chatId = cfg?.ownerChatId?.trim() || route?.chatId?.trim() || "";
+  if (!cfg?.appId || !cfg?.appSecret || !chatId) {
+    throw new Error("Missing Feishu credentials or owner chatId in unified Feishu config");
   }
-  const msgRes = await client.im.v1.message.create({
-    params: { receive_id_type: "chat_id" },
-    data: {
-      receive_id: chatId,
-      msg_type: "interactive",
-      content,
-      uuid: randomUUID(),
-    },
+  return chatId;
+}
+
+/**
+ * Unified morning brief / intraday signal delivery entrypoint:
+ * builds a strict CardKit 2.0 card via `buildMorningBriefCardV2` and dispatches through
+ * `dispatchChannelDelivery` (`channel_deliveries` idempotency + `channel_outbound_ledger`).
+ */
+export async function deliverMorningBriefViaUnifiedChannel(
+  db: Database,
+  input: UnifiedMorningBriefDeliveryInput,
+  transport: FeishuTransportPort | ChannelCardTransportPort,
+): Promise<ChannelDeliveryDispatchResult> {
+  const chatId = input.chatId?.trim() || resolveBriefFeishuChatId(input.feishuConfigOptions);
+  const card = buildMorningBriefCardV2({
+    cardId: input.cardId,
+    variant: input.variant,
+    title: input.title,
+    dateLabel: input.dateLabel,
+    items: input.items,
+    fallbackWebUrl: input.fallbackWebUrl,
   });
-  if (typeof msgRes?.code === "number" && msgRes.code !== 0) {
-    throw new Error(`Feishu send failed: ${msgRes.msg ?? msgRes.code}`);
-  }
-  const messageId = msgRes?.data?.message_id;
-  if (!messageId) {
-    throw new Error("Feishu send failed: missing message_id");
-  }
-  if (ledger) {
-    recordOutboundMessage(ledger.store.database, {
-      messageId,
+  return dispatchChannelDelivery(
+    {
+      businessKey: input.businessKey,
+      conversationId: input.conversationId ?? `brief:${chatId}`,
       chatId,
-      rootMessageId: messageId,
-      cardKind: ledger.cardKind,
-      identityMode: "bot",
-    });
-    new ProactiveCardStore(ledger.store.database).register(messageId, card, cardId);
-  }
-  return messageId;
+      card,
+      cardKind: input.variant === "intraday_signal" ? "watch" : "brief",
+      nowMs: input.nowMs,
+    },
+    { db, transport: toChannelCardPort(transport) },
+  );
 }
 
-function messageFilterColumn(item: BriefCardItem, kind: "chat" | "similar", cardItemId: string): Record<string, unknown> {
-  return {
-    tag: "column",
-    width: "auto",
-    elements: [
-      cardCallbackButton({
-        label: kind === "chat" ? "🔕 屏蔽此群" : "🔕 屏蔽相似内容",
-        type: "default",
-        size: "small",
-        confirm: {
-          title: kind === "chat" ? "屏蔽此群所有后续消息？" : "屏蔽各群中的相似内容？",
-          text:
-            kind === "chat"
-              ? "包括高优消息；历史保留，可在 Pulse 设置解除。"
-              : "按原消息模板匹配，允许时间、编号变化；新增紧急风险标记不屏蔽。可在 Pulse 设置解除。",
-        },
-        value: {
-          kind: "proactive_action",
-          actionType: "filter_messages",
-          filterKind: kind,
-          observationId: item.messageObservation!.id,
-          cardItemId,
-        },
+/**
+ * Backward-compatible interactive card sender delegated to unified `loadFeishuConfig`
+ * and `FeishuTransportPort` / `dispatchChannelDelivery` (zero direct Lark HTTP client in brief.ts).
+ */
+export async function sendFeishuInteractiveCard(
+  card: FeishuCardV2,
+  ledger?: {
+    store: ProactiveStore;
+    cardKind: "brief" | "watch";
+    businessKey?: string;
+    feishuConfigOptions?: FeishuConfigOptions | string;
+    transport?: FeishuTransportPort | ChannelCardTransportPort;
+  },
+): Promise<string> {
+  const chatId = resolveBriefFeishuChatId(ledger?.feishuConfigOptions);
+  const transport = ledger?.transport ?? createFeishuTransportPortFromConfig(ledger?.feishuConfigOptions);
+  if (ledger?.store) {
+    const res = await dispatchChannelDelivery(
+      {
+        businessKey: ledger.businessKey ?? `${ledger.cardKind}:${randomUUID()}`,
+        conversationId: `brief:${chatId}`,
+        chatId,
+        card,
+        cardKind: ledger.cardKind,
+      },
+      { db: ledger.store.database, transport: toChannelCardPort(transport) },
+    );
+    if (!res.ok || !res.messageId) {
+      throw new Error(`Feishu unified delivery failed (${res.state}): ${res.reason ?? "missing_message_id"}`);
+    }
+    new ProactiveCardStore(ledger.store.database).register(res.messageId, card as unknown as Record<string, unknown>);
+    return res.messageId;
+  }
+  const receipt = await toChannelCardPort(transport).sendCard({
+    chatId,
+    card,
+    businessKey: `brief:${randomUUID()}`,
+    deliveryId: randomUUID(),
+  });
+  if (receipt.state !== "sent" || !receipt.messageId) {
+    throw new Error(`Feishu send failed (${receipt.state}): ${receipt.reason ?? "missing_message_id"}`);
+  }
+  return receipt.messageId;
+}
+
+function messageFilterColumn(item: BriefCardItem, kind: "chat" | "similar", cardItemId: string): FeishuColumnElement {
+  return col(
+    [
+      cbBtn(kind === "chat" ? "🔕 屏蔽此群" : "🔕 屏蔽相似内容", "default", {
+        kind: "proactive_action",
+        actionType: "filter_messages",
+        filterKind: kind,
+        observationId: item.messageObservation!.id,
+        cardItemId,
       }),
     ],
-  };
+    { width: "auto" },
+  );
 }
 
 function attachMessageEvidence(brief: StructuredBrief, signals: CollectedSignals, store: ProactiveStore): StructuredBrief {
@@ -260,100 +326,79 @@ function renderBriefCardJson(
   sourceLine: string,
   template: "blue" | "orange",
   truncatedNote?: string,
-): Record<string, unknown> {
-  const elements: Record<string, unknown>[] = [];
+): FeishuCardV2 {
+  const elements: FeishuCardV2Element[] = [];
   if (brief.overview) {
-    elements.push({ tag: "markdown", content: brief.overview });
+    elements.push(md(brief.overview));
   }
   for (let i = 0; i < items.length; i++) {
     const item = items[i]!;
     const cardItemId = randomUUID();
-    elements.push({ tag: "hr" });
-    elements.push({
-      tag: "markdown",
-      content: `**${i + 1}. [${item.category}] ${item.title}**\n${item.fact}\n💡 **建议**：${item.suggestion}`,
-    });
-    elements.push({
-      tag: "column_set",
-      flex_mode: "none",
-      horizontal_spacing: "8px",
-      columns: [
-        {
-          tag: "column",
-          width: "auto",
-          elements: [
-            cardCallbackButton({
-              label: `🚀 ${item.actionLabel.slice(0, 14)}`,
-              type: "primary",
-              size: "small",
-              value: {
+    elements.push(hr());
+    elements.push(
+      md(`**${i + 1}. [${item.category}] ${item.title}**\n${item.fact}\n💡 **建议**：${item.suggestion}`),
+    );
+    const dispatchColumn = col(
+      [
+        cbBtn(`🚀 ${item.actionLabel.slice(0, 14)}`, "primary", {
+          kind: "proactive_action",
+          actionType: "dispatch",
+          cardItemId,
+          label: item.title.slice(0, 60),
+          prompt: item.actionPrompt.slice(0, 500),
+          ...(item.sourceId ? { sourceId: item.sourceId } : {}),
+          ...(item.source ? { source: item.source } : {}),
+          ...(item.domainId ? { domainId: item.domainId } : {}),
+          ...(item.cwd ? { cwd: item.cwd } : {}),
+        }),
+      ],
+      { width: "auto" },
+    );
+    const secondaryColumns: FeishuColumnElement[] = item.messageObservation
+      ? [
+          messageFilterColumn(item, "similar", cardItemId),
+          ...(item.messageObservation.canBlockChat ? [messageFilterColumn(item, "chat", cardItemId)] : []),
+        ]
+      : [
+          col(
+            [
+              cbBtn("🔕 忽略此类", "default", {
                 kind: "proactive_action",
-                actionType: "dispatch",
+                actionType: "ignore",
                 cardItemId,
                 label: item.title.slice(0, 60),
-                prompt: item.actionPrompt.slice(0, 500),
-                ...(item.sourceId ? { sourceId: item.sourceId } : {}),
+                ignoreRule: item.ignoreRule.slice(0, 120),
                 ...(item.source ? { source: item.source } : {}),
-                ...(item.domainId ? { domainId: item.domainId } : {}),
-                ...(item.cwd ? { cwd: item.cwd } : {}),
-              },
-            }),
-          ],
-        },
-        ...(item.messageObservation
-          ? [messageFilterColumn(item, "similar", cardItemId), ...(item.messageObservation.canBlockChat ? [messageFilterColumn(item, "chat", cardItemId)] : [])]
-          : [
-              {
-                tag: "column",
-                width: "auto",
-                elements: [
-                  cardCallbackButton({
-                    label: "🔕 忽略此类",
-                    type: "default",
-                    size: "small",
-                    value: {
-                      kind: "proactive_action",
-                      actionType: "ignore",
-                      cardItemId,
-                      label: item.title.slice(0, 60),
-                      ignoreRule: item.ignoreRule.slice(0, 120),
-                      ...(item.source ? { source: item.source } : {}),
-                    },
-                  }),
-                ],
-              },
-            ]),
-      ],
-    });
+              }),
+            ],
+            { width: "auto" },
+          ),
+        ];
+    elements.push(colSet([dispatchColumn, ...secondaryColumns], { flex_mode: "none", horizontal_spacing: "8px" }));
   }
   if (truncatedNote) {
-    elements.push({ tag: "hr" });
-    elements.push({ tag: "markdown", content: `<font color='grey'>${truncatedNote}</font>` });
+    elements.push(hr());
+    elements.push(md(`<font color='grey'>${truncatedNote}</font>`, "notation"));
   }
   if (brief.agenda && brief.agenda.length > 0) {
-    elements.push({ tag: "hr" });
-    elements.push({
-      tag: "markdown",
-      content: `**📅 今日日程**\n${brief.agenda.map(a => `- ${a}`).join("\n")}`,
-    });
+    elements.push(hr());
+    elements.push(md(`**📅 今日日程**\n${brief.agenda.map(a => `- ${a}`).join("\n")}`));
   }
-  elements.push({ tag: "hr" });
-  elements.push({
-    tag: "markdown",
-    content: `<font color='grey'>感知源：${sourceLine}\n点击上方按钮将为该事项开启独立专属话题推进，互不串线。</font>`,
-  });
+  elements.push(hr());
+  elements.push(
+    md(`<font color='grey'>感知源：${sourceLine}\n点击上方按钮将为该事项开启独立专属话题推进，互不串线。</font>`, "notation"),
+  );
   return {
     schema: "2.0",
     config: {
       width_mode: "fill",
       update_multi: true,
-      summary: { content: summarizeText(brief.overview, title) },
     },
     header: {
-      title: { tag: "plain_text", content: title },
+      title: plain(title),
       template,
     },
-    body: { elements },
+    body: { direction: "vertical", elements },
   };
 }
 
@@ -362,38 +407,9 @@ export function buildInteractiveBriefCard(
   brief: StructuredBrief,
   sourceLine: string,
   template: "blue" | "orange" = "blue",
-): Record<string, unknown> {
-  let card = renderBriefCardJson(title, brief, brief.items, sourceLine, template);
-  if (Buffer.byteLength(JSON.stringify(card), "utf8") <= BRIEF_MAX_CARD_BYTES) return card;
-
-  for (let count = brief.items.length - 1; count >= 1; count--) {
-    const omitted = brief.items.length - count;
-    card = renderBriefCardJson(
-      title,
-      brief,
-      brief.items.slice(0, count),
-      sourceLine,
-      template,
-      `另有 ${omitted} 条事项因飞书 30KB 卡片上限已折叠，请前往 Web Pulse 查看完整列表。`,
-    );
-    if (Buffer.byteLength(JSON.stringify(card), "utf8") <= BRIEF_MAX_CARD_BYTES) return card;
-  }
-
-  const trimmed = brief.items.slice(0, 1).map((item) => ({
-    ...item,
-    fact: item.fact.slice(0, 120),
-    suggestion: item.suggestion.slice(0, 120),
-  }));
-  return renderBriefCardJson(
-    title,
-    { ...brief, agenda: [] },
-    trimmed,
-    sourceLine,
-    template,
-    brief.items.length > 1
-      ? `另有 ${brief.items.length - 1} 条事项因飞书 30KB 卡片上限已折叠，请前往 Web Pulse 查看完整列表。`
-      : undefined,
-  );
+): FeishuCardV2 {
+  const raw = renderBriefCardJson(title, brief, brief.items, sourceLine, template);
+  return enforceCardByteBudget(raw, undefined, BRIEF_MAX_CARD_BYTES);
 }
 
 async function synthesizeWithPi(prompt: string, model?: string): Promise<string> {
@@ -489,7 +505,7 @@ export interface RunDailyBriefOptions {
   now?: Date;
   collectFn?: (windowHours: number, options?: CollectHighSignalOptions) => Promise<CollectedSignals>;
   synthesizeFn?: (prompt: string, model?: string) => Promise<string>;
-  sendCard?: (card: Record<string, unknown>) => Promise<string>;
+  sendCard?: (card: FeishuCardV2) => Promise<string>;
 }
 
 export async function runDailyBrief(
@@ -584,7 +600,7 @@ export async function runDailyBrief(
         cardKind: "brief",
         identityMode: "bot",
       });
-      new ProactiveCardStore(store.database).register(messageId, card);
+      new ProactiveCardStore(store.database).register(messageId, card as unknown as Record<string, unknown>);
     }
     const allowLegacy = cfg.stateDir === defaultProactiveStateDir();
     const state = loadPulseNotifyState(store, allowLegacy);
@@ -608,7 +624,7 @@ export interface RunWatchOptions {
   now?: Date;
   skipInvestScan?: boolean;
   collectFn?: (windowHours: number, options?: CollectHighSignalOptions) => Promise<CollectedSignals>;
-  sendCard?: (card: Record<string, unknown>) => Promise<string>;
+  sendCard?: (card: FeishuCardV2) => Promise<string>;
 }
 
 export async function runWatch(
@@ -698,7 +714,7 @@ export async function runWatch(
         cardKind: "watch",
         identityMode: "bot",
       });
-      new ProactiveCardStore(store.database).register(messageId, card);
+      new ProactiveCardStore(store.database).register(messageId, card as unknown as Record<string, unknown>);
     }
     const nowIso = now.toISOString();
     for (const it of freshUrgent) state.notifiedIds[it.id] = nowIso;
