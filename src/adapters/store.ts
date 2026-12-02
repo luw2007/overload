@@ -32,7 +32,7 @@ export interface OutboundLedgerEntry {
 
 export function ensureAdapterSchema(db: Database): void {
  if (
-  isSchemaEnsured(db, "adapter") &&
+  isSchemaEnsured(db, "adapter_cardkit_v2") &&
   db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_outbound_ledger'").get()
  ) {
   return;
@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS approval_channel_bindings(consumer_owner TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS runtime_ownership(session_id TEXT PRIMARY KEY,owner_token TEXT NOT NULL,expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS channel_runtime_events(event_id TEXT NOT NULL,session_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(session_id,event_id));
 CREATE TABLE IF NOT EXISTS runtime_decisions(item_id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,turn_id TEXT NOT NULL,request_id TEXT NOT NULL,receipt_id TEXT,dispatch_state TEXT NOT NULL DEFAULT 'pending');
-CREATE TABLE IF NOT EXISTS channel_card_bindings(item_id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,message_id TEXT,last_revision INTEGER NOT NULL DEFAULT 0,last_state TEXT,material_fingerprint TEXT);
+CREATE TABLE IF NOT EXISTS channel_card_bindings(item_id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,message_id TEXT,card_id TEXT,card_sequence INTEGER NOT NULL DEFAULT 0,last_revision INTEGER NOT NULL DEFAULT 0,last_state TEXT,material_fingerprint TEXT);
 CREATE TABLE IF NOT EXISTS channel_outbound_ledger(
  message_id TEXT PRIMARY KEY,
  chat_id TEXT NOT NULL,
@@ -66,6 +66,10 @@ CREATE TABLE IF NOT EXISTS channel_progress(
  conversation_id TEXT NOT NULL,
  channel_instance_id TEXT NOT NULL,
  message_id TEXT,
+ card_id TEXT,
+ card_sequence INTEGER NOT NULL DEFAULT 0,
+ streamed_output_len INTEGER NOT NULL DEFAULT 0,
+ sent_title TEXT,
  create_state TEXT NOT NULL DEFAULT 'none' CHECK (create_state IN ('none','sending','sent','unknown','failed')),
  create_uuid TEXT NOT NULL,
  view_state TEXT NOT NULL DEFAULT 'queued',
@@ -120,10 +124,28 @@ CREATE INDEX IF NOT EXISTS conversations_created_at_id ON conversations(created_
   db.exec("ALTER TABLE conversations ADD COLUMN coordinator_work_id TEXT");
  if (!conversationColumns.has("cwd"))
   db.exec("ALTER TABLE conversations ADD COLUMN cwd TEXT");
- const cardColumns = db.query("PRAGMA table_info(channel_card_bindings)").all() as { name: string }[];
- if (!cardColumns.some(column => column.name === "material_fingerprint"))
+ const cardColumns = new Set(
+  (db.query("PRAGMA table_info(channel_card_bindings)").all() as { name: string }[]).map((column) => column.name),
+ );
+ if (!cardColumns.has("material_fingerprint"))
   db.exec("ALTER TABLE channel_card_bindings ADD COLUMN material_fingerprint TEXT");
+ if (!cardColumns.has("card_id"))
+  db.exec("ALTER TABLE channel_card_bindings ADD COLUMN card_id TEXT");
+ if (!cardColumns.has("card_sequence"))
+  db.exec("ALTER TABLE channel_card_bindings ADD COLUMN card_sequence INTEGER NOT NULL DEFAULT 0");
+ const progressColumns = new Set(
+  (db.query("PRAGMA table_info(channel_progress)").all() as { name: string }[]).map((column) => column.name),
+ );
+ if (!progressColumns.has("card_id"))
+  db.exec("ALTER TABLE channel_progress ADD COLUMN card_id TEXT");
+ if (!progressColumns.has("card_sequence"))
+  db.exec("ALTER TABLE channel_progress ADD COLUMN card_sequence INTEGER NOT NULL DEFAULT 0");
+ if (!progressColumns.has("streamed_output_len"))
+  db.exec("ALTER TABLE channel_progress ADD COLUMN streamed_output_len INTEGER NOT NULL DEFAULT 0");
+ if (!progressColumns.has("sent_title"))
+  db.exec("ALTER TABLE channel_progress ADD COLUMN sent_title TEXT");
  markSchemaEnsured(db, "adapter");
+ markSchemaEnsured(db, "adapter_cardkit_v2");
 }
 
 export function recordOutboundMessage(db: Database, entry: OutboundLedgerEntry): void {

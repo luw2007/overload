@@ -100,6 +100,8 @@ export class AdapterService {
  private progressCalls: number[] = [];
  // Per-turn last send, for the 1s / 5s gaps. Lost on restart, which only makes the next send a transition.
  private progressLast = new Map<string, { at: number; state: string }>();
+ private progressFlushTimer: ReturnType<typeof setTimeout> | null = null;
+ private progressFlushDueAt = Infinity;
  constructor(
   readonly db: Database,
   readonly config: AdapterServiceConfig,
@@ -171,6 +173,11 @@ export class AdapterService {
  }
  async stop(): Promise<void> {
   this.stopping = true;
+  if (this.progressFlushTimer) {
+   clearTimeout(this.progressFlushTimer);
+   this.progressFlushTimer = null;
+  }
+  this.progressFlushDueAt = Infinity;
   for (const channel of this.config.channels) await channel.stop();
   for (const handle of this.handles.values()) await handle.close();
   this.handles.clear();
@@ -329,6 +336,15 @@ export class AdapterService {
       this.projectCards();
       return this.flush();
      }).catch(() => {}));
+    } else {
+     queueMicrotask(() => {
+      if (!this.stopping) {
+       reconcileExtensionGateClosures(this.db, this.clock());
+       this.projectGateTargets();
+       this.projectCards();
+       void this.flush();
+      }
+     });
     }
     // The projected card itself is updated in place with the decision state; no separate receipt message.
     this.db.run("INSERT INTO channel_inbound VALUES(?,?,?,?)", [
@@ -709,6 +725,19 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
      .get(event.sessionId, Date.now()) as { owner_token: string } | null;
     if (lease?.owner_token !== this.token) return;
     this.recordRuntimeEvent(conversationId, event);
+    if (
+      event.kind === "output" ||
+      event.kind === "completed" ||
+      event.kind === "failed" ||
+      event.kind === "unknown"
+    ) {
+      queueMicrotask(() => {
+        if (!this.stopping) {
+          this.projectProgressViews();
+          void this.flushProgress();
+        }
+      });
+    }
     if (event.kind === "blocked") {
      this.projectCards();
      await this.flush();
@@ -737,8 +766,17 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
   if (this.handles.get(conversationId)?.reference.sessionId === sessionId) this.handles.delete(conversationId);
   this.db.run("DELETE FROM runtime_ownership WHERE session_id=? AND owner_token=?", [sessionId, this.token]);
  }
+ private streamingProgressChannel = (instanceId: string): boolean =>
+  Boolean(this.config.channels.find((c) => c.instanceId === instanceId)?.capabilities.streamingProgress);
  recordRuntimeEvent(conversationId: string, event: RuntimeEvent): void {
-  recordRuntimeEventOp(this.db, this.config.silentTurn, () => this.clock(), conversationId, event);
+  recordRuntimeEventOp(
+   this.db,
+   this.config.silentTurn,
+   () => this.clock(),
+   conversationId,
+   event,
+   this.streamingProgressChannel,
+  );
  }
  private finalizeLostRuntime(
   conversationId: string,
@@ -746,7 +784,16 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
   reason: string,
   fromStart = false,
  ): void {
-  finalizeLostRuntimeOp(this.db, this.handles, this.token, conversationId, expectedSessionId, reason, fromStart);
+  finalizeLostRuntimeOp(
+   this.db,
+   this.handles,
+   this.token,
+   conversationId,
+   expectedSessionId,
+   reason,
+   fromStart,
+   this.streamingProgressChannel,
+  );
  }
  private syncReactions(): Promise<void> {
   if (this.reactionSync) return this.reactionSync;
@@ -829,6 +876,22 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
  projectProgressViews(): void {
   projectProgressViewsOp(this.db, () => this.clock());
  }
+ private scheduleProgressFlush(delayMs: number): void {
+  if (this.stopping) return;
+  const dueAt = Date.now() + delayMs;
+  if (this.progressFlushTimer && this.progressFlushDueAt <= dueAt) return;
+  if (this.progressFlushTimer) clearTimeout(this.progressFlushTimer);
+  this.progressFlushDueAt = dueAt;
+  this.progressFlushTimer = setTimeout(() => {
+   this.progressFlushTimer = null;
+   this.progressFlushDueAt = Infinity;
+   if (!this.stopping) {
+    this.projectProgressViews();
+    void this.flushProgress();
+   }
+  }, delayMs);
+  this.progressFlushTimer.unref?.();
+ }
  async flushProgress(): Promise<void> {
   if (this.progressSending || this.stopping) return;
   this.progressSending = true;
@@ -841,6 +904,12 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
     progressCalls: this.progressCalls,
     progressLast: this.progressLast,
     isStopping: () => this.stopping,
+    scheduleFlush: (ms) => this.scheduleProgressFlush(ms),
+    onOverflowEnqueued: () => {
+     queueMicrotask(() => {
+      if (!this.stopping) void this.flush();
+     });
+    },
    });
   } finally {
    this.progressSending = false;

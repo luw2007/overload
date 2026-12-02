@@ -28,6 +28,10 @@ export type ProgressRow = {
  conversation_id: string;
  channel_instance_id: string;
  message_id: string | null;
+ card_id: string | null;
+ card_sequence: number;
+ streamed_output_len: number;
+ sent_title: string | null;
  create_state: "none" | "sending" | "sent" | "unknown" | "failed";
  create_uuid: string;
  view_state: ProgressViewState;
@@ -163,8 +167,9 @@ export function progressCreateAllowed(
  turn: Pick<ProgressTurn, "state" | "created_at">,
  now: number,
  silent: boolean,
+ hasOutput = false,
 ): boolean {
- return !silent && !TERMINAL_TURNS.has(turn.state) && now - turn.created_at >= CREATE_DELAY_MS;
+ return !silent && !TERMINAL_TURNS.has(turn.state) && (hasOutput || now - turn.created_at >= CREATE_DELAY_MS);
 }
 
 const getRow = (db: Database, turnId: string) =>
@@ -189,6 +194,25 @@ export function ensureProgressRow(db: Database, turnId: string, now: number): Pr
 }
 
 // Caller dedupes on event id (recordRuntimeEvent inserts into channel_runtime_events first).
+export function recordProgressOutput(db: Database, turnId: string, now: number): boolean {
+ return db
+  .transaction(() => {
+   const turn = db.query("SELECT state FROM conversation_turns WHERE id=?").get(turnId) as {
+    state: string;
+   } | null;
+   if (!turn || TERMINAL_TURNS.has(turn.state)) return false;
+   const row = ensureProgressRow(db, turnId, now);
+   if (!row || TERMINAL_VIEWS.has(row.view_state)) return false;
+   return (
+    db.run(
+     "UPDATE channel_progress SET last_activity_at=MAX(COALESCE(last_activity_at,0),?),updated_at=? WHERE turn_id=?",
+     [now, now, turnId],
+    ).changes > 0
+   );
+  })
+  .immediate();
+}
+
 export function recordProgressActivity(db: Database, event: RuntimeEvent, now: number): boolean {
  if (event.kind !== "tool_started" && event.kind !== "tool_finished") return false;
  if (!event.turnId) return false;
@@ -278,14 +302,14 @@ export function listDueProgress(
 ): ProgressRow[] {
  const rows = db
   .query(
-   "SELECT p.*,t.state turn_state,t.created_at turn_created_at FROM channel_progress p JOIN conversation_turns t ON t.id=p.turn_id WHERE p.degraded=0 AND p.desired_version>p.sent_version AND p.next_at<=? AND p.create_state IN ('none','sent') ORDER BY p.next_at,p.turn_id",
+   "SELECT p.*,t.state turn_state,t.created_at turn_created_at,LENGTH(COALESCE(t.output,'')) output_len FROM channel_progress p JOIN conversation_turns t ON t.id=p.turn_id WHERE p.degraded=0 AND p.next_at<=? AND p.create_state IN ('none','sent') AND (p.desired_version>p.sent_version OR (p.create_state='sent' AND LENGTH(COALESCE(t.output,''))>p.streamed_output_len)) ORDER BY p.next_at,p.turn_id",
   )
-  .all(now) as (ProgressRow & { turn_state: string; turn_created_at: number })[];
+  .all(now) as (ProgressRow & { turn_state: string; turn_created_at: number; output_len: number })[];
  const due: ProgressRow[] = [];
- for (const { turn_state, turn_created_at, ...row } of rows) {
+ for (const { turn_state, turn_created_at, output_len, ...row } of rows) {
   if (
    row.create_state === "none" &&
-   !progressCreateAllowed({ state: turn_state, created_at: turn_created_at }, now, silentTurn(row.turn_id))
+   !progressCreateAllowed({ state: turn_state, created_at: turn_created_at }, now, silentTurn(row.turn_id), output_len > 0)
   )
    continue;
   due.push(row);
@@ -312,11 +336,23 @@ export function markProgressCreated(
  messageId: string,
  version: number,
  now: number,
+ meta?: { cardId?: string; cardSequence?: number; streamedOutputLen?: number; sentTitle?: string },
 ): boolean {
  return (
   db.run(
-   "UPDATE channel_progress SET create_state='sent',message_id=?,sent_version=?,attempts=0,next_at=0,reason=NULL,updated_at=? WHERE turn_id=? AND create_state='sending' AND sent_version<? AND desired_version>=?",
-   [messageId, version, now, turnId, version, version],
+   "UPDATE channel_progress SET create_state='sent',message_id=?,card_id=?,card_sequence=?,streamed_output_len=?,sent_title=?,sent_version=?,attempts=0,next_at=0,reason=NULL,updated_at=? WHERE turn_id=? AND create_state='sending' AND sent_version<? AND desired_version>=?",
+   [
+    messageId,
+    meta?.cardId ?? null,
+    meta?.cardSequence ?? 0,
+    meta?.streamedOutputLen ?? 0,
+    meta?.sentTitle ?? null,
+    version,
+    now,
+    turnId,
+    version,
+    version,
+   ],
   ).changes > 0
  );
 }
@@ -334,16 +370,51 @@ export function markProgressCreateFailed(
   ).changes > 0
  );
 }
+export function allocateProgressCardSequence(db: Database, turnId: string, step = 1): number {
+ const row = db
+  .query("UPDATE channel_progress SET card_sequence = card_sequence + ? WHERE turn_id = ? RETURNING card_sequence")
+  .get(step, turnId) as { card_sequence: number } | null;
+ if (!row) throw new Error("progress_row_not_found");
+ return row.card_sequence;
+}
 export function markProgressPatched(
  db: Database,
  turnId: string,
  version: number,
  now: number,
+ meta?: { cardSequence?: number; streamedOutputLen?: number; sentTitle?: string; streamOnly?: boolean },
 ): boolean {
+ if (meta?.streamOnly) {
+  return (
+   db.run(
+    "UPDATE channel_progress SET card_sequence=MAX(card_sequence,COALESCE(?,card_sequence)),streamed_output_len=COALESCE(?,streamed_output_len),sent_title=COALESCE(?,sent_title),last_patch_at=?,attempts=0,next_at=0,reason=NULL,updated_at=? WHERE turn_id=? AND create_state='sent' AND degraded=0 AND sent_version<=? AND desired_version>=?",
+    [
+     meta.cardSequence ?? null,
+     meta.streamedOutputLen ?? null,
+     meta.sentTitle ?? null,
+     now,
+     now,
+     turnId,
+     version,
+     version,
+    ],
+   ).changes > 0
+  );
+ }
  return (
   db.run(
-   "UPDATE channel_progress SET sent_version=?,last_patch_at=?,patch_count=patch_count+1,attempts=0,next_at=0,reason=NULL,updated_at=? WHERE turn_id=? AND create_state='sent' AND degraded=0 AND sent_version<? AND desired_version>=?",
-   [version, now, now, turnId, version, version],
+   "UPDATE channel_progress SET sent_version=?,card_sequence=MAX(card_sequence,COALESCE(?,card_sequence)),streamed_output_len=COALESCE(?,streamed_output_len),sent_title=COALESCE(?,sent_title),last_patch_at=?,patch_count=patch_count+1,attempts=0,next_at=0,reason=NULL,updated_at=? WHERE turn_id=? AND create_state='sent' AND degraded=0 AND sent_version<=? AND desired_version>=?",
+   [
+    version,
+    meta?.cardSequence ?? null,
+    meta?.streamedOutputLen ?? null,
+    meta?.sentTitle ?? null,
+    now,
+    now,
+    turnId,
+    version,
+    version,
+   ],
   ).changes > 0
  );
 }

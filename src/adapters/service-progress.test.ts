@@ -4,7 +4,10 @@ import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { closeTarget, consumeDecisionResult, openMailbox, registerTarget, writeHumanAnswer } from "../decision-bot/mailbox";
+import { CARDKIT_MAX_CONTENT_CHARS } from "./feishu-cardkit";
 import { AdapterService } from "./service";
+import { flushProgressOp } from "./service-progress";
+import { recordRuntimeEventOp } from "./service-runtime";
 import { getProgress } from "./progress";
 import type {
  AgentRuntime,
@@ -20,17 +23,18 @@ const T0 = 1_700_000_000_000;
 const ADDRESS = { instanceId: "fake", tenantId: "t", chatId: "oc_1", rootMessageId: "om_root" };
 
 // A fake channel that records every progress call and lets a test script the next receipts.
-function harness(opts: { silent?: (id: string) => boolean } = {}) {
+function harness(opts: { silent?: (id: string) => boolean; streamingProgress?: boolean } = {}) {
  const db = openMailbox(join(mkdtempSync(join(tmpdir(), "progress-")), "control.db"));
  let clock = T0;
  const creates: ProgressMessage[] = [];
  const patches: { messageId: string; message: ProgressMessage; at: number }[] = [];
  const sent: ChannelMessage[] = [];
  const script = { create: [] as DeliveryReceipt[], patch: [] as DeliveryReceipt[] };
+ let seq = 0;
  const channel: ChannelAdapter = {
   kind: "fake",
   instanceId: "fake",
-  capabilities: { update: true, actions: true },
+  capabilities: { update: true, actions: true, ...(opts.streamingProgress ? { streamingProgress: true } : {}) },
   async start() {},
   async stop() {},
   async send(m) {
@@ -39,11 +43,11 @@ function harness(opts: { silent?: (id: string) => boolean } = {}) {
   },
   async createProgress(m) {
    creates.push(m);
-   return script.create.shift() ?? { state: "sent", messageId: "card-" + creates.length };
+   return script.create.shift() ?? { state: "sent", messageId: "card-" + creates.length, ...(opts.streamingProgress ? { cardId: "cid-1", cardSequence: 0 } : {}) };
   },
   async updateProgress(messageId, m) {
    patches.push({ messageId, message: m, at: clock });
-   return script.patch.shift() ?? { state: "sent", messageId };
+   return script.patch.shift() ?? { state: "sent", messageId, ...(opts.streamingProgress ? { cardId: m.cardId, cardSequence: ++seq } : {}) };
   },
  };
  const handle = (sessionId: string): SessionHandle => ({
@@ -76,8 +80,10 @@ function harness(opts: { silent?: (id: string) => boolean } = {}) {
   service.recordRuntimeEvent("c-" + id, { eventId: "e" + ++n, sessionId: "s-" + id, turnId: id, kind, toolName: name } as RuntimeEvent);
  const finish = (id: string, kind: "completed" | "failed" = "completed") =>
   service.recordRuntimeEvent("c-" + id, { eventId: "e" + ++n, sessionId: "s-" + id, turnId: id, kind, text: "done" } as RuntimeEvent);
+ const output = (id: string, text: string) =>
+  service.recordRuntimeEvent("c-" + id, { eventId: "e" + ++n, sessionId: "s-" + id, turnId: id, kind: "output", text } as RuntimeEvent);
  return {
-  db, creates, patches, sent, script, turn, tool, finish,
+  db, channel, creates, patches, sent, script, turn, tool, finish, output,
   get service() { return service; },
   restart: () => { service = make(); },
   at: (ms: number) => { clock = T0 + ms; },
@@ -476,4 +482,114 @@ test("restart: completed turn whose last PATCH never went out gets its terminal 
  await h.tick();
  expect(h.creates).toHaveLength(1);
  expect(h.patches.at(-1)!.message.title).toBe("已完成");
+});
+
+test("streamingProgress: first output creates card before 10s, streams deltas at 500ms, and terminal closes without duplicate result", async () => {
+ const h = harness({ streamingProgress: true });
+ h.turn("t1");
+ h.output("t1", "Hello ");
+ h.at(200);
+ await h.tick();
+ expect(h.creates).toHaveLength(1);
+ expect(h.creates[0].outputText).toBe("Hello ");
+ expect(h.row("t1")).toMatchObject({ card_id: "cid-1", card_sequence: 0, streamed_output_len: 6 });
+
+ h.output("t1", "world");
+ h.at(400);
+ await h.tick();
+ expect(h.patches).toHaveLength(0);
+
+ h.at(700);
+ await h.tick();
+ expect(h.patches).toHaveLength(1);
+ expect(h.patches[0].message).toMatchObject({ outputText: "Hello world", cardId: "cid-1", cardSequence: 0 });
+ expect(h.row("t1")).toMatchObject({ card_sequence: 1, streamed_output_len: 11 });
+
+ h.finish("t1");
+ h.at(2_000);
+ await h.tick();
+ expect(h.patches).toHaveLength(2);
+ expect(h.patches[1].message).toMatchObject({ terminal: true, outputText: "done", cardId: "cid-1", cardSequence: 1 });
+ expect(h.sent).toHaveLength(0);
+});
+
+test("streamingProgress: terminal update degradation enqueues fallback result delivery", async () => {
+ const h = harness({ streamingProgress: true });
+ h.turn("t1");
+ h.output("t1", "partial");
+ h.at(200);
+ await h.tick();
+ expect(h.creates).toHaveLength(1);
+
+ h.finish("t1");
+ h.script.patch.push({ state: "failed", reason: "message_not_found" });
+ h.at(2_000);
+ await h.tick();
+ expect(h.row("t1").degraded).toBe(1);
+ await h.service.flush();
+ expect(h.sent.map((m) => m.text)).toEqual(["done"]);
+});
+
+test("streamingProgress: trailing scheduleFlush fires for throttled delta and gateBlocked preserves streamed output", async () => {
+ const h = harness({ streamingProgress: true });
+ h.turn("t1");
+ h.output("t1", "streamed part ");
+ h.at(200);
+ await h.tick();
+ expect(h.creates).toHaveLength(1);
+
+ h.output("t1", "tail");
+ h.at(350);
+ const scheduled: number[] = [];
+ await flushProgressOp({
+  db: h.db,
+  channels: [h.channel],
+  clock: () => 350,
+  progressCalls: [],
+  progressLast: new Map([["t1", { at: 200, state: "running" }]]),
+  isStopping: () => false,
+  scheduleFlush: (ms) => scheduled.push(ms),
+ });
+ expect(scheduled).toEqual([350]);
+
+ h.db.run("UPDATE conversation_turns SET state='blocked' WHERE id='t1'");
+ recordRuntimeEventOp(
+  h.db,
+  undefined,
+  () => 500,
+  "c-t1",
+  { eventId: "ev-gate-done", sessionId: "s-t1", turnId: "t1", kind: "completed" },
+  () => true,
+ );
+ const row = h.db.query("SELECT output FROM conversation_turns WHERE id='t1'").get() as { output: string };
+ expect(row.output).toBe("streamed part tail");
+});
+
+test("streamingProgress: terminal output >28k chars caps primary card and enqueues idempotent overflow deliveries", async () => {
+ const h = harness({ streamingProgress: true });
+ h.turn("t1");
+ const longText = Array.from({ length: 800 }, (_, i) => `line ${i} ` + "x".repeat(40)).join("\n");
+ expect(longText.length).toBeGreaterThan(CARDKIT_MAX_CONTENT_CHARS);
+ h.output("t1", longText);
+ h.at(200);
+ await h.tick();
+
+ h.service.recordRuntimeEvent("c-t1", {
+  eventId: "ev-long-done",
+  sessionId: "s-t1",
+  turnId: "t1",
+  kind: "completed",
+ });
+ h.at(2_000);
+ await h.tick();
+ expect(h.patches).toHaveLength(1);
+ expect(h.patches[0].message.outputText!.length).toBeLessThanOrEqual(CARDKIT_MAX_CONTENT_CHARS);
+ expect(h.patches[0].message.outputText).toContain("剩余内容已续发在下方");
+
+ await h.service.flush();
+ expect(h.sent.length).toBeGreaterThanOrEqual(1);
+ const overflowRows = h.db
+  .query("SELECT business_key FROM channel_deliveries WHERE business_key LIKE 'overflow:t1:%'")
+  .all() as { business_key: string }[];
+ expect(overflowRows.length).toBe(h.sent.length);
 });

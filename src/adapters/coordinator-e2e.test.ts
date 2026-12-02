@@ -8,7 +8,7 @@
  *   - Attention card lifecycle: open → resolved, evidence fields
  *
  * What is NOT tested (smoke gaps for live integration):
- *   - GAP-SDK: Real Feishu SDK inbound (createLarkChannel, websocket, webhook verify)
+ *   - GAP-SDK: Real Feishu SDK inbound (Client/WSClient/EventDispatcher, websocket, webhook verify)
  *   - GAP-PI-WORKER: Two real pi runtime sessions (CoordinatorWorkers.start with live AgentRuntime)
  *   - GAP-USER-CALLBACK: Real user card-button click → Feishu cardAction webhook → ChannelEvent
  *   - GAP-CARD-UPDATE: Original card message_id update via FeishuChannel.send/updateCard

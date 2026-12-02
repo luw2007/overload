@@ -1,10 +1,13 @@
 import { Database } from "bun:sqlite";
+import { cardCallbackButton, extractButtonCallbackValue } from "../adapters/feishu-cardkit";
 
 export const PROACTIVE_CARD_SCHEMA = `
   CREATE TABLE IF NOT EXISTS proactive_brief_cards(
     message_id TEXT PRIMARY KEY,
     document TEXT NOT NULL,
-    selections TEXT NOT NULL DEFAULT '{}'
+    selections TEXT NOT NULL DEFAULT '{}',
+    card_id TEXT,
+    card_sequence INTEGER NOT NULL DEFAULT 0
   );
 `;
 
@@ -32,7 +35,7 @@ function buttons(row: Record<string, unknown>): Record<string, unknown>[] {
   return row.columns.filter(record).flatMap(column => Array.isArray(column.elements) ? column.elements.filter(record).filter(element => element.tag === "button") : []);
 }
 function rowKey(row: Record<string, unknown>, index: number): string {
-  const value = buttons(row).map(button => button.value).find(value => record(value) && typeof value.cardItemId === "string");
+  const value = buttons(row).map(extractButtonCallbackValue).find(value => record(value) && typeof value.cardItemId === "string");
   return record(value) ? String(value.cardItemId) : `legacy-row:${index}`;
 }
 function sameAction(a: ActionValue, b: ActionValue): boolean {
@@ -45,13 +48,52 @@ function escapeMarkdown(text: string): string {
 
 /** Durable per-item selection. A disabled UI is backed by an atomic first-choice-wins fence. */
 export class ProactiveCardStore {
-  constructor(private readonly db: Database) {}
+  constructor(private readonly db: Database) {
+    const exists = this.db
+      .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proactive_brief_cards'")
+      .get();
+    if (exists) {
+      const cols = new Set(
+        (this.db.query("PRAGMA table_info(proactive_brief_cards)").all() as { name: string }[]).map((c) => c.name),
+      );
+      if (!cols.has("card_id")) this.db.exec("ALTER TABLE proactive_brief_cards ADD COLUMN card_id TEXT");
+      if (!cols.has("card_sequence")) this.db.exec("ALTER TABLE proactive_brief_cards ADD COLUMN card_sequence INTEGER NOT NULL DEFAULT 0");
+    }
+  }
   private atomic<T>(work: () => T): T {
     return this.db.inTransaction ? work() : this.db.transaction(work).immediate();
   }
-  register(messageId: string, document: Card): void {
+  register(messageId: string, document: Card, cardId?: string): void {
     elements(document);
-    this.db.query("INSERT OR IGNORE INTO proactive_brief_cards(message_id,document) VALUES(?,?)").run(messageId, JSON.stringify(document));
+    this.atomic(() => {
+      this.db
+        .query("INSERT OR IGNORE INTO proactive_brief_cards(message_id,document,card_id) VALUES(?,?,?)")
+        .run(messageId, JSON.stringify(document), cardId ?? null);
+      if (cardId) {
+        this.db
+          .query("UPDATE proactive_brief_cards SET card_id=? WHERE message_id=? AND card_id IS NULL")
+          .run(cardId, messageId);
+      }
+    });
+  }
+  getCardMeta(messageId: string): { cardId: string | null; cardSequence: number } | undefined {
+    const row = this.db
+      .query<{ card_id: string | null; card_sequence: number }, [string]>(
+        "SELECT card_id, card_sequence FROM proactive_brief_cards WHERE message_id=?",
+      )
+      .get(messageId);
+    return row ? { cardId: row.card_id, cardSequence: row.card_sequence } : undefined;
+  }
+  advanceCardSequence(messageId: string, step = 1): number {
+    return this.atomic(() => {
+      const row = this.db
+        .query<{ card_sequence: number }, [number, string]>(
+          "UPDATE proactive_brief_cards SET card_sequence = card_sequence + ? WHERE message_id=? RETURNING card_sequence",
+        )
+        .get(step, messageId);
+      if (!row) throw new Error("Original card document is unavailable");
+      return row.card_sequence;
+    });
   }
   private load(messageId: string): CardState | undefined {
     const row = this.db.query<CardRow, [string]>("SELECT document,selections FROM proactive_brief_cards WHERE message_id=?").get(messageId);
@@ -76,12 +118,15 @@ export class ProactiveCardStore {
         }
         return { fresh: true, key: requested.cardItemId, action: requested, phase: "selected" };
       }
-      const matches = elements(state.document).flatMap((row, index) => buttons(row).filter(button => record(button.value) && sameAction(button.value, requested)).map(button => ({ key: rowKey(row, index), button })));
+      const matches = elements(state.document).flatMap((row, index) => buttons(row).filter(button => {
+        const val = extractButtonCallbackValue(button);
+        return val !== undefined && sameAction(val, requested);
+      }).map(button => ({ key: rowKey(row, index), button })));
       if (matches.length !== 1) throw new Error("Card option does not match its original message");
       const { key, button } = matches[0]!;
       const previous = state.selections[key];
       if (previous) return { fresh: false, key, action: previous.action, phase: previous.state };
-      const action = button.value as ActionValue;
+      const action = extractButtonCallbackValue(button)!;
       const label = record(button.text) ? String(button.text.content ?? "该操作") : "该操作";
       state.selections[key] = { action, label, state: "selected" };
       this.db.query("UPDATE proactive_brief_cards SET selections=? WHERE message_id=?").run(JSON.stringify(state.selections), messageId);
@@ -120,7 +165,8 @@ export class ProactiveCardStore {
       const selection = state.selections[rowKey(row, index)];
       if (!selection || row.tag !== "column_set") continue;
       for (const button of buttons(row)) {
-        const selected = record(button.value) && sameAction(button.value, selection.action);
+        const val = extractButtonCallbackValue(button);
+        const selected = val !== undefined && sameAction(val, selection.action);
         button.type = selected ? "primary" : "default";
         button.disabled = true;
         if (selected) {
@@ -130,6 +176,7 @@ export class ProactiveCardStore {
           const column = Array.isArray(row.columns) ? row.columns.filter(record).find(column => Array.isArray(column.elements) && column.elements.includes(button)) : undefined;
           if (column && Array.isArray(column.elements)) column.elements.unshift({ tag: "markdown", content: "**<font color='blue'>✓ 已选中</font>**" });
         }
+        delete button.behaviors;
         delete button.value;
         delete button.confirm;
       }
@@ -146,18 +193,17 @@ export class ProactiveCardStore {
               tag: "column",
               width: "auto",
               elements: [
-                {
-                  tag: "button",
+                cardCallbackButton({
+                  label: "撤销此规则",
                   type: "default",
                   size: "small",
-                  text: { tag: "plain_text", content: "撤销此规则" },
                   value: {
                     kind: "proactive_action",
                     actionType: "revoke_triage_rule",
                     cardItemId: key,
                     ruleId: selection.ruleId,
                   },
-                },
+                }),
               ],
             },
           ],

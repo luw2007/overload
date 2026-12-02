@@ -2,9 +2,17 @@ import { Database } from "bun:sqlite";
 import { createWork, getAttention, getWork, upsertAttention } from "../control/store";
 import { observeAndProjectReceiptEffect, registerTarget } from "../decision-bot/mailbox";
 import { dropSessionSecret, endGrantsForSession } from "../decision-bot/permission-grants";
-import { recordProgressActivity } from "./progress";
+import { recordProgressActivity, recordProgressOutput } from "./progress";
 import { enqueueDelivery, type Conversation, type StoredTurn } from "./store";
 import type { ChannelAddress, RuntimeEvent, SessionHandle, SessionReference } from "./types";
+
+function hasHealthyStreamingCard(db: Database, turnId: string): boolean {
+  return Boolean(
+    db
+      .query("SELECT 1 FROM channel_progress WHERE turn_id=? AND create_state='sent' AND degraded=0")
+      .get(turnId),
+  );
+}
 
 export function recordRuntimeEventOp(
   db: Database,
@@ -12,6 +20,7 @@ export function recordRuntimeEventOp(
   clock: () => number,
   conversationId: string,
   event: RuntimeEvent,
+  streamingProgressChannel?: (instanceId: string) => boolean,
 ): void {
   db
     .transaction(() => {
@@ -132,6 +141,10 @@ export function recordRuntimeEventOp(
           "UPDATE conversation_turns SET output=COALESCE(output,'')||? WHERE id=?",
           [event.text ?? "", turn.id],
         );
+        const address = JSON.parse(c.address) as ChannelAddress;
+        if (streamingProgressChannel?.(address.instanceId)) {
+          recordProgressOutput(db, turn.id, clock());
+        }
         return;
       }
       if (["completed", "failed", "unknown", "blocked"].includes(event.kind)) {
@@ -140,34 +153,53 @@ export function recordRuntimeEventOp(
           turn.state === "cancelling" || event.kind === "blocked"
             ? "unknown"
             : event.kind;
+        const eventText = typeof event.text === "string" && event.text.trim().length > 0 ? event.text : undefined;
+        const existingOutput = typeof turn.output === "string" && turn.output.length > 0 ? turn.output : undefined;
+        const preserveStreamed =
+          existingOutput !== undefined &&
+          (gateBlocked ||
+            (eventText !== undefined &&
+              state === "completed" &&
+              eventText.length < existingOutput.length &&
+              existingOutput.includes(eventText)));
+        const finalText =
+          turn.state === "cancelling"
+            ? "运行时已返回终态；取消前及后台副作用未确认，现场保持隔离。"
+            : preserveStreamed
+              ? existingOutput!
+              : (eventText ??
+                  existingOutput ??
+                  (state === "completed"
+                    ? "本轮已结束。"
+                    : state === "unknown"
+                      ? "结果未知，保留现场，不自动重跑。"
+                      : (event.reason ?? "执行失败")));
         db.run(
-          "UPDATE conversation_turns SET state=?,reason=?,reaction_state=CASE WHEN received_reaction_id IS NULL THEN reaction_state ELSE 'done_pending' END WHERE id=? AND state NOT IN ('completed','failed')",
+          "UPDATE conversation_turns SET state=?,output=?,reason=?,reaction_state=CASE WHEN received_reaction_id IS NULL THEN reaction_state ELSE 'done_pending' END WHERE id=? AND state NOT IN ('completed','failed')",
           [
             state,
+            finalText,
             turn.state === "cancelling"
               ? "cancelled_effects_unconfirmed"
               : (event.reason ?? null),
             turn.id,
           ],
         );
+        const address = JSON.parse(c.address) as ChannelAddress;
+        const coveredByStream =
+          Boolean(streamingProgressChannel?.(address.instanceId)) &&
+          hasHealthyStreamingCard(db, turn.id);
         if (
           !gateBlocked &&
+          !coveredByStream &&
           (state !== "completed" || !silentTurn?.(turn.id))
         )
           enqueueDelivery(
             db,
             c.id,
             "result:" + turn.id + ":" + state,
-            JSON.parse(c.address) as ChannelAddress,
-            turn.state === "cancelling"
-              ? "运行时已返回终态；取消前及后台副作用未确认，现场保持隔离。"
-              : (event.text ??
-                  turn.output ??
-                  (state === "completed"
-                    ? "本轮已结束。"
-                    : state === "unknown"
-                      ? "结果未知，保留现场，不自动重跑。"
-                      : (event.reason ?? "执行失败"))),
+            address,
+            finalText,
             {
               replyTo: turn.source_message_id ?? undefined,
               importance: "important",
@@ -256,6 +288,7 @@ export function finalizeLostRuntimeOp(
   expectedSessionId: string | null,
   reason: string,
   fromStart = false,
+  streamingProgressChannel?: (instanceId: string) => boolean,
 ): void {
   const now = Date.now();
   db
@@ -296,24 +329,32 @@ export function finalizeLostRuntimeOp(
         .all(conversationId) as StoredTurn[];
       for (const turn of turns) {
         const finalReason = turn.state === "cancelling" ? "cancelled_effects_unconfirmed" : reason;
-        db.run(
-          "UPDATE conversation_turns SET state='unknown',reason=?,reaction_state=CASE WHEN received_reaction_id IS NULL THEN reaction_state ELSE 'done_pending' END WHERE id=? AND state IN ('submitting','running','cancelling')",
-          [finalReason, turn.id],
-        );
-        enqueueDelivery(
-          db,
-          c.id,
-          "result:" + turn.id + ":unknown",
-          JSON.parse(c.address) as ChannelAddress,
+        const finalText =
           turn.state === "cancelling"
             ? "运行时已返回终态；取消前及后台副作用未确认，现场保持隔离。"
-            : "结果未知，保留现场，不自动重跑。",
-          {
-            replyTo: turn.source_message_id ?? undefined,
-            importance: "important",
-            terminal: true,
-          },
+            : "结果未知，保留现场，不自动重跑。";
+        db.run(
+          "UPDATE conversation_turns SET state='unknown',output=?,reason=?,reaction_state=CASE WHEN received_reaction_id IS NULL THEN reaction_state ELSE 'done_pending' END WHERE id=? AND state IN ('submitting','running','cancelling')",
+          [finalText, finalReason, turn.id],
         );
+        const address = JSON.parse(c.address) as ChannelAddress;
+        const coveredByStream =
+          Boolean(streamingProgressChannel?.(address.instanceId)) &&
+          hasHealthyStreamingCard(db, turn.id);
+        if (!coveredByStream) {
+          enqueueDelivery(
+            db,
+            c.id,
+            "result:" + turn.id + ":unknown",
+            address,
+            finalText,
+            {
+              replyTo: turn.source_message_id ?? undefined,
+              importance: "important",
+              terminal: true,
+            },
+          );
+        }
         db.run(
           "UPDATE approval_channel_bindings SET state='closed' WHERE turn_id=? AND state='active'",
           [turn.id],

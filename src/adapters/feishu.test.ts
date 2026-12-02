@@ -1,27 +1,26 @@
 import { expect, test } from "bun:test";
-import { createLarkChannel, LoggerLevel } from "@larksuiteoapi/node-sdk";
+import { LoggerLevel } from "@larksuiteoapi/node-sdk";
+import { extractButtonCallbackValue } from "./feishu-cardkit";
 import type { FeishuChannelConfig } from "./feishu";
 import { classifyFeishuError, FeishuChannel } from "./feishu";
-import { createFeishuTestHarness, raw, type FakeLarkChannel } from "./feishu-test-helpers";
+import { createFeishuTestHarness, raw, type FakeFeishuTransport } from "./feishu-test-helpers";
 import type { ChannelEvent, ChannelMessage } from "./types";
 
 const h = createFeishuTestHarness();
-let fake!: FakeLarkChannel;
-let factoryOptions: Record<string, unknown> = {};
+let fake!: FakeFeishuTransport;
 const config: FeishuChannelConfig = {
   ...h.config,
-  createChannel: (options) => {
-    const ch = h.createChannel(options);
+  createTransport: (options) => {
+    const t = h.createTransport(options);
     fake = h.getFake();
-    factoryOptions = h.getFactoryOptions();
-    return ch;
+    return t;
   },
 };
 function channel() {
   return new FeishuChannel(config);
 }
 
-test("uses the official websocket transport and does not report start before connect", async () => {
+test("uses the transport and does not report started before connect", async () => {
  const instance = channel();
  let release!: () => void;
  fake.connectPromise = new Promise<void>((resolve) => {
@@ -29,11 +28,6 @@ test("uses the official websocket transport and does not report start before con
  });
  const starting = instance.start(async () => {});
  await Promise.resolve();
- expect(factoryOptions.transport).toBe("websocket");
- expect(factoryOptions.policy).toEqual({
-  requireMention: true,
-  dmMode: "open",
- });
  expect(fake.connected).toBe(false);
  release();
  await starting;
@@ -127,22 +121,20 @@ test("replies when a requester invokes an owner-only slash command", async () =>
   createTime: 0,
   raw: raw("command-owner-mismatch"),
  });
- expect(fake.sent).toEqual([
-  {
-   to: "chat",
-   input: { markdown: "仅会话 Owner 可以执行该命令。" },
-   options: { replyTo: "message-1" },
-  },
- ]);
+ expect(fake.sent).toHaveLength(1);
+ expect(fake.sent[0]).toMatchObject({
+  options: { replyTo: "message-1", replyInThread: true },
+ });
+ expect(JSON.stringify(fake.sent[0].input)).toContain("仅会话 Owner 可以执行该命令。");
  await instance.stop();
 });
 
-test("replies when a non-owner submits a card decision", async () => {
+test("returns warning toast when a non-owner submits a card decision", async () => {
  const instance = channel();
  await instance.start(async () => {
   throw new Error("decision_owner_mismatch");
  });
- await fake.emit("cardAction", {
+ const res = await fake.emit("cardAction", {
   messageId: "card-1",
   chatId: "chat",
   operator: { openId: "requester" },
@@ -152,18 +144,13 @@ test("replies when a non-owner submits a card decision", async () => {
   },
   raw: raw("action-owner-mismatch", "tenant"),
  });
- expect(fake.sent).toEqual([
-  {
-   to: "chat",
-   input: { markdown: "仅会话 Owner 可以提交决定。" },
-   options: { replyTo: "card-1" },
-  },
- ]);
+ expect(res).toEqual({ toast: { type: "warning", content: "仅会话 Owner 可以提交决定。" } });
+ expect(fake.sent).toHaveLength(0);
  await instance.stop();
 });
 
 for (const reason of ["stale attention revision", "target_version_mismatch"]) {
- test(`replies once when a card decision is stale (${reason})`, async () => {
+ test(`returns warning toast once when a card decision is stale (${reason})`, async () => {
   const instance = channel();
   let attempts = 0;
   await instance.start(async () => {
@@ -180,20 +167,17 @@ for (const reason of ["stale attention revision", "target_version_mismatch"]) {
    },
    raw: raw("action-stale", "tenant"),
   };
-  await fake.emit("cardAction", action);
+  const res = await fake.emit("cardAction", action);
   expect(attempts).toBe(1);
-  expect(fake.sent).toEqual([{
-   to: "chat",
-   input: { markdown: "该决定已更新或失效，请刷新后查看当前状态。" },
-   options: { replyTo: "card-stale" },
-  }]);
+  expect(res).toEqual({ toast: { type: "warning", content: "该决定已更新或失效，请刷新后查看当前状态。" } });
+  expect(fake.sent).toHaveLength(0);
   await instance.stop();
  });
 }
 
 // Plan §4.5: local mailbox facts win, so the entry that lost the consume race reports current state
 // and never retries the answer.
-test("A09 reports current state once and does not retry when another entry already consumed", async () => {
+test("A09 reports current state via toast once and does not retry when another entry already consumed", async () => {
  const instance = channel();
  let attempts = 0;
  await instance.start(async () => {
@@ -210,13 +194,15 @@ test("A09 reports current state once and does not retry when another entry alrea
   },
   raw: raw("action-consumed", "tenant"),
  };
- await fake.emit("cardAction", action);
+ const res = await fake.emit("cardAction", action);
  expect(attempts).toBe(1);
- expect(fake.sent).toEqual([{
-  to: "chat",
-  input: { markdown: "该决定已在其他入口被记录，本次回答不会重复生效；卡片显示的是当前状态。" },
-  options: { replyTo: "card-consumed" },
- }]);
+ expect(res).toEqual({
+  toast: {
+   type: "info",
+   content: "该决定已在其他入口被记录，本次回答不会重复生效；卡片显示的是当前状态。",
+  },
+ });
+ expect(fake.sent).toHaveLength(0);
  await instance.stop();
 });
 
@@ -287,27 +273,26 @@ test("normalizes card callbacks without unauthenticated tenant bypass", async ()
  await instance.stop();
 });
 
-test("a legacy callback without a material fingerprint receives a refresh response", async () => {
+test("a legacy callback without a material fingerprint receives a refresh toast", async () => {
  const instance = channel();
  const events: ChannelEvent[] = [];
  await instance.start(async event => {
   events.push(event);
   if (event.kind === "decision" && !event.materialFingerprint) throw new Error("stale_decision");
  });
- await fake.emit("cardAction", {
+ const res = await fake.emit("cardAction", {
   messageId: "old-card", chatId: "chat", operator: { openId: "owner" },
   action: { tag: "button", value: { itemId: "old-item", revision: 1, answer: "continue" } },
   raw: raw("old-action", "tenant"),
  });
  expect(events).toHaveLength(1);
  expect(events[0]).not.toHaveProperty("materialFingerprint");
- expect(fake.sent).toEqual([{
-  to: "chat", input: { markdown: "该决定已更新或失效，请刷新后查看当前状态。" }, options: { replyTo: "old-card" },
- }]);
+ expect(res).toEqual({ toast: { type: "warning", content: "该决定已更新或失效，请刷新后查看当前状态。" } });
+ expect(fake.sent).toHaveLength(0);
  await instance.stop();
 });
 
-test("sends threaded text and decision cards without a second client confirmation, and updates existing cards", async () => {
+test("sends threaded reply and decision CardKit 2.0 cards without a second client confirmation, and updates existing cards", async () => {
  const instance = channel();
  await instance.start(async () => {});
  const text: ChannelMessage = {
@@ -324,9 +309,11 @@ test("sends threaded text and decision cards without a second client confirmatio
  expect(await instance.send(text)).toEqual({
   state: "sent",
   messageId: "sent-1",
+  cardId: "card-entity-1",
+  cardSequence: 0,
  });
  expect(fake.sent[0]).toMatchObject({
-  input: { markdown: "hello" },
+  input: { card: { schema: "2.0", body: { elements: [{ tag: "markdown", content: "hello" }] } }, cardId: "card-entity-1" },
   options: { replyTo: "om_33333333333333333333333333333333", replyInThread: true },
  });
  const decision: ChannelMessage = {
@@ -346,29 +333,44 @@ test("sends threaded text and decision cards without a second client confirmatio
  expect(await instance.send(decision)).toEqual({
   state: "sent",
   messageId: "sent-1",
+  cardId: "card-entity-2",
+  cardSequence: 0,
  });
  expect(fake.sent[1].input).toMatchObject({
-  card: { header: { title: { content: "Review" } }, elements: expect.arrayContaining([
-   expect.objectContaining({ tag: "action", actions: expect.arrayContaining([
-    expect.objectContaining({ value: expect.objectContaining({ materialFingerprint: "delivered-material" }) }),
-   ]) }),
-  ]) },
+  card: {
+   schema: "2.0",
+   header: { title: { content: "Review" }, template: "orange" },
+   body: {
+    elements: expect.arrayContaining([
+     expect.objectContaining({
+      tag: "column_set",
+      columns: expect.arrayContaining([
+       expect.objectContaining({
+        elements: expect.arrayContaining([
+         expect.objectContaining({
+          behaviors: [{ type: "callback", value: expect.objectContaining({ materialFingerprint: "delivered-material" }) }],
+         }),
+        ]),
+       }),
+      ]),
+     }),
+    ]),
+   },
+  },
  });
  expect(fake.sent[1].options).toMatchObject({
   replyTo: "om_33333333333333333333333333333333",
  });
-expect(JSON.stringify(fake.sent[1].input)).not.toContain("confirm");
- const update = { ...decision, replaceMessageId: "card-1" };
+ expect(JSON.stringify(fake.sent[1].input)).not.toContain("confirm");
+ const update = { ...decision, replaceMessageId: "card-1", replaceCardId: "card-entity-2", replaceCardSequence: 0 };
  expect(await instance.send(update)).toEqual({
   state: "sent",
   messageId: "card-1",
+  cardId: "card-entity-2",
+  cardSequence: 1,
  });
- expect(fake.updates).toHaveLength(1);
- expect(fake.updates[0].card).toMatchObject({ elements: expect.arrayContaining([
-  expect.objectContaining({ tag: "action", actions: expect.arrayContaining([
-   expect.objectContaining({ value: expect.objectContaining({ materialFingerprint: "delivered-material" }) }),
-  ]) }),
- ]) });
+ expect(fake.cardUpdates).toHaveLength(1);
+ expect(fake.cardUpdates[0]).toMatchObject({ cardId: "card-entity-2", sequence: 1 });
  await instance.stop();
 });
 
@@ -384,19 +386,20 @@ test("a live approval card shows Approve once / Deny and its deadline; terminal 
   decision: { itemId: "gate", revision: 1, materialFingerprint: "fp", title: "Allow write?", owner: "owner", options: ["approve", "deny"], state: "Awaiting decision", expiresAt },
  };
  await instance.send(open);
- const card = fake.sent[0].input.card as { elements: { tag: string; content?: string; actions?: { text: { content: string }; value: { answer: string } }[] }[] };
- const actions = card.elements.find((e) => e.tag === "action")!.actions!;
- expect(actions.map((a) => [a.text.content, a.value.answer])).toEqual([["Approve once", "approve"], ["Deny", "deny"]]);
- const text = card.elements[0].content!;
+ const card = (fake.sent[0].input as any).card as { body: { elements: { tag: string; content?: string; columns?: { elements: Record<string, unknown>[] }[] }[] } };
+ const columnSet = card.body.elements.find((e) => e.tag === "column_set")!;
+ const buttons = columnSet.columns!.flatMap((c) => c.elements);
+ expect(buttons.map((b: any) => [b.text.content, extractButtonCallbackValue(b)!.answer])).toEqual([["Approve once", "approve"], ["Deny", "deny"]]);
+ const text = card.body.elements[0].content!;
  expect(text).toContain("2026-10-09 14:30:00 (UTC+8)");
  expect(text).toContain("「Approve once」 或 「Deny」");
  expect(text.split("\n")).toContain("Owner: owner");
  for (const [state, explanation] of [["Expired", "审批已过期"], ["Denied", "已拒绝"], ["Cancelled", "审批已取消"]] as const) {
-  await instance.send({ ...open, replaceMessageId: "card-1", terminal: true, decision: { ...open.decision!, options: [], state } });
-  const terminal = JSON.stringify(fake.updates.at(-1)!.card);
+  await instance.send({ ...open, replaceMessageId: "card-1", replaceCardId: "card-entity-1", replaceCardSequence: 0, terminal: true, decision: { ...open.decision!, options: [], state } });
+  const terminal = JSON.stringify(fake.cardUpdates.at(-1)!.card);
   expect(terminal).toContain(explanation);
   expect(terminal).toContain("被拦截的操作没有执行");
-  expect(terminal).not.toContain('"tag":"action"');
+  expect(terminal).not.toContain('"tag":"column_set"');
  }
  await instance.stop();
 });
@@ -432,6 +435,8 @@ test("passes a stable delivery uuid and only falls back for important terminal r
  expect(await instance.send(message)).toEqual({
   state: "sent",
   messageId: "sent-1",
+  cardId: "card-entity-1",
+  cardSequence: 0,
  });
  expect(fake.sent[0]).toMatchObject({
   to: "chat",
@@ -447,7 +452,7 @@ test("passes a stable delivery uuid and only falls back for important terminal r
    replaceMessageId: undefined,
    replyTo: "withdrawn",
   }),
- ).toEqual({ state: "sent", messageId: "sent-1" });
+ ).toEqual({ state: "sent", messageId: "sent-1", cardId: "card-entity-2", cardSequence: 0 });
  expect(fake.sent.at(-2)?.options).toMatchObject({ replyTo: "withdrawn" });
  expect(fake.sent.at(-1)?.options).not.toHaveProperty("replyTo");
  expect(
@@ -480,6 +485,8 @@ test("retries a missing reply anchor once with the same delivery uuid", async ()
  expect(await instance.send(message)).toEqual({
   state: "sent",
   messageId: "sent-1",
+  cardId: "card-entity-1",
+  cardSequence: 0,
  });
  expect(fake.sent).toHaveLength(2);
  expect(fake.sent[0].options).toMatchObject({
@@ -512,7 +519,7 @@ test("does not retry a reply send for generic errors", async () => {
 test("classifies official SDK delivery errors without pretending success", async () => {
  const instance = channel();
  await instance.start(async () => {});
- fake.send = async () => {
+ fake.client.im.v1.message.create = async () => {
   throw Object.assign(new Error("rate limited"), { code: "rate_limited" });
  };
  expect(
@@ -522,7 +529,7 @@ test("classifies official SDK delivery errors without pretending success", async
    text: "hello",
   }),
  ).toEqual({ state: "retryable", reason: "rate_limited" });
- fake.send = async () => {
+ fake.client.im.v1.message.create = async () => {
   throw Object.assign(new Error("denied"), { code: "permission_denied" });
  };
  expect(
@@ -532,7 +539,7 @@ test("classifies official SDK delivery errors without pretending success", async
    text: "hello",
   }),
  ).toEqual({ state: "failed", reason: "permission_denied" });
- fake.send = async () => {
+ fake.client.im.v1.message.create = async () => {
   throw Object.assign(new Error("timeout"), { code: "send_timeout" });
  };
  expect(
@@ -642,16 +649,14 @@ function realSdk(respond: (request: RecordedRequest) => unknown) {
   appId: "cli_0123456789abcdef",
   appSecret: "secret",
   instanceId: "feishu-main",
-  // The real SDK factory; only the HTTP transport is replaced, so every SDK layer between our adapter and
+  // The real SDK Client; only the HTTP transport is replaced, so every SDK layer between our adapter and
   // the wire runs as in production.
-  createChannel: (options) =>
-   createLarkChannel({
-    ...options,
-    httpInstance: httpInstance as never,
-    loggerLevel: LoggerLevel.fatal,
-    logger: { error() {}, warn() {}, info() {}, debug() {}, trace() {} },
-    cache: new Map() as never,
-   }) as never,
+  sdkOptions: {
+   httpInstance: httpInstance as never,
+   loggerLevel: LoggerLevel.fatal,
+   logger: { error() {}, warn() {}, info() {}, debug() {}, trace() {} },
+   cache: new Map() as never,
+  },
  });
  return { instance, requests };
 }
@@ -663,29 +668,41 @@ const progress = {
 };
 
 test("§11.2 the progress uuid reaches the raw open-platform request body through the real SDK", async () => {
- const { instance, requests } = realSdk(() => ({ code: 0, data: { message_id: "om_progress0000000000000000000001" } }));
+ let seq = 0;
+ const { instance, requests } = realSdk((request) => {
+  if (request.url?.includes("/cardkit/v1/cards")) return { code: 0, data: { card_id: `card_${++seq}` } };
+  return { code: 0, data: { message_id: "om_progress0000000000000000000001" } };
+ });
  expect(await instance.createProgress(progress)).toEqual({
   state: "sent",
   messageId: "om_progress0000000000000000000001",
+  cardId: "card_1",
+  cardSequence: 0,
  });
- expect(requests).toHaveLength(1);
- expect(requests[0].method).toBe("POST");
- expect(requests[0].url).toEndWith(`/open-apis/im/v1/messages/${ROOT}/reply`);
- expect(requests[0].data).toMatchObject({
+ expect(requests).toHaveLength(2);
+ expect(requests[0].url).toEndWith("/open-apis/cardkit/v1/cards");
+ expect(requests[1].method).toBe("POST");
+ expect(requests[1].url).toEndWith(`/open-apis/im/v1/messages/${ROOT}/reply`);
+ expect(requests[1].data).toMatchObject({
   msg_type: "interactive",
   reply_in_thread: true,
   uuid: "overload-progress-4f1c2a",
  });
- expect(JSON.stringify(requests[0])).not.toContain(TOPIC);
- expect(requests[0].data!.content as string).not.toContain("<at");
+ expect(JSON.parse(requests[1].data!.content as string)).toEqual({ type: "card", data: { card_id: "card_1" } });
+ expect(JSON.stringify(requests[1])).not.toContain(TOPIC);
+ expect(requests[0].data!.data as string).not.toContain("<at");
  // Without a root (direct chat) it is a create, and the uuid still reaches the body.
  await instance.createProgress({ ...progress, address: { instanceId: "feishu-main", tenantId: "tenant", chatId: CHAT } });
- expect(requests[1].url).toEndWith("/open-apis/im/v1/messages");
- expect(requests[1].data).toMatchObject({ receive_id: CHAT, uuid: "overload-progress-4f1c2a" });
+ expect(requests[3].url).toEndWith("/open-apis/im/v1/messages");
+ expect(requests[3].data).toMatchObject({ receive_id: CHAT, uuid: "overload-progress-4f1c2a" });
 });
 
 test("§3.3 result and decision deliveries carry their uuid to the raw request body through the real SDK", async () => {
- const { instance, requests } = realSdk(() => ({ code: 0, data: { message_id: "om_result00000000000000000000001" } }));
+ let seq = 0;
+ const { instance, requests } = realSdk((request) => {
+  if (request.url?.includes("/cardkit/v1/cards")) return { code: 0, data: { card_id: `card_${++seq}` } };
+  return { code: 0, data: { message_id: "om_result00000000000000000000001" } };
+ });
  expect(
   await instance.send({
    deliveryId: "d",
@@ -694,7 +711,7 @@ test("§3.3 result and decision deliveries carry their uuid to the raw request b
    text: "done",
    replyTo: REPLY,
   }),
- ).toEqual({ state: "sent", messageId: "om_result00000000000000000000001" });
+ ).toEqual({ state: "sent", messageId: "om_result00000000000000000000001", cardId: "card_1", cardSequence: 0 });
  await instance.send({
   deliveryId: "c",
   deliveryUuid: "overload-card-uuid",
@@ -702,24 +719,24 @@ test("§3.3 result and decision deliveries carry their uuid to the raw request b
   text: "decide",
   decision: { itemId: "item", revision: 1, title: "Decide", owner: "o", options: ["yes"], state: "open" },
  });
- expect(requests).toHaveLength(2);
- for (const request of requests) {
+ const msgRequests = requests.filter((r) => r.url?.includes("/im/v1/messages"));
+ expect(msgRequests).toHaveLength(2);
+ for (const request of msgRequests) {
   expect(request.method).toBe("POST");
   expect(request.url).toEndWith(`/open-apis/im/v1/messages/${ROOT}/reply`);
   expect(request.data).toMatchObject({ reply_in_thread: true });
  }
- expect(requests[0].data).toMatchObject({ msg_type: "post", uuid: "overload-result-uuid" });
- expect(JSON.parse(requests[0].data!.content as string)).toEqual({
-  zh_cn: { title: "", content: [[{ tag: "md", text: "done" }]] },
- });
- expect(requests[1].data).toMatchObject({ msg_type: "interactive", uuid: "overload-card-uuid" });
+ expect(msgRequests[0].data).toMatchObject({ msg_type: "interactive", uuid: "overload-result-uuid" });
+ expect(JSON.parse(msgRequests[0].data!.content as string)).toEqual({ type: "card", data: { card_id: "card_1" } });
+ expect(msgRequests[1].data).toMatchObject({ msg_type: "interactive", uuid: "overload-card-uuid" });
  // The topic id may ride along as button metadata, but it is never the reply target.
  expect(requests.map((r) => r.url).join()).not.toContain(TOPIC);
 });
 
 test("§3.3 a rate-limited result is one request: no SDK-internal retry or unthreaded copy", async () => {
  // Through the SDK's send(), 230020 was mislabelled target_revoked and re-sent as a fresh, unthreaded message.
- const { instance, requests } = realSdk(() => {
+ const { instance, requests } = realSdk((request) => {
+  if (request.url?.includes("/cardkit/v1/cards")) return { code: 0, data: { card_id: "card_1" } };
   throw httpError(400, 230020);
  });
  expect(
@@ -730,33 +747,42 @@ test("§3.3 a rate-limited result is one request: no SDK-internal retry or unthr
    text: "done",
   }),
  ).toEqual({ state: "retryable", reason: "rate_limited" });
- expect(requests).toHaveLength(1);
+ const msgRequests = requests.filter((r) => r.url?.includes("/im/v1/messages"));
+ expect(msgRequests).toHaveLength(1);
 });
 
 test("a long result is split into chunks, each with its own uuid under Feishu's 50-character cap", async () => {
- const { instance, requests } = realSdk(() => ({ code: 0, data: { message_id: "om_chunk000000000000000000000001" } }));
+ let seq = 0;
+ const { instance, requests } = realSdk((request) => {
+  if (request.url?.includes("/cardkit/v1/cards")) return { code: 0, data: { card_id: `card_${++seq}` } };
+  return { code: 0, data: { message_id: "om_chunk000000000000000000000001" } };
+ });
  const uuid = "overload-" + "a".repeat(32);
- const text = Array.from({ length: 200 }, (_, i) => `line ${i} ` + "x".repeat(40)).join("\n");
+ const text = Array.from({ length: 800 }, (_, i) => `line ${i} ` + "x".repeat(40)).join("\n");
  await instance.send({ deliveryId: "d", deliveryUuid: uuid, address: progress.address, text });
- expect(requests.length).toBeGreaterThan(1);
- const uuids = requests.map((r) => r.data!.uuid as string);
+ const msgRequests = requests.filter((r) => r.url?.includes("/im/v1/messages"));
+ const cardRequests = requests.filter((r) => r.url?.includes("/cardkit/v1/cards"));
+ expect(msgRequests.length).toBeGreaterThan(1);
+ const uuids = msgRequests.map((r) => r.data!.uuid as string);
  expect(uuids[0]).toBe(uuid);
  expect(new Set(uuids).size).toBe(uuids.length);
  for (const u of uuids) expect(u.length).toBeLessThanOrEqual(50);
- const rebuilt = requests.map((r) => JSON.parse(r.data!.content as string).zh_cn.content[0][0].text).join("\n");
+ const rebuilt = cardRequests.map((r) => JSON.parse(r.data!.data as string).body.elements[0].content).join("\n");
  expect(rebuilt).toBe(text);
 });
 
-test("a result Feishu rejects as a post goes out once as plain text with a distinct uuid", async () => {
+test("a result Feishu rejects as a card goes out once as plain text with a distinct uuid", async () => {
  const { instance, requests } = realSdk((request) => {
-  if (request.data!.msg_type === "post") throw httpError(400, 230001);
+  if (request.url?.includes("/cardkit/v1/cards")) return { code: 0, data: { card_id: "card_1" } };
+  if (request.data!.msg_type === "interactive") throw httpError(400, 230001);
   return { code: 0, data: { message_id: "om_text0000000000000000000000001" } };
  });
  expect(
   await instance.send({ deliveryId: "d", deliveryUuid: "overload-result-uuid", address: progress.address, text: "done" }),
  ).toEqual({ state: "sent", messageId: "om_text0000000000000000000000001" });
- expect(requests.map((r) => [r.data!.msg_type, r.data!.uuid])).toEqual([
-  ["post", "overload-result-uuid"],
+ const msgRequests = requests.filter((r) => r.url?.includes("/im/v1/messages"));
+ expect(msgRequests.map((r) => [r.data!.msg_type, r.data!.uuid])).toEqual([
+  ["interactive", "overload-result-uuid"],
   ["text", "overload-result-uuid-t"],
  ]);
 });
@@ -836,7 +862,7 @@ test("a terminal decision card whose message is gone (SDK 404) still falls back 
    terminal: true,
    decision: { itemId: "item", revision: 2, title: "Done", owner: "o", options: [], state: "resolved" },
   }),
- ).toEqual({ state: "sent", messageId: "sent-1" });
+ ).toEqual({ state: "sent", messageId: "sent-1", cardId: "card-entity-1", cardSequence: 0 });
  expect(fake.sent).toHaveLength(1);
 });
 

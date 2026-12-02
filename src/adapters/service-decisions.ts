@@ -303,6 +303,14 @@ export function projectCardsOp(db: Database): void {
   }
 }
 
+export function allocateDecisionCardSequence(db: Database, itemId: string, step = 1): number {
+ const row = db
+  .query("UPDATE channel_card_bindings SET card_sequence = card_sequence + ? WHERE item_id = ? RETURNING card_sequence")
+  .get(step, itemId) as { card_sequence: number } | null;
+ if (!row) throw new Error("card_binding_not_found");
+ return row.card_sequence;
+}
+
 export async function flushDeliveriesOp(
   db: Database,
   channels: ChannelAdapter[],
@@ -321,9 +329,14 @@ export async function flushDeliveriesOp(
     if (!channel) continue;
     if (message.decision) {
       const binding = db
-        .query("SELECT message_id FROM channel_card_bindings WHERE item_id=?")
-        .get(message.decision.itemId) as { message_id: string | null } | null;
+        .query("SELECT message_id,card_id,card_sequence FROM channel_card_bindings WHERE item_id=?")
+        .get(message.decision.itemId) as { message_id: string | null; card_id: string | null; card_sequence: number } | null;
       message.replaceMessageId = binding?.message_id ?? undefined;
+      message.replaceCardId = binding?.card_id ?? undefined;
+      message.replaceCardSequence = binding?.card_sequence ?? undefined;
+      if (binding?.card_id) {
+        message.allocateSequence = () => allocateDecisionCardSequence(db, message.decision!.itemId);
+      }
       const previous = db
         .query(
           "SELECT 1 FROM channel_deliveries WHERE json_extract(payload,'$.decision.itemId')=? AND state IN ('sending','unknown','retryable') AND id<>?",
@@ -376,9 +389,11 @@ export async function flushDeliveriesOp(
         }
         if (receipt.state === "sent" && message.decision)
           db.run(
-            "UPDATE channel_card_bindings SET message_id=?,last_revision=?,last_state=?,material_fingerprint=? WHERE item_id=?",
+            "UPDATE channel_card_bindings SET message_id=?,card_id=COALESCE(?,card_id),card_sequence=MAX(card_sequence,COALESCE(?,card_sequence)),last_revision=?,last_state=?,material_fingerprint=? WHERE item_id=?",
             [
               receipt.messageId,
+              receipt.cardId ?? null,
+              receipt.cardSequence ?? null,
               message.decision.revision,
               message.decision.state,
               message.decision.materialFingerprint ?? null,

@@ -1,5 +1,8 @@
 import { Database } from "bun:sqlite";
+import { CARDKIT_MAX_CONTENT_CHARS, splitCardChunks } from "./feishu-cardkit";
+import { replyAnchor } from "./feishu-helpers";
 import {
+  allocateProgressCardSequence,
   beginProgressCreate,
   gateOutcome,
   listDueProgress,
@@ -13,10 +16,12 @@ import {
   type ProgressRow,
   type ProgressView,
 } from "./progress";
-import type { ChannelAdapter, ChannelAddress } from "./types";
+import { enqueueDelivery } from "./store";
+import type { ChannelAdapter, ChannelAddress, ProgressMessage } from "./types";
 
 const PROGRESS_TRANSITION_GAP_MS = 1000;
 const PROGRESS_ACTIVITY_GAP_MS = 5000;
+const PROGRESS_STREAM_GAP_MS = 500;
 const PROGRESS_PATCH_CAP = 60;
 const PROGRESS_BUDGET_PER_SECOND = 2;
 const PROGRESS_MAX_ATTEMPTS = 4;
@@ -40,6 +45,8 @@ export type ProgressFlushContext = {
   progressCalls: number[];
   progressLast: Map<string, { at: number; state: string }>;
   isStopping: () => boolean;
+  scheduleFlush?: (delayMs: number) => void;
+  onOverflowEnqueued?: () => void;
 };
 
 export function projectProgressViewsOp(db: Database, clock: () => number): void {
@@ -70,26 +77,56 @@ function lastProgressAt(ctx: ProgressFlushContext, row: ProgressRow): number {
   return Math.max(row.last_patch_at ?? 0, ctx.progressLast.get(row.turn_id)?.at ?? 0);
 }
 
-function progressThrottled(ctx: ProgressFlushContext, row: ProgressRow, view: ProgressView, now: number): boolean {
-  if (view.terminal) return now - lastProgressAt(ctx, row) < PROGRESS_TRANSITION_GAP_MS;
-  if (row.patch_count >= PROGRESS_PATCH_CAP) return true;
-  if (view.state === "stale") return false;
+function progressThrottleRemainingMs(
+  ctx: ProgressFlushContext,
+  row: ProgressRow,
+  view: ProgressView,
+  now: number,
+  hasNewOutput = false,
+): number {
+  if (view.terminal) return Math.max(0, PROGRESS_TRANSITION_GAP_MS - (now - lastProgressAt(ctx, row)));
+  if (hasNewOutput) {
+    return Math.max(0, PROGRESS_STREAM_GAP_MS - (now - lastProgressAt(ctx, row)));
+  }
+  if (row.patch_count >= PROGRESS_PATCH_CAP) return Infinity;
+  if (view.state === "stale") return 0;
   const changed = ctx.progressLast.get(row.turn_id)?.state !== view.state;
-  return now - lastProgressAt(ctx, row) < (changed ? PROGRESS_TRANSITION_GAP_MS : PROGRESS_ACTIVITY_GAP_MS);
+  return Math.max(0, (changed ? PROGRESS_TRANSITION_GAP_MS : PROGRESS_ACTIVITY_GAP_MS) - (now - lastProgressAt(ctx, row)));
 }
 
-function progressMessage(db: Database, row: ProgressRow, view: ProgressView) {
+function progressMessage(
+  db: Database,
+  row: ProgressRow,
+  view: ProgressView,
+  streamOnly = false,
+  streamingProgress = false,
+): ProgressMessage {
   const conversation = db
     .query("SELECT address FROM conversations WHERE id=?")
     .get(row.conversation_id) as { address: string };
+  const turn = streamingProgress
+    ? (db.query("SELECT output FROM conversation_turns WHERE id=?").get(row.turn_id) as { output: string | null } | null)
+    : null;
+  const outputText = streamingProgress ? (turn?.output ?? undefined) : undefined;
   const lines = view.summary.split("；").map((part) => "- " + part);
   const next = NEXT_STEP[view.state];
-  if (next) lines.push("- 下一步：" + next);
+  if (next && !(streamingProgress && view.terminal && outputText)) lines.push("- 下一步：" + next);
   return {
     deliveryUuid: row.create_uuid,
     address: JSON.parse(conversation.address) as ChannelAddress,
     title: view.title,
     text: lines.join("\n"),
+    ...(streamingProgress
+      ? {
+          state: view.state,
+          ...(outputText !== undefined ? { outputText } : {}),
+          terminal: view.terminal,
+          ...(row.card_id ? { cardId: row.card_id } : {}),
+          cardSequence: row.card_sequence,
+          streamOnly,
+          titleChanged: row.sent_title !== null && row.sent_title !== view.title,
+        }
+      : {}),
   };
 }
 
@@ -103,15 +140,22 @@ async function createProgressCard(
   if (!beginProgressCreate(ctx.db, row.turn_id, now)) return;
   ctx.progressCalls.push(now);
   const version = row.desired_version;
+  const streaming = Boolean(channel.capabilities.streamingProgress);
+  const msg = progressMessage(ctx.db, row, view, false, streaming);
   let receipt;
   try {
-    receipt = await channel.createProgress!(progressMessage(ctx.db, row, view));
+    receipt = await channel.createProgress!(msg);
   } catch {
     receipt = { state: "unknown", reason: "create_exception" } as const;
   }
   const done = ctx.clock();
   if (receipt.state === "sent") {
-    markProgressCreated(ctx.db, row.turn_id, receipt.messageId, version, done);
+    markProgressCreated(ctx.db, row.turn_id, receipt.messageId, version, done, {
+      cardId: receipt.cardId,
+      cardSequence: receipt.cardSequence ?? 0,
+      streamedOutputLen: streaming ? (msg.outputText ?? "").length : 0,
+      sentTitle: view.title,
+    });
     ctx.progressLast.set(row.turn_id, { at: done, state: view.state });
     return;
   }
@@ -133,22 +177,61 @@ async function patchProgressCard(
   view: ProgressView,
   now: number,
 ): Promise<void> {
+  const streaming = Boolean(channel.capabilities.streamingProgress);
+  const turn = ctx.db
+    .query("SELECT output,source_message_id FROM conversation_turns WHERE id=?")
+    .get(row.turn_id) as { output: string | null; source_message_id: string | null } | null;
+  const outputLen = streaming ? (turn?.output ?? "").length : 0;
+  const streamOnly = streaming && row.desired_version === row.sent_version && outputLen > row.streamed_output_len;
   const claimed = ctx.db.run(
-    "UPDATE channel_progress SET next_at=? WHERE turn_id=? AND next_at=? AND create_state='sent' AND degraded=0 AND sent_version<desired_version",
-    [now + PROGRESS_LEASE_MS, row.turn_id, row.next_at],
+    "UPDATE channel_progress SET next_at=? WHERE turn_id=? AND next_at=? AND create_state='sent' AND degraded=0 AND (sent_version<desired_version OR (1=? AND streamed_output_len<?))",
+    [now + PROGRESS_LEASE_MS, row.turn_id, row.next_at, streaming ? 1 : 0, outputLen],
   ).changes;
   if (!claimed) return;
   ctx.progressCalls.push(now);
   const version = row.desired_version;
+  const msg = progressMessage(ctx.db, row, view, streamOnly, streaming);
+  if (streaming && row.card_id) {
+    msg.allocateSequence = () => allocateProgressCardSequence(ctx.db, row.turn_id);
+  }
+  const fullOutput = turn?.output ?? "";
+  let overflowParts: string[] = [];
+  if (streaming && view.terminal && fullOutput.length > CARDKIT_MAX_CONTENT_CHARS) {
+    const overflowNotice = "\n\n<font color='grey'>（回复较长，剩余内容已续发在下方）</font>";
+    const parts = splitCardChunks(fullOutput, CARDKIT_MAX_CONTENT_CHARS - overflowNotice.length);
+    if (parts.length > 1) {
+      msg.outputText = `${parts[0]}${overflowNotice}`;
+      overflowParts = parts.slice(1);
+    }
+  }
   let receipt;
   try {
-    receipt = await channel.updateProgress!(row.message_id!, progressMessage(ctx.db, row, view));
+    receipt = await channel.updateProgress!(row.message_id!, msg);
   } catch {
     receipt = { state: "unknown", reason: "patch_exception" } as const;
   }
   const done = ctx.clock();
   if (receipt.state === "sent") {
-    markProgressPatched(ctx.db, row.turn_id, version, done);
+    markProgressPatched(ctx.db, row.turn_id, version, done, {
+      cardSequence: receipt.cardSequence,
+      streamedOutputLen: streaming ? fullOutput.length : 0,
+      sentTitle: view.title,
+      streamOnly,
+    });
+    if (overflowParts.length > 0) {
+      const overflowReplyTo = replyAnchor(msg.address) ?? turn?.source_message_id ?? undefined;
+      for (const [index, part] of overflowParts.entries()) {
+        enqueueDelivery(
+          ctx.db,
+          row.conversation_id,
+          `overflow:${row.turn_id}:${index + 1}`,
+          msg.address,
+          part,
+          { replyTo: overflowReplyTo, importance: "important", terminal: true },
+        );
+      }
+      ctx.onOverflowEnqueued?.();
+    }
     ctx.progressLast.set(row.turn_id, { at: done, state: view.state });
     return;
   }
@@ -164,6 +247,20 @@ async function patchProgressCard(
     return;
   }
   markProgressDegraded(ctx.db, row.turn_id, receipt.reason, done);
+  if (view.terminal && channel.capabilities.streamingProgress) {
+    enqueueDelivery(
+      ctx.db,
+      row.conversation_id,
+      "result:" + row.turn_id + ":" + view.state,
+      msg.address,
+      turn?.output ?? view.summary,
+      {
+        replyTo: turn?.source_message_id ?? undefined,
+        importance: "important",
+        terminal: true,
+      },
+    );
+  }
 }
 
 export async function flushProgressOp(ctx: ProgressFlushContext): Promise<void> {
@@ -172,14 +269,30 @@ export async function flushProgressOp(ctx: ProgressFlushContext): Promise<void> 
     .filter((row) => row.desired_view_json)
     .map((row) => ({ row, view: JSON.parse(row.desired_view_json!) as ProgressView }))
     .sort((a, b) => rank(a.view) - rank(b.view));
+  let minRetryDelayMs = Infinity;
   for (const { row, view } of due) {
     if (ctx.isStopping()) break;
     const now = ctx.clock();
     const channel = ctx.channels.find((c) => c.instanceId === row.channel_instance_id);
     if (row.create_state === "none" ? !channel?.createProgress : !channel?.updateProgress) continue;
-    if (row.create_state === "sent" && progressThrottled(ctx, row, view, now)) continue;
+    const outRow = channel.capabilities.streamingProgress
+      ? (ctx.db
+          .query("SELECT LENGTH(COALESCE(output,'')) len FROM conversation_turns WHERE id=?")
+          .get(row.turn_id) as { len: number } | null)
+      : null;
+    const hasNewOutput = Boolean(channel.capabilities.streamingProgress) && (outRow?.len ?? 0) > row.streamed_output_len;
+    if (row.create_state === "sent") {
+      const remaining = progressThrottleRemainingMs(ctx, row, view, now, hasNewOutput);
+      if (remaining > 0) {
+        if (Number.isFinite(remaining)) minRetryDelayMs = Math.min(minRetryDelayMs, remaining);
+        continue;
+      }
+    }
     if (!progressBudgetOpen(ctx, now)) break;
     if (row.create_state === "none") await createProgressCard(ctx, channel!, row, view, now);
     else await patchProgressCard(ctx, channel!, row, view, now);
+  }
+  if (Number.isFinite(minRetryDelayMs) && !ctx.isStopping()) {
+    ctx.scheduleFlush?.(Math.max(10, minRetryDelayMs));
   }
 }

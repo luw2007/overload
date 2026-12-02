@@ -3,6 +3,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import {
+  cardCallbackButton,
+  cardReferenceContent,
+  createCardEntity,
+  summarizeText,
+  type FeishuRawCardKitApi,
+} from "../adapters/feishu-cardkit";
+import { isCardKitPermissionError } from "../adapters/feishu-helpers";
 import { recordOutboundMessage } from "../adapters/store";
 import {
   collectHighSignal,
@@ -153,12 +161,22 @@ export async function sendFeishuInteractiveCard(
 ): Promise<string> {
   const { appId, appSecret, chatId } = readFeishuTarget();
   const client = new Lark.Client({ appId, appSecret });
+  let cardId: string | undefined;
+  let content: string;
+  try {
+    cardId = await createCardEntity(client.cardkit.v1 as unknown as FeishuRawCardKitApi, card);
+    content = cardReferenceContent(cardId);
+  } catch (error) {
+    if (!isCardKitPermissionError(error)) throw error;
+    console.warn("[feishu] cardkit:card:write permission missing; sending proactive brief via im.v1 fallback");
+    content = JSON.stringify(card);
+  }
   const msgRes = await client.im.v1.message.create({
     params: { receive_id_type: "chat_id" },
     data: {
       receive_id: chatId,
       msg_type: "interactive",
-      content: JSON.stringify(card),
+      content,
       uuid: randomUUID(),
     },
   });
@@ -177,21 +195,36 @@ export async function sendFeishuInteractiveCard(
       cardKind: ledger.cardKind,
       identityMode: "bot",
     });
+    new ProactiveCardStore(ledger.store.database).register(messageId, card, cardId);
   }
   return messageId;
 }
 
 function messageFilterColumn(item: BriefCardItem, kind: "chat" | "similar", cardItemId: string): Record<string, unknown> {
   return {
-    tag: "column", width: "auto", elements: [{
-      tag: "button", type: "default", size: "small",
-      text: { tag: "plain_text", content: kind === "chat" ? "🔕 屏蔽此群" : "🔕 屏蔽相似内容" },
-      confirm: {
-        title: { tag: "plain_text", content: kind === "chat" ? "屏蔽此群所有后续消息？" : "屏蔽各群中的相似内容？" },
-        text: { tag: "plain_text", content: kind === "chat" ? "包括高优消息；历史保留，可在 Pulse 设置解除。" : "按原消息模板匹配，允许时间、编号变化；新增紧急风险标记不屏蔽。可在 Pulse 设置解除。" },
-      },
-      value: { kind: "proactive_action", actionType: "filter_messages", filterKind: kind, observationId: item.messageObservation!.id, cardItemId },
-    }],
+    tag: "column",
+    width: "auto",
+    elements: [
+      cardCallbackButton({
+        label: kind === "chat" ? "🔕 屏蔽此群" : "🔕 屏蔽相似内容",
+        type: "default",
+        size: "small",
+        confirm: {
+          title: kind === "chat" ? "屏蔽此群所有后续消息？" : "屏蔽各群中的相似内容？",
+          text:
+            kind === "chat"
+              ? "包括高优消息；历史保留，可在 Pulse 设置解除。"
+              : "按原消息模板匹配，允许时间、编号变化；新增紧急风险标记不屏蔽。可在 Pulse 设置解除。",
+        },
+        value: {
+          kind: "proactive_action",
+          actionType: "filter_messages",
+          filterKind: kind,
+          observationId: item.messageObservation!.id,
+          cardItemId,
+        },
+      }),
+    ],
   };
 }
 
@@ -245,11 +278,10 @@ export function buildInteractiveBriefCard(
           tag: "column",
           width: "auto",
           elements: [
-            {
-              tag: "button",
+            cardCallbackButton({
+              label: `🚀 ${item.actionLabel.slice(0, 14)}`,
               type: "primary",
               size: "small",
-              text: { tag: "plain_text", content: `🚀 ${item.actionLabel.slice(0, 14)}` },
               value: {
                 kind: "proactive_action",
                 actionType: "dispatch",
@@ -261,31 +293,32 @@ export function buildInteractiveBriefCard(
                 ...(item.domainId ? { domainId: item.domainId } : {}),
                 ...(item.cwd ? { cwd: item.cwd } : {}),
               },
-            },
+            }),
           ],
         },
         ...(item.messageObservation
           ? [messageFilterColumn(item, "similar", cardItemId), ...(item.messageObservation.canBlockChat ? [messageFilterColumn(item, "chat", cardItemId)] : [])]
-          : [{
-          tag: "column",
-          width: "auto",
-          elements: [
-            {
-              tag: "button",
-              type: "default",
-              size: "small",
-              text: { tag: "plain_text", content: "🔕 忽略此类" },
-              value: {
-                kind: "proactive_action",
-                actionType: "ignore",
-                cardItemId,
-                label: item.title.slice(0, 60),
-                ignoreRule: item.ignoreRule.slice(0, 120),
-                ...(item.source ? { source: item.source } : {}),
+          : [
+              {
+                tag: "column",
+                width: "auto",
+                elements: [
+                  cardCallbackButton({
+                    label: "🔕 忽略此类",
+                    type: "default",
+                    size: "small",
+                    value: {
+                      kind: "proactive_action",
+                      actionType: "ignore",
+                      cardItemId,
+                      label: item.title.slice(0, 60),
+                      ignoreRule: item.ignoreRule.slice(0, 120),
+                      ...(item.source ? { source: item.source } : {}),
+                    },
+                  }),
+                ],
               },
-            },
-          ],
-        }]),
+            ]),
       ],
     });
   }
@@ -303,7 +336,11 @@ export function buildInteractiveBriefCard(
   });
   return {
     schema: "2.0",
-    config: { wide_screen_mode: true, update_multi: true },
+    config: {
+      wide_screen_mode: true,
+      update_multi: true,
+      summary: { content: summarizeText(brief.overview, title) },
+    },
     header: {
       title: { tag: "plain_text", content: title },
       template,
@@ -500,8 +537,8 @@ export async function runDailyBrief(
         cardKind: "brief",
         identityMode: "bot",
       });
+      new ProactiveCardStore(store.database).register(messageId, card);
     }
-    new ProactiveCardStore(store.database).register(messageId, card);
     const allowLegacy = cfg.stateDir === defaultProactiveStateDir();
     const state = loadPulseNotifyState(store, allowLegacy);
     state.lastBriefAt = now.toISOString();
@@ -614,8 +651,8 @@ export async function runWatch(
         cardKind: "watch",
         identityMode: "bot",
       });
+      new ProactiveCardStore(store.database).register(messageId, card);
     }
-    new ProactiveCardStore(store.database).register(messageId, card);
     const nowIso = now.toISOString();
     for (const it of freshUrgent) state.notifiedIds[it.id] = nowIso;
     savePulseNotifyState(store, state, now.getTime());

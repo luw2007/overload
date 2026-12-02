@@ -67,7 +67,7 @@ test("existing card bindings migrate without inventing a delivered material basi
   ensureAdapterSchema(d); ensureAdapterSchema(d);
   expect(d.query("SELECT * FROM channel_card_bindings").get()).toEqual({
    item_id: "old", conversation_id: "conversation", message_id: "card", last_revision: 3,
-   last_state: "Awaiting decision", material_fingerprint: null,
+   last_state: "Awaiting decision", material_fingerprint: null, card_id: null, card_sequence: 0,
   });
  } finally { d.close(); }
 });

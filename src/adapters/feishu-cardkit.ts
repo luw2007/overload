@@ -1,0 +1,524 @@
+import { createHash } from "node:crypto";
+import { decisionLines, field, GATE_LABELS, record, requiredString } from "./feishu-helpers";
+import type { ChannelMessage } from "./types";
+
+export const CARDKIT_MAX_CONTENT_CHARS = 28_000;
+export const PROGRESS_STATUS_ELEMENT_ID = "progress_status";
+export const REPLY_CONTENT_ELEMENT_ID = "reply_content";
+export const DECISION_BODY_ELEMENT_ID = "decision_body";
+
+export type CardColorTemplate =
+  | "blue"
+  | "wathet"
+  | "turquoise"
+  | "green"
+  | "yellow"
+  | "orange"
+  | "red"
+  | "carmine"
+  | "violet"
+  | "purple"
+  | "indigo"
+  | "grey";
+
+export type FeishuCardJson2 = {
+  schema: "2.0";
+  config: Record<string, unknown>;
+  header?: Record<string, unknown>;
+  body: {
+    elements: Record<string, unknown>[];
+  };
+};
+
+export type FeishuToastType = "info" | "success" | "warning" | "error";
+
+export type FeishuCardCallbackResponse = {
+  toast?: {
+    type: FeishuToastType;
+    content: string;
+    i18n?: Record<string, string>;
+  };
+  card?: {
+    type: "raw";
+    data: Record<string, unknown>;
+  };
+};
+
+export type FeishuRawCardKitApi = {
+  card: {
+    create(payload: { data: { type: string; data: string } }): Promise<unknown>;
+    update(payload: {
+      path: { card_id: string };
+      data: { card: { type: "card_json"; data: string }; sequence: number; uuid?: string };
+    }): Promise<unknown>;
+    settings(payload: {
+      path: { card_id: string };
+      data: { settings: string; sequence: number; uuid?: string };
+    }): Promise<unknown>;
+  };
+  cardElement: {
+    content(payload: {
+      path: { card_id: string; element_id: string };
+      data: { content: string; sequence: number; uuid?: string };
+    }): Promise<unknown>;
+  };
+};
+
+export function cardCallbackButton(opts: {
+  label: string;
+  value: Record<string, unknown>;
+  type?: "primary" | "default" | "danger";
+  size?: "small" | "medium" | "large";
+  confirm?: { title: string; text: string };
+}): Record<string, unknown> {
+  return {
+    tag: "button",
+    type: opts.type ?? "default",
+    ...(opts.size ? { size: opts.size } : {}),
+    text: { tag: "plain_text", content: opts.label },
+    ...(opts.confirm
+      ? {
+          confirm: {
+            title: { tag: "plain_text", content: opts.confirm.title },
+            text: { tag: "plain_text", content: opts.confirm.text },
+          },
+        }
+      : {}),
+    behaviors: [{ type: "callback", value: opts.value }],
+  };
+}
+
+export function extractButtonCallbackValue(
+  button: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (Array.isArray(button.behaviors)) {
+    for (const behavior of button.behaviors) {
+      if (
+        behavior &&
+        typeof behavior === "object" &&
+        !Array.isArray(behavior) &&
+        (behavior as Record<string, unknown>).type === "callback"
+      ) {
+        const val = (behavior as Record<string, unknown>).value;
+        if (val && typeof val === "object" && !Array.isArray(val)) {
+          return val as Record<string, unknown>;
+        }
+      }
+    }
+  }
+  const legacy = button.value;
+  if (legacy && typeof legacy === "object" && !Array.isArray(legacy)) {
+    return legacy as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+export function decisionHeaderTemplate(state: string): CardColorTemplate {
+  if (state === "Awaiting decision" || state === "Awaiting confirmation" || state === "open") {
+    return "orange";
+  }
+  if (state === "Applying") return "blue";
+  if (state === "Applied" || state === "Active（已授权）") return "green";
+  if (state === "Denied" || state === "Failed" || state === "已撤销" || state === "已取消") {
+    return "red";
+  }
+  if (
+    state === "Expired" ||
+    state === "Cancelled" ||
+    state.startsWith("授权已结束") ||
+    state === "授权已过期"
+  ) {
+    return "grey";
+  }
+  return "yellow";
+}
+
+export function progressHeaderTemplate(
+  state: string | undefined,
+  terminal: boolean,
+): CardColorTemplate {
+  if (state === "waiting_decision" || state === "stale") return "orange";
+  if (state === "failed") return "red";
+  if (state === "cancelled" || state === "unknown") return "grey";
+  if (state === "completed" || terminal) return "green";
+  return "blue";
+}
+
+function decisionStateTag(state: string): { label: string; color: string } {
+  if (state === "Awaiting decision" || state === "open") return { label: "待决策", color: "orange" };
+  if (state === "Awaiting confirmation") return { label: "待确认", color: "orange" };
+  if (state === "Applying") return { label: "执行中", color: "blue" };
+  if (state === "Applied") return { label: "已执行", color: "green" };
+  if (state === "Active（已授权）") return { label: "已授权", color: "green" };
+  if (state === "Denied" || state === "Failed" || state === "已撤销" || state === "已取消") {
+    return { label: state, color: "red" };
+  }
+  if (
+    state === "Expired" ||
+    state === "Cancelled" ||
+    state.startsWith("授权已结束") ||
+    state === "授权已过期"
+  ) {
+    return { label: state, color: "neutral" };
+  }
+  return { label: state, color: "yellow" };
+}
+
+export function buildDecisionCard(message: ChannelMessage): FeishuCardJson2 {
+  const decision = message.decision;
+  if (!decision) throw new Error("decision_required");
+  const gate = decision.options.includes("approve") && decision.options.includes("deny");
+  const labels: string[] = [];
+  const columns = decision.options.map((answer) => {
+    const label =
+      gate || !["approve", "deny"].includes(answer)
+        ? (GATE_LABELS[answer] ?? answer)
+        : answer;
+    labels.push(label);
+    const type =
+      answer === "approve" || answer === "confirm_full_access"
+        ? "primary"
+        : answer === "deny" || answer === "revoke"
+          ? "danger"
+          : "default";
+    return {
+      tag: "column",
+      width: "auto",
+      elements: [
+        cardCallbackButton({
+          label,
+          type,
+          value: {
+            itemId: decision.itemId,
+            revision: decision.revision,
+            materialFingerprint: decision.materialFingerprint,
+            answer,
+            threadId: message.address.threadId,
+            rootMessageId: message.address.rootMessageId,
+          },
+        }),
+      ],
+    };
+  });
+
+  const tag = decisionStateTag(decision.state);
+  return {
+    schema: "2.0",
+    config: {
+      wide_screen_mode: true,
+      update_multi: true,
+      summary: { content: summarizeText(decision.title, "需要决策") },
+    },
+    header: {
+      title: { tag: "plain_text", content: decision.title },
+      template: decisionHeaderTemplate(decision.state),
+      text_tag_list: [
+        {
+          tag: "text_tag",
+          text: { tag: "plain_text", content: tag.label },
+          color: tag.color,
+        },
+      ],
+    },
+    body: {
+      elements: [
+        {
+          tag: "markdown",
+          element_id: DECISION_BODY_ELEMENT_ID,
+          content: decisionLines(decision, labels).join("\n"),
+        },
+        ...(columns.length
+          ? [
+              { tag: "hr" },
+              {
+                tag: "column_set",
+                flex_mode: "none",
+                horizontal_spacing: "8px",
+                columns,
+              },
+            ]
+          : []),
+      ],
+    },
+  };
+}
+
+export function summarizeText(primary: string | undefined, fallback: string): string {
+  const firstLine = primary
+    ?.trim()
+    .split(/\r?\n/)
+    .find((line) => line.trim().length > 0)
+    ?.trim();
+  const base = firstLine || fallback;
+  return base.length > 80 ? base.slice(0, 79) + "…" : base;
+}
+
+export function buildTurnStreamCard(params: {
+  title: string;
+  statusText: string;
+  outputText?: string;
+  state?: string;
+  streaming: boolean;
+}): FeishuCardJson2 {
+  const hasOutput = Boolean(params.outputText && params.outputText.length > 0);
+  const summaryContent = summarizeText(params.outputText, params.title);
+  const elements: Record<string, unknown>[] = [];
+  if (params.streaming) {
+    elements.push({
+      tag: "markdown",
+      element_id: PROGRESS_STATUS_ELEMENT_ID,
+      content: params.statusText,
+    });
+    if (hasOutput) {
+      elements.push({ tag: "hr" });
+      elements.push({
+        tag: "markdown",
+        element_id: REPLY_CONTENT_ELEMENT_ID,
+        content: params.outputText,
+      });
+    } else {
+      elements.push({
+        tag: "markdown",
+        element_id: REPLY_CONTENT_ELEMENT_ID,
+        content: "",
+      });
+    }
+  } else if (hasOutput) {
+    elements.push({
+      tag: "markdown",
+      element_id: REPLY_CONTENT_ELEMENT_ID,
+      content: params.outputText,
+    });
+    elements.push({
+      tag: "collapsible_panel",
+      expanded: false,
+      header: {
+        title: { tag: "plain_text", content: "查看执行过程" },
+        vertical_align: "center",
+        icon: { tag: "standard_icon", token: "down-small-ccm_outlined", size: "16px 16px" },
+        icon_position: "right",
+        icon_expanded_angle: -180,
+      },
+      border: { color: "grey", corner_radius: "5px" },
+      elements: [
+        {
+          tag: "markdown",
+          element_id: PROGRESS_STATUS_ELEMENT_ID,
+          content: params.statusText,
+        },
+      ],
+    });
+  } else {
+    elements.push({
+      tag: "markdown",
+      element_id: PROGRESS_STATUS_ELEMENT_ID,
+      content: params.statusText,
+    });
+  }
+  return {
+    schema: "2.0",
+    config: {
+      wide_screen_mode: true,
+      update_multi: true,
+      streaming_mode: params.streaming,
+      summary: { content: summaryContent },
+      ...(params.streaming
+        ? {
+            streaming_config: {
+              print_frequency_ms: { default: 70 },
+              print_step: { default: 1 },
+              print_strategy: "fast",
+            },
+          }
+        : {}),
+    },
+    header: {
+      title: { tag: "plain_text", content: params.title },
+      template: progressHeaderTemplate(params.state, !params.streaming),
+    },
+    body: { elements },
+  };
+}
+
+export function buildReplyCard(
+  text: string,
+  opts?: { title?: string; template?: CardColorTemplate },
+): FeishuCardJson2 {
+  return {
+    schema: "2.0",
+    config: {
+      wide_screen_mode: true,
+      update_multi: true,
+      summary: { content: summarizeText(text, opts?.title ?? "Overload 回复") },
+    },
+    ...(opts?.title
+      ? {
+          header: {
+            title: { tag: "plain_text", content: opts.title },
+            template: opts.template ?? "blue",
+          },
+        }
+      : {}),
+    body: {
+      elements: [
+        {
+          tag: "markdown",
+          element_id: REPLY_CONTENT_ELEMENT_ID,
+          content: text,
+        },
+      ],
+    },
+  };
+}
+
+export function buildSpawnRootCard(params: {
+  label: string;
+  sourceMessageId: string;
+  targetCwd?: string;
+  promptText: string;
+}): FeishuCardJson2 {
+  return {
+    schema: "2.0",
+    config: {
+      wide_screen_mode: true,
+      update_multi: true,
+      summary: { content: summarizeText(params.label, "事项专属话题") },
+    },
+    header: {
+      title: { tag: "plain_text", content: `事项专属话题 · ${params.label.slice(0, 40)}` },
+      template: "wathet",
+    },
+    body: {
+      elements: [
+        {
+          tag: "markdown",
+          content: [
+            `**来源简报**：\`${params.sourceMessageId.slice(0, 18)}…\``,
+            ...(params.targetCwd ? [`**绑定工作区**：\`${params.targetCwd}\``] : []),
+            `**执行指令**：\n${params.promptText}`,
+            "<font color='grey'>本话题为该事项独立隔离会话；后续进度、审批与追问均在此话题内闭环。</font>",
+          ].join("\n"),
+        },
+      ],
+    },
+  };
+}
+
+export function splitCardChunks(
+  text: string,
+  limit = CARDKIT_MAX_CONTENT_CHARS,
+): string[] {
+  const out: string[] = [];
+  let current = "";
+  for (const line of text.split("\n")) {
+    const next = current ? current + "\n" + line : line;
+    if (next.length <= limit) {
+      current = next;
+      continue;
+    }
+    if (current) out.push(current);
+    current = line;
+    while (current.length > limit) {
+      out.push(current.slice(0, limit));
+      current = current.slice(limit);
+    }
+  }
+  out.push(current);
+  return out;
+}
+
+export function toastResponse(
+  type: FeishuToastType,
+  content: string,
+  card?: Record<string, unknown>,
+): FeishuCardCallbackResponse {
+  return {
+    toast: { type, content },
+    ...(card ? { card: { type: "raw", data: card } } : {}),
+  };
+}
+
+export function cardReferenceContent(cardId: string): string {
+  return JSON.stringify({ type: "card", data: { card_id: cardId } });
+}
+
+export function boundCardUuid(raw: string): string {
+  if (raw.length <= 50) return raw;
+  const hash = createHash("sha256").update(raw).digest("hex").slice(0, 16);
+  return `${raw.slice(0, 33)}-${hash}`;
+}
+
+export function assertOkResponse(response: unknown): void {
+  const code = field(response, "code");
+  if (typeof code === "number" && code !== 0) throw response;
+}
+
+export async function createCardEntity(
+  api: FeishuRawCardKitApi,
+  card: Record<string, unknown>,
+): Promise<string> {
+  const response = await api.card.create({
+    data: { type: "card_json", data: JSON.stringify(card) },
+  });
+  assertOkResponse(response);
+  return requiredString(field(field(response, "data"), "card_id"), "card_id");
+}
+
+export async function updateCardEntity(
+  api: FeishuRawCardKitApi,
+  cardId: string,
+  card: Record<string, unknown>,
+  sequence: number,
+  uuid?: string,
+): Promise<void> {
+  const response = await api.card.update({
+    path: { card_id: cardId },
+    data: {
+      card: { type: "card_json", data: JSON.stringify(card) },
+      sequence,
+      uuid: boundCardUuid(uuid ?? `u_${cardId}_${sequence}`),
+    },
+  });
+  assertOkResponse(response);
+}
+
+export async function streamCardElementContent(
+  api: FeishuRawCardKitApi,
+  cardId: string,
+  elementId: string,
+  content: string,
+  sequence: number,
+  uuid?: string,
+): Promise<void> {
+  const response = await api.cardElement.content({
+    path: { card_id: cardId, element_id: elementId },
+    data: {
+      content,
+      sequence,
+      uuid: boundCardUuid(uuid ?? `c_${cardId}_${sequence}`),
+    },
+  });
+  assertOkResponse(response);
+}
+
+export async function closeCardStreaming(
+  api: FeishuRawCardKitApi,
+  cardId: string,
+  sequence: number,
+  summary?: string,
+  uuid?: string,
+): Promise<void> {
+  const config: Record<string, unknown> = { streaming_mode: false };
+  if (summary !== undefined) {
+    config.summary = { content: summary };
+  }
+  const response = await api.card.settings({
+    path: { card_id: cardId },
+    data: {
+      settings: JSON.stringify({ config }),
+      sequence,
+      uuid: boundCardUuid(uuid ?? `s_${cardId}_${sequence}`),
+    },
+  });
+  assertOkResponse(response);
+}

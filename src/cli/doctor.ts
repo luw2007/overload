@@ -2,9 +2,11 @@
 // `scripts/setup.sh` / `scripts/install-*.sh` own installation, this only
 // confirms it worked. All I/O is injected so tests never touch the real
 // filesystem, launchctl, or ledger.
+import { Client } from "@larksuiteoapi/node-sdk";
 import { Database } from "bun:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { probeFeishuCardKitPermission, type FeishuRawClient } from "../adapters/feishu-helpers";
 import { STALL_PROFILE_MS } from "../shared/types";
 import { defaultExecutor, type Executor } from "../shared/jump";
 import { inspectPluginHealth, loadPlugins } from "../plugins/registry";
@@ -23,6 +25,7 @@ export type DoctorDeps = {
   exec: Executor;
   stat: (path: string) => Promise<StatInfo>;
   now: () => number;
+  probeFeishuCardKit?: () => Promise<CheckResult | null>;
 };
 
 export function defaultDoctorDeps(): DoctorDeps {
@@ -48,6 +51,30 @@ export function defaultDoctorDeps(): DoctorDeps {
       }
     },
     now: () => Date.now(),
+    probeFeishuCardKit: async () => {
+      const appFile = process.env.FEISHU_APP_FILE ?? join(overloadRoot, "feishu-app.json");
+      try {
+        const raw = await Bun.file(appFile).text();
+        const parsed = JSON.parse(raw) as { app_id?: string; app_secret?: string };
+        if (!parsed.app_id || !parsed.app_secret) return null;
+        const client = new Client({ appId: parsed.app_id, appSecret: parsed.app_secret }) as unknown as FeishuRawClient;
+        const probe = await Promise.race([
+          probeFeishuCardKitPermission(client),
+          new Promise<{ ok: boolean; reason?: string }>((resolve) =>
+            setTimeout(() => resolve({ ok: true }), 3000),
+          ),
+        ]);
+        return probe.ok
+          ? { status: "OK", label: "feishu:cardkit", detail: "cardkit:card:write available" }
+          : {
+              status: "WARN",
+              label: "feishu:cardkit",
+              detail: `missing cardkit:card:write (${probe.reason ?? "permission_denied"}); plain replies downgrade to im.v1`,
+            };
+      } catch {
+        return null;
+      }
+    },
   };
 }
 
@@ -268,6 +295,10 @@ export async function runDoctor(deps: DoctorDeps): Promise<{ checks: CheckResult
   }
   checks.push(await checkTelemetryLiveness(deps, db));
   checks.push(...await checkPermissions(deps));
+  if (deps.probeFeishuCardKit) {
+    const feishuCheck = await deps.probeFeishuCardKit();
+    if (feishuCheck) checks.push(feishuCheck);
+  }
   db?.close();
   return { checks, exitCode: checks.some((check) => check.status === "FAIL") ? 1 : 0 };
 }
