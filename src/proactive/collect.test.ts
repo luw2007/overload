@@ -102,13 +102,28 @@ describe("proactive ledger request signals", () => {
 });
 
 describe("proactive invest-tools read-only signals", () => {
-  test("collects recent daily/weekly runs, recommendation plans, and pending screenshot drafts without mutating invest.sqlite", () => {
+  test("routes only explicit decision/watch points instead of treating completed reports as urgent", () => {
     const root = mkdtempSync(join(tmpdir(), "overload-invest-"));
     roots.push(root);
     const dailyDir = join(root, "daily-runs", "20261130T163000-postclose-abc123");
     const weeklyDir = join(root, "weekly-runs", "20261130T103000-wk123");
     mkdirSync(dailyDir, { recursive: true });
     mkdirSync(weeklyDir, { recursive: true });
+    const attentionPath = join(dailyDir, "attention.json");
+    writeFileSync(attentionPath, JSON.stringify({
+      attention_level: "watch",
+      summary: "一项变化值得关注，但今天无需决策。",
+      decision_points: [],
+      watch_points: [{
+        id: "material-change",
+        title: "关键假设出现新变化",
+        change: "新增证据改变了上一阶段的判断强度。",
+        why_it_matters: "可能影响后续研究方向。",
+        trigger: "补齐估值与账户事实后升级为决策。",
+        agent_next_step: "继续核实原始来源并更新评估。",
+      }],
+      agent_followups: [],
+    }));
     writeFileSync(join(dailyDir, "result.json"), JSON.stringify({
       run_id: "20261130T163000-postclose-abc123",
       phase: "postclose",
@@ -117,6 +132,7 @@ describe("proactive invest-tools read-only signals", () => {
       finished_at: "2026-11-30T13:30:00Z",
       gap_count: 1,
       report_path: join(dailyDir, "report.md"),
+      attention_path: attentionPath,
     }));
     writeFileSync(join(weeklyDir, "result.json"), JSON.stringify({
       run_id: "20261130T103000-wk123",
@@ -143,7 +159,7 @@ describe("proactive invest-tools read-only signals", () => {
       "recommendation_plan",
       "2026-11-30T13:20:00Z",
       "hash1",
-      JSON.stringify({ status: "blocked", as_of: "2026-11-30", orders: [], blockers: ["missing_policy"] }),
+      JSON.stringify({ status: "blocked", mode: "scenario_only", feedback_allowed: false, as_of: "2026-11-30", orders: [], blockers: ["missing_policy"] }),
     );
     db.query("INSERT INTO documents VALUES (?, ?, ?, ?, ?)").run(
       "screenshot_draft_001",
@@ -157,14 +173,40 @@ describe("proactive invest-tools read-only signals", () => {
     const res = collectInvestSignals({ baseDir: root, dbPath: investDb, now, windowHours: 24 });
     expect(res.summary.ok).toBeTrue();
     expect(res.items.map(i => i.id)).toEqual([
-      "invest-daily:20261130T163000-postclose-abc123",
-      "invest-weekly:20261130T103000-wk123",
-      "invest-plan:recommendation_plan_001",
+      "invest-daily:20261130T163000-postclose-abc123:watch:material-change",
       "invest-draft:screenshot_draft_001",
     ]);
-    expect(res.items[0]!.urgent).toBeTrue();
-    expect(res.items[2]!.urgent).toBeFalse();
-    expect(res.items[3]!.title).toContain("国盛证券");
+    expect(res.items[0]!.urgent).toBeFalse();
+    expect(res.items[0]!.title).toContain("投研关注");
+    expect(res.items[1]!.title).toContain("国盛证券");
+
+    writeFileSync(attentionPath, JSON.stringify({
+      attention_level: "decision",
+      summary: "有一项选择需要人工决定。",
+      decision_points: [{
+        id: "choose-path",
+        title: "选择后续路径",
+        decision: "是否先核对账户再生成数字计划。",
+        why_now: "当前账户事实不足，数字计划继续被阻断。",
+        recommendation: "先保持只读，方便时再核对账户。",
+        deadline: null,
+      }],
+      watch_points: [],
+      agent_followups: [],
+    }));
+    const decision = collectInvestSignals({ baseDir: root, dbPath: investDb, now, windowHours: 24 });
+    expect(decision.items[0]!.id).toBe("invest-daily:20261130T163000-postclose-abc123:decision:choose-path");
+    expect(decision.items[0]!.urgent).toBeTrue();
+
+    writeFileSync(attentionPath, JSON.stringify({
+      attention_level: "none",
+      summary: "今天无需你操作。",
+      decision_points: [],
+      watch_points: [],
+      agent_followups: [{ id: "agent-task", title: "继续补证" }],
+    }));
+    const noAttention = collectInvestSignals({ baseDir: root, dbPath: investDb, now, windowHours: 24 });
+    expect(noAttention.items.map(i => i.id)).toEqual(["invest-draft:screenshot_draft_001"]);
 
     writeFileSync(join(root, "signals-events.jsonl"), JSON.stringify({
       event_id: "sig_risk001",

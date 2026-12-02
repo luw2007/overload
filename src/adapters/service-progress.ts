@@ -16,7 +16,7 @@ import {
   type ProgressRow,
   type ProgressView,
 } from "./progress";
-import { enqueueDelivery } from "./store";
+import { enqueueDelivery, recordOutboundMessage } from "./store";
 import type { ChannelAdapter, ChannelAddress, ProgressMessage } from "./types";
 
 const PROGRESS_TRANSITION_GAP_MS = 1000;
@@ -47,6 +47,7 @@ export type ProgressFlushContext = {
   isStopping: () => boolean;
   scheduleFlush?: (delayMs: number) => void;
   onOverflowEnqueued?: () => void;
+  webBaseUrl?: string;
 };
 
 export function projectProgressViewsOp(db: Database, clock: () => number): void {
@@ -100,10 +101,11 @@ function progressMessage(
   view: ProgressView,
   streamOnly = false,
   streamingProgress = false,
+  webBaseUrl?: string,
 ): ProgressMessage {
   const conversation = db
-    .query("SELECT address FROM conversations WHERE id=?")
-    .get(row.conversation_id) as { address: string };
+    .query("SELECT address,work_id FROM conversations WHERE id=?")
+    .get(row.conversation_id) as { address: string; work_id: string | null };
   const turn = streamingProgress
     ? (db.query("SELECT output FROM conversation_turns WHERE id=?").get(row.turn_id) as { output: string | null } | null)
     : null;
@@ -111,11 +113,16 @@ function progressMessage(
   const lines = view.summary.split("；").map((part) => "- " + part);
   const next = NEXT_STEP[view.state];
   if (next && !(streamingProgress && view.terminal && outputText)) lines.push("- 下一步：" + next);
+  const reviewUrl =
+    view.state === "stale" && webBaseUrl
+      ? `${webBaseUrl.replace(/\/$/, "")}${conversation.work_id ? `/work/${conversation.work_id}` : "/pulse"}`
+      : undefined;
   return {
     deliveryUuid: row.create_uuid,
     address: JSON.parse(conversation.address) as ChannelAddress,
     title: view.title,
     text: lines.join("\n"),
+    ...(reviewUrl ? { reviewUrl } : {}),
     ...(streamingProgress
       ? {
           state: view.state,
@@ -141,7 +148,7 @@ async function createProgressCard(
   ctx.progressCalls.push(now);
   const version = row.desired_version;
   const streaming = Boolean(channel.capabilities.streamingProgress);
-  const msg = progressMessage(ctx.db, row, view, false, streaming);
+  const msg = progressMessage(ctx.db, row, view, false, streaming, ctx.webBaseUrl);
   let receipt;
   try {
     receipt = await channel.createProgress!(msg);
@@ -155,6 +162,17 @@ async function createProgressCard(
       cardSequence: receipt.cardSequence ?? 0,
       streamedOutputLen: streaming ? (msg.outputText ?? "").length : 0,
       sentTitle: view.title,
+    });
+    const conv = ctx.db.query("SELECT work_id FROM conversations WHERE id=?").get(row.conversation_id) as { work_id: string | null } | null;
+    recordOutboundMessage(ctx.db, {
+      messageId: receipt.messageId,
+      chatId: msg.address.chatId,
+      rootMessageId: replyAnchor(msg.address) ?? null,
+      threadId: msg.address.threadId ?? null,
+      conversationId: row.conversation_id,
+      workId: conv?.work_id ?? null,
+      cardKind: "progress",
+      identityMode: "bot",
     });
     ctx.progressLast.set(row.turn_id, { at: done, state: view.state });
     return;
@@ -190,7 +208,7 @@ async function patchProgressCard(
   if (!claimed) return;
   ctx.progressCalls.push(now);
   const version = row.desired_version;
-  const msg = progressMessage(ctx.db, row, view, streamOnly, streaming);
+  const msg = progressMessage(ctx.db, row, view, streamOnly, streaming, ctx.webBaseUrl);
   if (streaming && row.card_id) {
     msg.allocateSequence = () => allocateProgressCardSequence(ctx.db, row.turn_id);
   }

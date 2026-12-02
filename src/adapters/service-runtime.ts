@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createWork, getAttention, getWork, upsertAttention } from "../control/store";
-import { observeAndProjectReceiptEffect, registerTarget } from "../decision-bot/mailbox";
+import { FREEFORM_OPTION, observeAndProjectReceiptEffect, registerTarget } from "../decision-bot/mailbox";
 import { dropSessionSecret, endGrantsForSession } from "../decision-bot/permission-grants";
 import { recordProgressActivity, recordProgressOutput } from "./progress";
 import { enqueueDelivery, type Conversation, type StoredTurn } from "./store";
@@ -48,7 +48,12 @@ export function recordRuntimeEventOp(
         return;
       }
       if (turn.state === "cancelling" && event.kind === "blocked") return;
-      if (event.kind === "blocked" && event.requestId && event.options?.length) {
+      const isFormMethod =
+        event.requestMethod === "input" ||
+        event.requestMethod === "editor" ||
+        Boolean(event.formFields?.length);
+      if (event.kind === "blocked" && event.requestId && (event.options?.length || isFormMethod)) {
+        const options = event.options?.length ? event.options : [FREEFORM_OPTION];
         let work = c.work_id ? getWork(db, c.work_id) : null;
         if (!work) {
           work = createWork(db, {
@@ -85,13 +90,15 @@ export function recordRuntimeEventOp(
           consumerOwner: "extension",
           approvalId: itemId,
           question: event.text ?? "Runtime requires a decision",
-          options: event.options,
+          options,
           effect: "runtime-native-answer",
           scope: { cwd: reference.cwd, gate: "native" },
           evidence: {
             request_id: event.requestId,
             session_id: event.sessionId,
             turn_id: turn.id,
+            ...(event.requestMethod ? { request_method: event.requestMethod } : {}),
+            ...(event.formFields?.length ? { form_fields: event.formFields } : {}),
           },
           expiresAt,
           workId: work.work_id,
@@ -110,7 +117,7 @@ export function recordRuntimeEventOp(
           trigger: "Runtime native request",
           impact: "Execution is held in the original session.",
           recommendation: null,
-          options: event.options,
+          options,
           owner: c.owner_id,
           expires_at: expiresAt,
           source_link: null,
@@ -123,6 +130,8 @@ export function recordRuntimeEventOp(
             turn_id: turn.id,
             request_id: event.requestId,
             target_version: target.targetVersion,
+            ...(event.requestMethod ? { request_method: event.requestMethod } : {}),
+            ...(event.formFields?.length ? { form_fields: event.formFields } : {}),
           },
         });
         db.run(

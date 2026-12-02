@@ -539,7 +539,7 @@ export async function runDailyBrief(
       '}',
       "",
       "筛选原则：",
-      `1. 优先覆盖 **Overload 内部高价值信号**（未决待决策请求、本机/devbox 正在运行或停滞的编码会话、未关闭异常通道），其次覆盖与已声明领域（${domainNames}/告警/明确指派任务）强相关的外部信号，以及 **投研内核（invest）** 的异常运行、盘后复盘结论、待核对截图或就绪草案（投研类至多占 1~2 条，严禁编造价格或给出自动下单建议）。`,
+      `1. 优先覆盖 **Overload 内部高价值信号**（未决待决策请求、本机/devbox 正在运行或停滞的编码会话、未关闭异常通道），其次覆盖与已声明领域（${domainNames}/告警/明确指派任务）强相关的外部信号，以及 **投研内核（invest）** 的异常运行、经结构化摘要确认的决策点/新增重要关注点、待核对截图或就绪草案（投研类至多占 1~2 条；普通“报告完成”、blocked/scenario_only 和 Agent 可自行补证项不得进入简报，严禁编造价格或给出自动下单建议）。`,
       "2. 精选 **3~5 条**最具行动价值的事项，彻底丢弃闲聊与无关群消息。",
       "",
       `采集概览：${sourceLine}`,
@@ -667,11 +667,11 @@ export async function runWatch(
           title: it.title.slice(0, 50),
           fact: it.summary.slice(0, 140),
           suggestion: isInvest
-            ? `建议立即由 Agent ${workspaceHint}按只读契约核查报告与阻塞项。`
+            ? `建议由 Agent ${workspaceHint}按只读契约核对决策证据、选项与时效。`
             : `建议立即由 Agent ${workspaceHint}核查上下文并给出可执行方案。`,
           actionLabel: isInvest ? "查看投研" : "立即接手",
           actionPrompt: isInvest
-            ? `请${workspaceHint}按 AGENTS.md 契约核查这条投研强信号（严禁自动下单或未经确认入库）：\n标题：${it.title}\n详情：${it.summary}`
+            ? `请${workspaceHint}按 AGENTS.md 契约只读核对这条投研决策信号的证据、选项、影响与有效期（严禁自动下单或未经确认入库）：\n标题：${it.title}\n详情：${it.summary}`
             : `请${workspaceHint}立即接手处理这条高优先信号：\n标题：${it.title}\n来源：${it.source}\n详情：${it.summary}`,
           ignoreRule: `忽略来自 ${it.source} 的类似提醒：${it.title.slice(0, 40)}`,
           sourceId: it.id,

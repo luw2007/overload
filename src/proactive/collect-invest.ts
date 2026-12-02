@@ -1,6 +1,6 @@
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { openSqliteDb } from "../shared/sqlite";
 import type { SignalItem, SourceSummary } from "./collect";
 
@@ -126,6 +126,28 @@ function readJsonFile(path: string): Record<string, unknown> | null {
   }
 }
 
+function recordItems(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object" && !Array.isArray(item))
+    : [];
+}
+
+function localRunFile(runDir: string, value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  return isAbsolute(value) ? value : join(runDir, value);
+}
+
+function attentionFailure(runId: string, day: string, occurredAt: string | undefined, reason: string): SignalItem {
+  return {
+    id: `invest-daily:${runId}:attention-contract`,
+    source: "invest",
+    title: `投研注意力摘要异常 (${day})`,
+    summary: clip(`${reason}；完整研究可能已生成，但不能据此打扰或要求用户决策。`, 220),
+    occurredAt,
+    urgent: true,
+  };
+}
+
 export function collectInvestSignals(options?: {
   baseDir?: string;
   dbPath?: string;
@@ -172,27 +194,72 @@ export function collectInvestSignals(options?: {
         const day = clip(result.today_asia_shanghai ?? tsRaw.slice(0, 10), 16);
         const gapCount = Number(result.gap_count ?? 0);
         const manifest = readJsonFile(join(dir, "manifest.json"));
-        const planRef = (manifest?.plan_ref as Record<string, unknown> | undefined)?.id;
-        const recRef = (manifest?.recommendation_ref as Record<string, unknown> | undefined)?.id;
-        const reportPath = clip(result.report_path ?? manifest?.report_path ?? "", 180);
+        const reportPath = clip(result.report_path ?? manifest?.report_path ?? "", 160);
         const isFailure = status !== "completed";
-        const isFreshPostclose = phase === "postclose" && (!Number.isFinite(tsMs) || now - tsMs <= 12 * 3600_000);
-        const details = [
-          `状态=${status}`,
-          Number.isFinite(gapCount) && gapCount > 0 ? `缺口=${gapCount}` : "",
-          planRef ? `计划=${clip(planRef, 48)}` : "",
-          recRef ? `建议=${clip(recRef, 48)}` : "",
-          reportPath ? `报告=${reportPath}` : "",
-        ].filter(Boolean).join(" | ");
-        items.push({
-          id: `invest-daily:${runId}`,
-          source: "invest",
-          title: isFailure ? `投研${phaseLabel}异常 (${day})` : `投研${phaseLabel}完成 (${day})`,
-          summary: clip(details, 220),
-          occurredAt: tsRaw || undefined,
-          urgent: isFailure || isFreshPostclose,
-        });
-        addedDaily++;
+        if (isFailure) {
+          items.push({
+            id: `invest-daily:${runId}:failed`,
+            source: "invest",
+            title: `投研${phaseLabel}异常 (${day})`,
+            summary: clip(`状态=${status}${Number.isFinite(gapCount) ? ` | 缺口=${gapCount}` : ""}${reportPath ? ` | 证据=${reportPath}` : ""}`, 220),
+            occurredAt: tsRaw || undefined,
+            urgent: true,
+          });
+          addedDaily++;
+          continue;
+        }
+
+        // A completed research run is audit evidence, not a human-attention event.
+        // New runners declare a validated attention.json; legacy completed runs are
+        // deliberately silent instead of being upgraded to urgent by recency alone.
+        const declaredAttention = result.attention_path ?? manifest?.attention_path;
+        if (!declaredAttention) continue;
+        const attentionPath = localRunFile(dir, declaredAttention);
+        const attention = attentionPath ? readJsonFile(attentionPath) : null;
+        if (!attention) {
+          items.push(attentionFailure(runId, day, tsRaw || undefined, "attention.json 缺失或无法解析"));
+          addedDaily++;
+          continue;
+        }
+        const level = String(attention.attention_level ?? "");
+        const decisions = recordItems(attention.decision_points);
+        const watches = recordItems(attention.watch_points);
+        const expectedLevel = decisions.length > 0 ? "decision" : watches.length > 0 ? "watch" : "none";
+        if (!(["none", "watch", "decision"].includes(level)) || level !== expectedLevel) {
+          items.push(attentionFailure(runId, day, tsRaw || undefined, `attention_level=${level || "missing"} 与决策/关注项不一致`));
+          addedDaily++;
+          continue;
+        }
+        if (level === "none") continue;
+
+        const attentionItems = level === "decision" ? decisions : watches;
+        for (const point of attentionItems) {
+          if (addedDaily >= 2) break;
+          const pointId = clip(point.id ?? `${level}-${addedDaily + 1}`, 80);
+          const title = clip(point.title ?? attention.summary ?? "未命名投研事项", 72);
+          const summary = level === "decision"
+            ? [
+                `要决定：${clip(point.decision, 76)}`,
+                `原因：${clip(point.why_now, 72)}`,
+                `建议：${clip(point.recommendation, 60)}`,
+                point.deadline ? `有效期：${clip(point.deadline, 32)}` : "",
+              ].filter(Boolean).join(" | ")
+            : [
+                `变化：${clip(point.change, 70)}`,
+                `影响：${clip(point.why_it_matters, 58)}`,
+                `升级条件：${clip(point.trigger, 58)}`,
+                `Agent下一步：${clip(point.agent_next_step, 54)}`,
+              ].filter(Boolean).join(" | ");
+          items.push({
+            id: `invest-daily:${runId}:${level}:${pointId}`,
+            source: "invest",
+            title: level === "decision" ? `投研待决策：${title}` : `投研关注：${title}`,
+            summary: clip(summary, 220),
+            occurredAt: tsRaw || undefined,
+            urgent: level === "decision",
+          });
+          addedDaily++;
+        }
       }
     }
 
@@ -218,14 +285,16 @@ export function collectInvestSignals(options?: {
             const snapCount = Number(result.snapshot_count ?? 0);
             const reportPath = clip(result.report_path ?? "", 180);
             const isFailure = status !== "completed";
-            items.push({
-              id: `invest-weekly:${runId}`,
-              source: "invest",
-              title: isFailure ? `每周观察池复盘异常 (${day})` : `每周观察池复盘完成 (${day})`,
-              summary: clip(`状态=${status} | 快照=${Number.isFinite(snapCount) ? snapCount : 0} | 缺口=${Number.isFinite(gapCount) ? gapCount : 0}${reportPath ? ` | 报告=${reportPath}` : ""}`, 220),
-              occurredAt: tsRaw || undefined,
-              urgent: isFailure,
-            });
+            if (isFailure) {
+              items.push({
+                id: `invest-weekly:${runId}:failed`,
+                source: "invest",
+                title: `每周观察池复盘异常 (${day})`,
+                summary: clip(`状态=${status} | 快照=${Number.isFinite(snapCount) ? snapCount : 0} | 缺口=${Number.isFinite(gapCount) ? gapCount : 0}${reportPath ? ` | 证据=${reportPath}` : ""}`, 220),
+                occurredAt: tsRaw || undefined,
+                urgent: true,
+              });
+            }
           }
         }
       }
@@ -246,15 +315,19 @@ export function collectInvestSignals(options?: {
           const orders = Array.isArray(payload.orders) ? payload.orders.length : 0;
           const blockers = Array.isArray(payload.blockers) ? payload.blockers.length : 0;
           const asOf = clip(payload.as_of ?? row.created_at.slice(0, 10), 16);
-          items.push({
-            id: `invest-plan:${row.id}`,
-            source: "invest",
-            title: `投研调仓草案 [${status}] (${asOf})`,
-            summary: clip(`id=${row.id} | status=${status} | 建议指令=${orders} | 阻塞项=${blockers}（仅供研究与人工审阅，无自动下单）`, 220),
-            occurredAt: row.created_at,
-            urgent: status === "ready" && orders > 0 && (!Number.isFinite(tsMs) || now - tsMs <= 12 * 3600_000),
-          });
-          break;
+          const feedbackAllowed = payload.feedback_allowed === true;
+          const mode = clip(payload.mode ?? "unknown", 24);
+          if (status === "ready" && mode === "account_plan" && feedbackAllowed && orders > 0) {
+            items.push({
+              id: `invest-plan:${row.id}`,
+              source: "invest",
+              title: `待人工审阅调仓草案 (${asOf})`,
+              summary: clip(`计划=${row.id} | 建议指令=${orders} | 阻塞项=${blockers}（仅供人工审阅，不代表下单授权）`, 220),
+              occurredAt: row.created_at,
+              urgent: !Number.isFinite(tsMs) || now - tsMs <= 12 * 3600_000,
+            });
+            break;
+          }
         }
 
         const draftRows = db.query(

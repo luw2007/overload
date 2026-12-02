@@ -17,6 +17,8 @@ import { CoordinatorWorkers } from "./worker-runtime";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { loadWebConfig, startWebServer } from "../web/server";
+import { executeUndoToken } from "./personal-tools";
+import { lookupOutboundMessage, recordOutboundMessage } from "./store";
 
 type AuthorizationEntry = ChannelIdentity & {
  ownerId: string;
@@ -204,6 +206,13 @@ async function startLockedDaemon(
   appId: app.app_id,
   appSecret: app.app_secret,
   instanceId: required("FEISHU_INSTANCE_ID"),
+  controlPath: process.env.OVERLOAD_ANSWERS_PATH,
+  lookupOutbound: (id) => (db ? lookupOutboundMessage(db, id) : null),
+  recordOutbound: (entry) => { if (db) recordOutboundMessage(db, entry); },
+  executeUndo: (token) => (db ? executeUndoToken(db, token) : { ok: false, summary: "数据库未就绪" }),
+  botOpenId: process.env.FEISHU_BOT_OPEN_ID,
+  ambientWake: process.env.OVERLOAD_AMBIENT_WAKE === "1",
+  followOpenIds: process.env.OVERLOAD_VIP_OPEN_IDS?.split(",").filter(Boolean),
  });
  const runtime = selectFactory(
   runtimeRegistry,
@@ -279,6 +288,19 @@ async function startLockedDaemon(
   model: process.env.OVERLOAD_PI_MODEL,
   allowedModels:
    process.env.OVERLOAD_PI_ALLOWED_MODELS?.split(",").filter(Boolean),
+  webBaseUrl: process.env.OVERLOAD_WEB_PORT ? `http://127.0.0.1:${process.env.OVERLOAD_WEB_PORT}` : undefined,
+  ownerDmAddress: (ownerId, instanceId, tenantId, excludeChatId) => {
+   const dm = entries.find(
+    (entry) =>
+     entry.appId === app.app_id &&
+     entry.ownerId === ownerId &&
+     entry.instanceId === instanceId &&
+     entry.tenantId === tenantId &&
+     entry.role !== "requester" &&
+     entry.chatId !== excludeChatId,
+   );
+   return dm ? { instanceId, tenantId, chatId: dm.chatId } : null;
+  },
   authorize: (identity, address) => {
    const entry = entries.find(
     (entry) =>

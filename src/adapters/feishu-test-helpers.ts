@@ -20,6 +20,8 @@ export class FakeFeishuTransport implements FeishuTransport {
   sendError: unknown = null;
   streamError: unknown = null;
   connectPromise: Promise<void> = Promise.resolve();
+  readonly chats = new Map<string, Record<string, unknown>>();
+  readonly chatMessages = new Map<string, Array<Record<string, unknown>>>();
   private cardSeq = 0;
 
   get updates(): Array<{ messageId: string; card: Record<string, unknown> }> {
@@ -53,7 +55,17 @@ export class FakeFeishuTransport implements FeishuTransport {
   readonly client = {
     im: {
       v1: {
+        chat: {
+          get: async (payload: { path: { chat_id: string } }) => ({
+            code: 0,
+            data: this.chats.get(payload.path.chat_id) ?? { chat_id: payload.path.chat_id, chat_mode: "group" },
+          }),
+        },
         message: {
+          list: async (payload: { params: { container_id: string; page_size?: number } }) => ({
+            code: 0,
+            data: { items: (this.chatMessages.get(payload.params.container_id) ?? []).slice(0, payload.params.page_size ?? 20) },
+          }),
           get: async (payload: { path: { message_id: string } }) => {
             this.cardReads.push(payload.path.message_id);
             const original = this.originalCards.get(payload.path.message_id);

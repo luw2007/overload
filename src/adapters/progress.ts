@@ -51,7 +51,7 @@ export type ProgressRow = {
  created_at: number;
  updated_at: number;
 };
-export type ProgressTurn = { state: string; reason: string | null; created_at: number };
+export type ProgressTurn = { state: string; reason: string | null; created_at: number; started_at?: number | null };
 export type GateOutcome = "expired" | "denied" | "cancelled";
 // gate: an action gate of this turn closed without the gated tool running; set by projectProgress.
 export type ProgressContext = { now: number; openDecision: boolean; gate?: GateOutcome | null };
@@ -164,12 +164,13 @@ export function computeProgressView(
 // The card is only worth creating once the turn has outlived the queue-latency noise, and never for a
 // silent turn or one that is already final.
 export function progressCreateAllowed(
- turn: Pick<ProgressTurn, "state" | "created_at">,
+ turn: Pick<ProgressTurn, "state" | "created_at" | "started_at">,
  now: number,
  silent: boolean,
  hasOutput = false,
 ): boolean {
- return !silent && !TERMINAL_TURNS.has(turn.state) && (hasOutput || now - turn.created_at >= CREATE_DELAY_MS);
+ const baseAt = turn.started_at ?? turn.created_at;
+ return !silent && !TERMINAL_TURNS.has(turn.state) && (hasOutput || now - baseAt >= CREATE_DELAY_MS);
 }
 
 const getRow = (db: Database, turnId: string) =>
@@ -302,14 +303,14 @@ export function listDueProgress(
 ): ProgressRow[] {
  const rows = db
   .query(
-   "SELECT p.*,t.state turn_state,t.created_at turn_created_at,LENGTH(COALESCE(t.output,'')) output_len FROM channel_progress p JOIN conversation_turns t ON t.id=p.turn_id WHERE p.degraded=0 AND p.next_at<=? AND p.create_state IN ('none','sent') AND (p.desired_version>p.sent_version OR (p.create_state='sent' AND LENGTH(COALESCE(t.output,''))>p.streamed_output_len)) ORDER BY p.next_at,p.turn_id",
+   "SELECT p.*,t.state turn_state,t.created_at turn_created_at,t.started_at turn_started_at,LENGTH(COALESCE(t.output,'')) output_len FROM channel_progress p JOIN conversation_turns t ON t.id=p.turn_id WHERE p.degraded=0 AND p.next_at<=? AND p.create_state IN ('none','sent') AND (p.desired_version>p.sent_version OR (p.create_state='sent' AND LENGTH(COALESCE(t.output,''))>p.streamed_output_len)) ORDER BY p.next_at,p.turn_id",
   )
-  .all(now) as (ProgressRow & { turn_state: string; turn_created_at: number; output_len: number })[];
+  .all(now) as (ProgressRow & { turn_state: string; turn_created_at: number; turn_started_at: number | null; output_len: number })[];
  const due: ProgressRow[] = [];
- for (const { turn_state, turn_created_at, output_len, ...row } of rows) {
+ for (const { turn_state, turn_created_at, turn_started_at, output_len, ...row } of rows) {
   if (
    row.create_state === "none" &&
-   !progressCreateAllowed({ state: turn_state, created_at: turn_created_at }, now, silentTurn(row.turn_id), output_len > 0)
+   !progressCreateAllowed({ state: turn_state, created_at: turn_created_at, started_at: turn_started_at }, now, silentTurn(row.turn_id), output_len > 0)
   )
    continue;
   due.push(row);

@@ -8,7 +8,7 @@ import { loadProactiveConfig } from "../proactive/types";
 import { GRANT_ITEM_PREFIX } from "./grant-cards";
 import { replyAnchor } from "./feishu";
 import { recordOutboundMessage, type Conversation } from "./store";
-import type { ChannelAdapter, ChannelAddress, ChannelMessage, SessionHandle, SessionReference } from "./types";
+import type { ChannelAdapter, ChannelAddress, ChannelMessage, DecisionFormField, SessionHandle, SessionReference } from "./types";
 
 export async function consumeProactiveOutboxOp(
   db: Database,
@@ -283,6 +283,12 @@ export function projectCardsOp(db: Database): void {
             ? item.options
             : [],
         state,
+        ...(typeof item.evidence.request_method === "string"
+          ? { requestMethod: item.evidence.request_method as "select" | "confirm" | "input" | "editor" }
+          : {}),
+        ...(Array.isArray(item.evidence.form_fields)
+          ? { formFields: item.evidence.form_fields as DecisionFormField[] }
+          : {}),
         ...(item.item_id.startsWith(GRANT_ITEM_PREFIX)
           ? { detail: item.impact }
           : item.item_id.startsWith("proactive:")

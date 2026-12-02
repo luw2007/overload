@@ -937,7 +937,7 @@ P0 使用当前兼容卡片格式，不升级 JSON 2.0。建议：
 
 * completed 替换为 DONE；
 
-* failed/unknown/cancelled 使用经真实飞书验证的失败状态；
+* failed/unknown/cancelled 使用经真实飞书验证的 `ERROR` 失败状态（185 白名单枚举）；
 
 * reaction 失败只重试 reaction，不影响结果消息和进度卡。
 

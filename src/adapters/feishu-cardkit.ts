@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { buildCollapsibleDetailElement, buildDecisionFormElement, isFormDecision } from "./feishu-forms";
 import { decisionLines, field, GATE_LABELS, record, requiredString } from "./feishu-helpers";
 import type { ChannelMessage } from "./types";
 
@@ -198,39 +199,46 @@ export function buildDecisionCard(message: ChannelMessage): FeishuCardJson2 {
   const decision = message.decision;
   if (!decision) throw new Error("decision_required");
   const gate = decision.options.includes("approve") && decision.options.includes("deny");
+  const formMode = isFormDecision(decision) && !message.terminal && decision.options.length > 0;
   const labels: string[] = [];
-  const columns = decision.options.map((answer) => {
-    const label =
-      gate || !["approve", "deny"].includes(answer)
-        ? (GATE_LABELS[answer] ?? answer)
-        : answer;
-    labels.push(label);
-    const type =
-      answer === "approve" || answer === "confirm_full_access"
-        ? "primary"
-        : answer === "deny" || answer === "revoke"
-          ? "danger"
-          : "default";
-    return {
-      tag: "column",
-      width: "auto",
-      elements: [
-        cardCallbackButton({
-          label,
-          type,
-          value: {
-            itemId: decision.itemId,
-            revision: decision.revision,
-            materialFingerprint: decision.materialFingerprint,
-            answer,
-            threadId: message.address.threadId,
-            rootMessageId: message.address.rootMessageId,
-          },
-        }),
-      ],
-    };
-  });
+  const columns = formMode
+    ? []
+    : decision.options.map((answer) => {
+        const label =
+          gate || !["approve", "deny"].includes(answer)
+            ? (GATE_LABELS[answer] ?? answer)
+            : answer;
+        labels.push(label);
+        const type =
+          answer === "approve" || answer === "confirm_full_access"
+            ? "primary"
+            : answer === "deny" || answer === "revoke"
+              ? "danger"
+              : "default";
+        return {
+          tag: "column",
+          width: "auto",
+          elements: [
+            cardCallbackButton({
+              label,
+              type,
+              value: {
+                itemId: decision.itemId,
+                revision: decision.revision,
+                materialFingerprint: decision.materialFingerprint,
+                answer,
+                threadId: message.address.threadId,
+                rootMessageId: message.address.rootMessageId,
+              },
+            }),
+          ],
+        };
+      });
+  if (formMode) labels.push("提交");
 
+  const longDetail = Boolean(
+    decision.detail && (decision.detail.length > 240 || decision.detail.split("\n").length > 4),
+  );
   const tag = decisionStateTag(decision.state);
   return {
     schema: "2.0",
@@ -255,19 +263,22 @@ export function buildDecisionCard(message: ChannelMessage): FeishuCardJson2 {
         {
           tag: "markdown",
           element_id: DECISION_BODY_ELEMENT_ID,
-          content: decisionLines(decision, labels).join("\n"),
+          content: decisionLines(decision, labels, longDetail).join("\n"),
         },
-        ...(columns.length
-          ? [
-              { tag: "hr" },
-              {
-                tag: "column_set",
-                flex_mode: "none",
-                horizontal_spacing: "8px",
-                columns,
-              },
-            ]
-          : []),
+        ...(longDetail && decision.detail ? [buildCollapsibleDetailElement(decision.detail)] : []),
+        ...(formMode
+          ? [{ tag: "hr" }, buildDecisionFormElement(message)]
+          : columns.length
+            ? [
+                { tag: "hr" },
+                {
+                  tag: "column_set",
+                  flex_mode: "none",
+                  horizontal_spacing: "8px",
+                  columns,
+                },
+              ]
+            : []),
       ],
     },
   };
@@ -289,6 +300,7 @@ export function buildTurnStreamCard(params: {
   outputText?: string;
   state?: string;
   streaming: boolean;
+  reviewUrl?: string;
 }): FeishuCardJson2 {
   const hasOutput = Boolean(params.outputText && params.outputText.length > 0);
   const summaryContent = summarizeText(params.outputText, params.title);
@@ -344,6 +356,9 @@ export function buildTurnStreamCard(params: {
       element_id: PROGRESS_STATUS_ELEMENT_ID,
       content: params.statusText,
     });
+  }
+  if (params.state === "stale" && params.reviewUrl) {
+    elements.push({ tag: "markdown", content: `[查看 Web 现场](${params.reviewUrl})` });
   }
   return {
     schema: "2.0",

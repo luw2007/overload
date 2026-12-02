@@ -54,7 +54,7 @@ test("event iterator loss delivers one unknown result, clears reaction, and fenc
     expect(f.sent).toHaveLength(1);
     expect(f.sent[0]).toMatchObject({ replyTo: "om_source", importance: "important", terminal: true });
     expect(f.sent[0].text).not.toContain("partial secret output");
-    expect(f.reactions.filter(reaction => reaction.startsWith("om_source:"))).toEqual(["om_source:add:GoGoGo", "om_source:removed"]);
+    expect(f.reactions.filter(reaction => reaction.startsWith("om_source:"))).toEqual(["om_source:add:GoGoGo", "om_source:removed", "om_source:add:ERROR"]);
     expect(f.db.query("SELECT COUNT(*) n FROM channel_deliveries WHERE business_key LIKE 'result:%:unknown'").get()).toEqual({ n: 1 });
   } finally { await f.close(); }
 });

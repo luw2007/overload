@@ -1,10 +1,5 @@
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { ProactiveCardStore } from "../proactive/card-state";
-import { loadDomains, matchDomainForSignal } from "../proactive/domains";
-import { MessageFilterStore } from "../proactive/message-filters";
 import { ProactiveStore } from "../proactive/store";
-import { SignalTriageRuleStore } from "../proactive/triage-rules";
 import { loadProactiveConfig } from "../proactive/types";
 import {
   assertOkResponse,
@@ -37,7 +32,6 @@ import {
   derivedUuid,
   field,
   isCardKitPermissionError,
-  isEntityExpiredError,
   isSequenceMismatchError,
   isStreamingClosedError,
   isStreamingTimeoutError,
@@ -45,7 +39,6 @@ import {
   rawIdentity,
   receipt,
   receivedAt,
-  record,
   replyAnchor,
   requiredString,
   type FeishuChannelConfig,
@@ -55,7 +48,11 @@ import {
   type FeishuTransport,
   type FeishuTransportFactory,
 } from "./feishu-helpers";
-import { lookupOutboundMessage, recordOutboundMessage } from "./store";
+import { FORM_SUBMIT_ANSWER, decodeFormAnswer, extractFormValue } from "./feishu-forms";
+import { handleProactiveCardAction } from "./feishu-proactive-action";
+import { decideFeishuRoute } from "./feishu-route";
+import { ChatModeCache, classifyChatMode, decideFeishuEntity, resolveFeishuQuote } from "./feishu-topology";
+import { lookupOutboundMessage, type OutboundLedgerEntry } from "./store";
 import type {
   ChannelAdapter,
   ChannelAddress,
@@ -90,6 +87,7 @@ export class FeishuChannel implements ChannelAdapter {
   private cardkitPermissionWarned = false;
   private readonly proactiveCardQueues = new Map<string, Promise<unknown>>();
   private readonly backgroundTasks = new Set<Promise<void>>();
+  private readonly chatModeCache = new ChatModeCache();
 
   constructor(readonly config: FeishuChannelConfig) {
     this.instanceId = config.instanceId;
@@ -116,343 +114,22 @@ export class FeishuChannel implements ChannelAdapter {
     action: FeishuSdkAction,
     requested: Record<string, unknown>,
   ): Promise<FeishuCardCallbackResponse> {
-    const identity = rawIdentity(
-      action.raw,
-      `card:${action.messageId}:${action.operator.openId}:${JSON.stringify(action.action.value)}`,
+    return handleProactiveCardAction(
+      {
+        instanceId: this.instanceId,
+        config: this.config,
+        client: this.transport.client,
+        accept: this.accept,
+        sendPlainCardOrFallback: (address, replyTo, card, fallbackText, uuid) =>
+          this.sendPlainCardOrFallback(address, replyTo, card, fallbackText, uuid),
+        enqueueProactiveCardUpdate: (messageId, task) =>
+          this.enqueueProactiveCardUpdate(messageId, task),
+        trackBackground: (task) => this.trackBackground(task),
+        withSequenceRetry: (nextSeq, op) => this.withSequenceRetry(nextSeq, op),
+      },
+      action,
+      requested,
     );
-    const chatId = requiredString(action.chatId, "chat");
-    const messageId = requiredString(action.messageId, "message");
-    const userId = requiredString(action.operator.openId, "operator");
-    const authFile = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
-    const authorized = (() => {
-      if (!authFile) return false;
-      try {
-        const rows = JSON.parse(readFileSync(authFile, "utf8")) as Array<{
-          appId?: string;
-          instanceId?: string;
-          tenantId?: string;
-          userId?: string;
-          chatId?: string;
-          role?: string;
-        }>;
-        return rows.some(
-          (r) =>
-            r.appId === this.config.appId &&
-            r.instanceId === this.instanceId &&
-            r.tenantId === identity.tenantId &&
-            r.userId === userId &&
-            r.chatId === chatId &&
-            (r.role === undefined || r.role === "owner"),
-        );
-      } catch {
-        return false;
-      }
-    })();
-    if (!authorized) {
-      return toastResponse("warning", "仅会话 Owner 可以操作此卡片。");
-    }
-
-    const cfg = loadProactiveConfig(this.config.proactiveStateDir, { controlPath: this.config.controlPath });
-    const store = new ProactiveStore(cfg.stateDir, { controlPath: cfg.controlPath });
-    const cards = new ProactiveCardStore(store.database);
-    const client = this.transport.client;
-    try {
-      if (!cards.has(messageId)) {
-        const response = await client.im.v1.message.get({ path: { message_id: messageId } });
-        assertOkResponse(response);
-        const items = field(field(response, "data"), "items");
-        const message = Array.isArray(items) ? items[0] : undefined;
-        if (field(message, "chat_id") !== chatId || field(message, "msg_type") !== "interactive")
-          throw new Error("Original card message is unavailable");
-        const content = field(field(message, "body"), "content");
-        if (typeof content !== "string") throw new Error("Original card document is unavailable");
-        let parsed: Record<string, unknown>;
-        try {
-          parsed = record(JSON.parse(content));
-        } catch {
-          throw new Error("Original card document is unavailable");
-        }
-        const bodyObj = field(parsed, "body");
-        const hasElements =
-          Array.isArray(parsed.elements) ||
-          (bodyObj && typeof bodyObj === "object" && Array.isArray((bodyObj as Record<string, unknown>).elements));
-        if (parsed.type === "card" || !hasElements) {
-          return toastResponse(
-            "warning",
-            "该简报卡片未在本实例注册或已过期，请前往 Web Pulse 查看与操作。",
-          );
-        }
-        cards.register(messageId, parsed);
-      }
-
-      const choice = cards.select(messageId, requested);
-      const value = choice.action;
-      let toastType: "success" | "error" | "info" = choice.fresh ? "success" : "info";
-      let toastText = choice.fresh ? "操作已完成" : "该项已处理";
-
-      if (choice.fresh || (choice.phase === "selected" && value.actionType === "filter_messages")) {
-        try {
-          if (value.actionType === "filter_messages") {
-            store.atomic(() => {
-              if (
-                typeof value.observationId !== "string" ||
-                (value.filterKind !== "chat" && value.filterKind !== "similar")
-              )
-                throw new Error("无效的消息屏蔽选项");
-              const observation = store.getObservation(value.observationId);
-              if (!observation) throw new Error("原消息记录已不可用，请在 Pulse 中重新选择");
-              const rule = new MessageFilterStore(store.database).addFromObservation(
-                observation,
-                value.filterKind,
-              );
-              const detail =
-                rule.kind === "chat"
-                  ? `已屏蔽群「${rule.chatName || rule.chatId}」的后续消息（含高优消息）；可在 Pulse 设置解除。`
-                  : "已屏蔽各群中的相似内容；新增紧急风险标记不屏蔽，可在 Pulse 设置解除。";
-              cards.finish(messageId, choice.key, "succeeded", detail);
-              toastText = rule.kind === "chat" ? "已屏蔽此群后续消息" : "已屏蔽相似内容";
-            });
-          } else if (
-            value.actionType === "ignore" &&
-            typeof value.ignoreRule === "string" &&
-            value.ignoreRule.trim()
-          ) {
-            const rule = value.ignoreRule.trim().slice(0, 160);
-            const created = new SignalTriageRuleStore(store.database).addRule({
-              source: typeof value.source === "string" ? value.source : undefined,
-              pattern: rule,
-              effect: "mute",
-              createdBy: userId,
-              sourceMessageId: messageId,
-            });
-            cards.finish(messageId, choice.key, "succeeded", `已写入结构化忽略规则：${created.pattern}`, {
-              ruleId: created.ruleId,
-            });
-            toastText = "已写入忽略规则";
-          } else if (
-            value.actionType === "revoke_triage_rule" &&
-            typeof value.ruleId === "string" &&
-            value.ruleId.trim()
-          ) {
-            const revoked = new SignalTriageRuleStore(store.database).revokeRule(value.ruleId.trim());
-            cards.revoke(
-              messageId,
-              choice.key,
-              `已撤销忽略规则${revoked ? `：${revoked.pattern}` : ""}`,
-            );
-            toastText = "已撤销忽略规则";
-          } else if (
-            value.actionType === "dispatch" &&
-            typeof value.prompt === "string" &&
-            value.prompt.trim()
-          ) {
-            const promptText = value.prompt.trim();
-            const label =
-              typeof value.label === "string" && value.label.trim() ? value.label.trim() : "主动派发事项";
-            const domains = loadDomains(cfg.stateDir, cfg.sources.repositories);
-            const sourceStr = typeof value.source === "string" ? value.source : "proactive";
-            const matchedDomain =
-              (typeof value.domainId === "string" ? domains.find((d) => d.id === value.domainId) : undefined) ??
-              matchDomainForSignal({ source: sourceStr, title: label, summary: promptText }, domains);
-            const targetCwd =
-              (typeof value.cwd === "string" && value.cwd.trim() ? value.cwd.trim() : undefined) ??
-              matchedDomain?.cwd;
-            const obs =
-              typeof value.sourceId === "string" && value.sourceId
-                ? store.getObservationByExternalId(sourceStr, value.sourceId) ??
-                  store.getObservation(value.sourceId)
-                : undefined;
-            const spawnedTask = store.createTask({
-              title: label,
-              description: promptText,
-              category: "dispatch",
-              authority: "owner_instruction",
-              status: "inbox",
-              sourceIds: obs ? [obs.id] : [],
-              workspaceKey: matchedDomain?.id,
-              cwd: targetCwd,
-              origin: {
-                source_kind: sourceStr,
-                source_ids: obs ? [obs.id] : typeof value.sourceId === "string" ? [value.sourceId] : [],
-                verbatim_text: obs
-                  ? `[${obs.source}:${obs.externalId}] ${obs.title}\n${obs.body}`
-                  : `${label}\n${promptText}`,
-                ...(matchedDomain?.id ? { workspace_key: matchedDomain.id } : {}),
-                ...(targetCwd ? { cwd: targetCwd } : {}),
-                created_by: userId,
-              },
-            });
-            const spawnUuid =
-              "ovspawn-" +
-              createHash("sha256").update(`${messageId}:${choice.key}`).digest("hex").slice(0, 32);
-            const spawnCard = buildSpawnRootCard({
-              label,
-              sourceMessageId: messageId,
-              targetCwd,
-              promptText,
-            });
-            const spawnAddr: ChannelAddress = {
-              instanceId: this.instanceId,
-              tenantId: identity.tenantId,
-              chatId,
-            };
-            const accept = this.accept;
-            const bgTask = (async () => {
-              let outcome: "succeeded" | "failed" = "succeeded";
-              let detail = "";
-              const bgStore = new ProactiveStore(cfg.stateDir, { controlPath: cfg.controlPath });
-              try {
-                try {
-                  const sent = await this.sendPlainCardOrFallback(
-                    spawnAddr,
-                    undefined,
-                    spawnCard,
-                    promptText,
-                    spawnUuid,
-                  );
-                  const spawnRootMessageId = sent.messageId;
-                  recordOutboundMessage(bgStore.database, {
-                    messageId: spawnRootMessageId,
-                    chatId,
-                    rootMessageId: spawnRootMessageId,
-                    workId: spawnedTask.id,
-                    cardKind: "spawn_root",
-                    identityMode: "bot",
-                  });
-                  await accept!({
-                    kind: "message",
-                    eventId: identity.eventId,
-                    identity: { instanceId: this.instanceId, tenantId: identity.tenantId, userId },
-                    address: {
-                      instanceId: this.instanceId,
-                      tenantId: identity.tenantId,
-                      chatId,
-                      rootMessageId: spawnRootMessageId,
-                    },
-                    messageId: spawnRootMessageId,
-                    text: promptText,
-                    receivedAt: Date.now(),
-                    ...(targetCwd ? { cwd: targetCwd } : {}),
-                    spawnedWorkId: spawnedTask.id,
-                  });
-                  detail = `已开启独立事项话题（${spawnRootMessageId.slice(0, 14)}…）并在目标工作区推进。`;
-                } catch (error) {
-                  outcome = "failed";
-                  const errText = error instanceof Error ? error.message : String(error);
-                  detail = `操作未完成或结果未确认：${errText}。不会自动重试，请在原现场核查。`;
-                  bgStore.addEvent("proactive_card_action_failed", errText, messageId);
-                }
-                await this.enqueueProactiveCardUpdate(messageId, async () => {
-                  const bgCards = new ProactiveCardStore(bgStore.database);
-                  bgCards.finish(messageId, choice.key, outcome, detail);
-                  const rendered = bgCards.render(messageId);
-                  const meta = bgCards.getCardMeta(messageId);
-                  if (meta?.cardId) {
-                    try {
-                      await this.withSequenceRetry(
-                        () => bgCards.advanceCardSequence(messageId),
-                        (nextSeq) =>
-                          updateCardEntity(
-                            client.cardkit.v1,
-                            meta.cardId!,
-                            rendered,
-                            nextSeq,
-                            derivedUuid(`pa-${messageId}`, `-${nextSeq}`),
-                          ),
-                      );
-                    } catch (error) {
-                      if (isEntityExpiredError(error)) {
-                        bgStore.addEvent("proactive_card_expired", "card_entity_expired", messageId);
-                      } else {
-                        bgStore.addEvent(
-                          "proactive_card_update_failed",
-                          error instanceof Error ? error.message : String(error),
-                          messageId,
-                        );
-                      }
-                    }
-                  } else {
-                    try {
-                      const patchRes = await client.im.v1.message.patch({
-                        path: { message_id: messageId },
-                        data: { content: JSON.stringify(rendered) },
-                      });
-                      assertOkResponse(patchRes);
-                    } catch (error) {
-                      bgStore.addEvent(
-                        "proactive_card_update_failed",
-                        error instanceof Error ? error.message : String(error),
-                        messageId,
-                      );
-                    }
-                  }
-                });
-              } finally {
-                bgStore.close();
-              }
-            })();
-            this.trackBackground(bgTask);
-            return toastResponse("success", "已受理，正在创建独立事项话题…");
-          } else {
-            throw new Error("无效的卡片操作");
-          }
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          cards.finish(
-            messageId,
-            choice.key,
-            "failed",
-            `操作未完成或结果未确认：${detail}。不会自动重试，请在原现场核查。`,
-          );
-          store.addEvent("proactive_card_action_failed", detail, messageId);
-          toastType = "error";
-          toastText = `操作未完成：${detail.slice(0, 60)}`;
-        }
-      }
-
-      const rendered = cards.render(messageId);
-      const meta = cards.getCardMeta(messageId);
-      if (meta?.cardId) {
-        try {
-          await this.withSequenceRetry(
-            () => cards.advanceCardSequence(messageId),
-            (nextSeq) =>
-              updateCardEntity(
-                client.cardkit.v1,
-                meta.cardId!,
-                rendered,
-                nextSeq,
-                derivedUuid(`pa-${messageId}`, `-${nextSeq}`),
-              ),
-          );
-        } catch (error) {
-          if (isEntityExpiredError(error)) {
-            store.addEvent("proactive_card_expired", "card_entity_expired", messageId);
-            return toastResponse(
-              "warning",
-              "该卡片已超过飞书 14 天有效期，操作已记录，请前往 Web Pulse 查看最新状态。",
-            );
-          }
-          throw error;
-        }
-        return toastResponse(toastType, toastText);
-      }
-      const patchRes = await client.im.v1.message.patch({
-        path: { message_id: messageId },
-        data: { content: JSON.stringify(rendered) },
-      });
-      assertOkResponse(patchRes);
-      return toastResponse(toastType, toastText);
-    } catch (error) {
-      store.addEvent(
-        "proactive_card_update_failed",
-        error instanceof Error ? error.message : String(error),
-        messageId,
-      );
-      throw error;
-    } finally {
-      store.close();
-    }
   }
 
   async addReaction(messageId: string, emojiType: string): Promise<string> {
@@ -587,34 +264,81 @@ export class FeishuChannel implements ChannelAdapter {
 
   private async handleMessage(message: FeishuSdkMessage): Promise<void> {
     if (!this.accept) return;
-    if (message.chatType === "group" && !message.mentionedBot) return;
     const identity = rawIdentity(message.raw, message.messageId);
     // Support both nested raw envelopes (raw.event.message) and EventDispatcher flattened payloads (raw.message).
-    const rawMsg = field(field(message.raw, "event"), "message") ?? field(message.raw, "message");
+    const rawEvent = field(message.raw, "event");
+    const rawMsg = field(rawEvent, "message") ?? field(message.raw, "message");
+    const rawSender = field(rawEvent, "sender") ?? field(message.raw, "sender");
+    const senderType = typeof field(rawSender, "sender_type") === "string" ? String(field(rawSender, "sender_type")) : undefined;
     const parentId = typeof field(rawMsg, "parent_id") === "string" ? String(field(rawMsg, "parent_id")) : undefined;
-    let ledgerRoot: string | undefined;
-    if (parentId || message.rootId) {
-      try {
-        const cfg = loadProactiveConfig(this.config.proactiveStateDir, { controlPath: this.config.controlPath });
-        const store = new ProactiveStore(cfg.stateDir, { controlPath: cfg.controlPath });
+    const quotedSender = field(rawMsg, "quoted_sender") ?? field(field(rawMsg, "parent"), "sender");
+    const quotedSenderType =
+      typeof field(quotedSender, "sender_type") === "string" ? String(field(quotedSender, "sender_type")) : undefined;
+    const quotedSenderId =
+      typeof field(field(quotedSender, "sender_id"), "open_id") === "string"
+        ? String(field(field(quotedSender, "sender_id"), "open_id"))
+        : typeof field(quotedSender, "id") === "string"
+          ? String(field(quotedSender, "id"))
+          : undefined;
+    const chatId = requiredString(message.chatId, "chat");
+    const chatMode = await classifyChatMode(
+      chatId,
+      message.chatType,
+      this.transport.client.im.v1,
+      this.chatModeCache,
+    );
+    const lookupOutbound =
+      this.config.lookupOutbound ??
+      ((id: string) => {
         try {
-          const hit =
-            (parentId && lookupOutboundMessage(store.database, parentId)) ||
-            (message.rootId && lookupOutboundMessage(store.database, message.rootId));
-          if (hit?.root_message_id) ledgerRoot = hit.root_message_id;
-          else if (hit?.card_kind === "spawn_root") ledgerRoot = hit.message_id;
-        } finally {
-          store.close();
+          const cfg = loadProactiveConfig(this.config.proactiveStateDir, { controlPath: this.config.controlPath });
+          const store = new ProactiveStore(cfg.stateDir, { controlPath: cfg.controlPath });
+          try {
+            return lookupOutboundMessage(store.database, id);
+          } finally {
+            store.close();
+          }
+        } catch {
+          return null;
         }
-      } catch {}
-    }
-    const rootMessageId =
-      ledgerRoot ?? message.rootId ?? (message.chatType === "group" ? message.messageId : undefined);
-    const threadId = message.threadId;
+      });
+    const quoteTrace = resolveFeishuQuote({
+      chatMode,
+      rootId: message.rootId,
+      parentId,
+      threadId: message.threadId,
+      quotedSenderType,
+      quotedSenderId,
+      botOpenId: this.config.botOpenId,
+      lookupOutbound,
+    });
+    if (quoteTrace.kind === "foreign_bot") return;
+    const inKnownThread = (quoteTrace.kind === "in_thread" || quoteTrace.kind === "cross_thread") && quoteTrace.fromLedger;
+    const route = decideFeishuRoute({
+      chatMode,
+      senderType,
+      senderId: message.senderId,
+      botOpenId: this.config.botOpenId,
+      mentionedBot: message.mentionedBot,
+      inKnownThread,
+      ambientWake: this.config.ambientWake,
+      followOpenIds: this.config.followOpenIds ? new Set(this.config.followOpenIds) : undefined,
+      text: message.content ?? "",
+    });
+    if (route.action === "ignore") return;
+    const entity = decideFeishuEntity({
+      chatMode,
+      messageId: message.messageId,
+      rootId: message.rootId,
+      threadId: message.threadId,
+      quoteTrace,
+    });
+    const rootMessageId = entity.rootMessageId;
+    const threadId = entity.threadId;
     const address: ChannelAddress = {
       instanceId: this.instanceId,
       tenantId: identity.tenantId,
-      chatId: requiredString(message.chatId, "chat"),
+      chatId,
       ...(rootMessageId ? { rootMessageId } : {}),
       ...(threadId ? { threadId } : {}),
     };
@@ -632,6 +356,9 @@ export class FeishuChannel implements ChannelAdapter {
         messageId: requiredString(message.messageId, "message"),
         text: requiredString(message.content, "content"),
         receivedAt: receivedAt(message.createTime),
+        chatMode,
+        ...(entity.kind === "reuse_thread" && entity.workId ? { quotedWorkId: entity.workId } : {}),
+        ...(entity.kind === "reuse_thread" && entity.crossThreadQuoteId ? { crossThreadQuoteId: entity.crossThreadQuoteId } : {}),
       });
     } catch (error) {
       if (error instanceof Error && error.message === "unauthorized_channel_identity") {
@@ -658,15 +385,73 @@ export class FeishuChannel implements ChannelAdapter {
         this.handleProactiveAction(action, value),
       );
     }
-    const itemId = requiredString(value.itemId, "item_id");
-    const revision = value.revision;
-    if (typeof revision !== "number" || !Number.isSafeInteger(revision))
-      throw new Error("invalid_feishu_revision");
-    const answer = requiredString(value.answer, "answer");
     const identity = rawIdentity(
       action.raw,
       `card:${action.messageId}:${action.operator.openId}:${JSON.stringify(action.action.value)}`,
     );
+    if (value.kind === "light_choice") {
+      const chosen = requiredString(value.answer, "answer");
+      const rootMessageId = typeof value.rootMessageId === "string" && value.rootMessageId ? value.rootMessageId : undefined;
+      const threadId = typeof value.threadId === "string" && value.threadId ? value.threadId : undefined;
+      await this.accept({
+        kind: "message",
+        eventId: identity.eventId,
+        identity: { instanceId: this.instanceId, tenantId: identity.tenantId, userId: requiredString(action.operator.openId, "operator") },
+        address: {
+          instanceId: this.instanceId,
+          tenantId: identity.tenantId,
+          chatId: requiredString(action.chatId, "chat"),
+          ...(rootMessageId ? { rootMessageId } : {}),
+          ...(threadId ? { threadId } : {}),
+        },
+        messageId: requiredString(action.messageId, "message"),
+        text: chosen,
+        receivedAt: Date.now(),
+      });
+      return toastResponse("success", `已选择：${chosen.slice(0, 32)}`);
+    }
+    if (value.kind === "undo_action") {
+      const token = requiredString(value.undoToken, "undo_token");
+      const authFile = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+      if (authFile) {
+        let allowed = false;
+        try {
+          const rows = JSON.parse(readFileSync(authFile, "utf8")) as Array<{ appId?: string; instanceId?: string; tenantId?: string; userId?: string; chatId?: string; role?: string }>;
+          allowed = rows.some((r) => r.appId === this.config.appId && r.instanceId === this.instanceId && r.tenantId === identity.tenantId && r.userId === action.operator.openId && r.chatId === action.chatId && (r.role === undefined || r.role === "owner"));
+        } catch { allowed = false; }
+        if (!allowed) return toastResponse("warning", "仅会话 Owner 可以撤销此操作。");
+      }
+      const result = this.config.executeUndo ? this.config.executeUndo(token) : { ok: false, summary: "撤销能力未配置。" };
+      if (result.ok) {
+        await this.transport.client.im.v1.message.patch({
+          path: { message_id: action.messageId },
+          data: {
+            content: JSON.stringify({
+              schema: "2.0",
+              config: { wide_screen_mode: true, update_multi: true },
+              header: { title: { tag: "plain_text", content: "已撤销" }, template: "grey" },
+              body: { elements: [{ tag: "markdown", content: result.summary }] },
+            }),
+          },
+        }).catch(() => {});
+      }
+      return toastResponse(result.ok ? "success" : "warning", result.summary);
+    }
+    const itemId = requiredString(value.itemId, "item_id");
+    const revision = value.revision;
+    if (typeof revision !== "number" || !Number.isSafeInteger(revision))
+      throw new Error("invalid_feishu_revision");
+    const rawAnswer = requiredString(value.answer, "answer");
+    let answer = rawAnswer;
+    let formValue: Record<string, unknown> | undefined;
+    if (rawAnswer === FORM_SUBMIT_ANSWER) {
+      formValue = extractFormValue(action.raw) ?? extractFormValue(action);
+      const decoded = formValue ? decodeFormAnswer(formValue) : null;
+      if (!decoded || !formValue) {
+        return toastResponse("warning", "请填写内容后再提交。");
+      }
+      answer = decoded;
+    }
     const threadId = typeof value.threadId === "string" && value.threadId ? value.threadId : undefined;
     const rootMessageId =
       typeof value.rootMessageId === "string" && value.rootMessageId ? value.rootMessageId : undefined;
@@ -693,6 +478,7 @@ export class FeishuChannel implements ChannelAdapter {
           ? { materialFingerprint: value.materialFingerprint }
           : {}),
         answer,
+        ...(formValue ? { formValue } : {}),
         receivedAt: Date.now(),
       });
       return toastResponse("success", "决定已提交，正在处理…");
@@ -888,6 +674,7 @@ export class FeishuChannel implements ChannelAdapter {
       outputText: boundedOutput,
       state: message.state,
       streaming: !message.terminal,
+      reviewUrl: message.reviewUrl,
     });
     const root = replyAnchor(message.address);
     try {
@@ -916,6 +703,67 @@ export class FeishuChannel implements ChannelAdapter {
     } catch (error) {
       return receipt(error);
     }
+  }
+
+  async spawnTopicThread(
+    address: Pick<ChannelAddress, "instanceId" | "tenantId" | "chatId">,
+    opts: {
+      label: string;
+      sourceBriefId?: string;
+      cwd?: string;
+      promptText: string;
+      uuid: string;
+      workId?: string;
+      recordLedger?: (entry: OutboundLedgerEntry) => void;
+      onInitThread?: (rootMessageId: string) => Promise<void>;
+    },
+  ): Promise<{ rootMessageId: string }> {
+    const client = this.transport.client;
+    const spawnCard = buildSpawnRootCard({
+      label: opts.label,
+      sourceBriefId: opts.sourceBriefId,
+      cwd: opts.cwd,
+      promptText: opts.promptText,
+    });
+    const spawnRes = await client.im.v1.message.create({
+      params: { receive_id_type: "chat_id" },
+      data: {
+        receive_id: address.chatId,
+        msg_type: "interactive",
+        content: JSON.stringify(spawnCard),
+        uuid: opts.uuid,
+      },
+    });
+    const rootMessageId = rawMessageId(spawnRes);
+    const ledgerEntry: OutboundLedgerEntry = {
+      messageId: rootMessageId,
+      chatId: address.chatId,
+      rootMessageId,
+      workId: opts.workId ?? null,
+      cardKind: "spawn_root",
+      identityMode: "bot",
+    };
+    if (opts.recordLedger) opts.recordLedger(ledgerEntry);
+    else this.config.recordOutbound?.(ledgerEntry);
+    if (opts.onInitThread) {
+      try {
+        await opts.onInitThread(rootMessageId);
+      } catch (err) {
+        await client.im.v1.message.patch({
+          path: { message_id: rootMessageId },
+          data: {
+            content: JSON.stringify({
+              schema: "2.0",
+              config: { wide_screen_mode: true, update_multi: true },
+              header: { title: { tag: "plain_text", content: `话题初始化失败 · ${opts.label.slice(0, 32)}` }, template: "red" },
+              body: { elements: [{ tag: "markdown", content: "话题初始化失败，请重试。" }] },
+            }),
+          },
+        }).catch(() => {});
+        throw err;
+      }
+    }
+    return { rootMessageId };
   }
 
   async updateProgress(messageId: string, message: ProgressMessage): Promise<DeliveryReceipt> {
@@ -959,6 +807,7 @@ export class FeishuChannel implements ChannelAdapter {
                 outputText: primaryText,
                 state: message.state,
                 streaming: false,
+                reviewUrl: message.reviewUrl,
               }),
               s,
               derivedUuid(message.deliveryUuid, `-u${s}`),
@@ -980,6 +829,7 @@ export class FeishuChannel implements ChannelAdapter {
                 outputText: boundedOutput,
                 state: message.state,
                 streaming: false,
+                reviewUrl: message.reviewUrl,
               }),
               s,
               derivedUuid(message.deliveryUuid, `-f${s}`),
@@ -1084,6 +934,7 @@ export class FeishuChannel implements ChannelAdapter {
               outputText: message.outputText,
               state: message.state,
               streaming: false,
+              reviewUrl: message.reviewUrl,
             }),
           ),
         },

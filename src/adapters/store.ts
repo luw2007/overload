@@ -32,7 +32,7 @@ export interface OutboundLedgerEntry {
 
 export function ensureAdapterSchema(db: Database): void {
  if (
-  isSchemaEnsured(db, "adapter_cardkit_v2") &&
+  isSchemaEnsured(db, "adapter_cardkit_v3") &&
   db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_outbound_ledger'").get()
  ) {
   return;
@@ -40,7 +40,7 @@ export function ensureAdapterSchema(db: Database): void {
  db.exec(`
 CREATE TABLE IF NOT EXISTS channel_inbound(instance_id TEXT NOT NULL,event_id TEXT NOT NULL,payload TEXT NOT NULL,received_at INTEGER NOT NULL,PRIMARY KEY(instance_id,event_id));
 CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,binding_key TEXT UNIQUE NOT NULL,address TEXT NOT NULL,owner_id TEXT NOT NULL,session_reference TEXT,work_id TEXT,coordinator_work_id TEXT,provider TEXT,model TEXT,cwd TEXT,created_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS conversation_turns(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,sequence INTEGER NOT NULL,text TEXT NOT NULL,state TEXT NOT NULL,output TEXT,reason TEXT,created_at INTEGER NOT NULL,source_message_id TEXT,received_reaction_id TEXT,reaction_state TEXT NOT NULL DEFAULT 'pending',UNIQUE(conversation_id,sequence));
+CREATE TABLE IF NOT EXISTS conversation_turns(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,sequence INTEGER NOT NULL,text TEXT NOT NULL,state TEXT NOT NULL,output TEXT,reason TEXT,created_at INTEGER NOT NULL,started_at INTEGER,priority INTEGER NOT NULL DEFAULT 0,source_message_id TEXT,received_reaction_id TEXT,reaction_state TEXT NOT NULL DEFAULT 'pending',UNIQUE(conversation_id,sequence));
 CREATE TABLE IF NOT EXISTS channel_deliveries(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,business_key TEXT UNIQUE NOT NULL,payload TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',message_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0,reason TEXT);
 CREATE TABLE IF NOT EXISTS approval_channel_bindings(consumer_owner TEXT NOT NULL,approval_id TEXT NOT NULL,target_version TEXT NOT NULL,session_id TEXT NOT NULL,turn_id TEXT NOT NULL,tool_call_id TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'active',created_at INTEGER NOT NULL,PRIMARY KEY(consumer_owner,approval_id,target_version));
 CREATE TABLE IF NOT EXISTS runtime_ownership(session_id TEXT PRIMARY KEY,owner_token TEXT NOT NULL,expires_at INTEGER NOT NULL);
@@ -111,6 +111,10 @@ CREATE INDEX IF NOT EXISTS conversations_created_at_id ON conversations(created_
   db.exec(
    "ALTER TABLE conversation_turns ADD COLUMN reaction_state TEXT NOT NULL DEFAULT 'pending'",
   );
+ if (!columns.has("started_at"))
+  db.exec("ALTER TABLE conversation_turns ADD COLUMN started_at INTEGER");
+ if (!columns.has("priority"))
+  db.exec("ALTER TABLE conversation_turns ADD COLUMN priority INTEGER NOT NULL DEFAULT 0");
  const conversationColumns = new Set(
   (
    db.query("PRAGMA table_info(conversations)").all() as { name: string }[]
@@ -146,6 +150,7 @@ CREATE INDEX IF NOT EXISTS conversations_created_at_id ON conversations(created_
   db.exec("ALTER TABLE channel_progress ADD COLUMN sent_title TEXT");
  markSchemaEnsured(db, "adapter");
  markSchemaEnsured(db, "adapter_cardkit_v2");
+ markSchemaEnsured(db, "adapter_cardkit_v3");
 }
 
 export function recordOutboundMessage(db: Database, entry: OutboundLedgerEntry): void {
@@ -175,10 +180,7 @@ export function recordOutboundMessage(db: Database, entry: OutboundLedgerEntry):
  );
 }
 
-export function lookupOutboundMessage(
- db: Database,
- messageId: string,
-): {
+export type OutboundLedgerRow = {
  message_id: string;
  chat_id: string;
  root_message_id: string | null;
@@ -187,20 +189,16 @@ export function lookupOutboundMessage(
  work_id: string | null;
  item_id: string | null;
  card_kind: OutboundCardKind;
-} | null {
+};
+
+export function lookupOutboundMessage(
+ db: Database,
+ messageId: string,
+): OutboundLedgerRow | null {
  ensureAdapterSchema(db);
  return db
   .query("SELECT message_id,chat_id,root_message_id,thread_id,conversation_id,work_id,item_id,card_kind FROM channel_outbound_ledger WHERE message_id=?")
-  .get(messageId) as {
-  message_id: string;
-  chat_id: string;
-  root_message_id: string | null;
-  thread_id: string | null;
-  conversation_id: string | null;
-  work_id: string | null;
-  item_id: string | null;
-  card_kind: OutboundCardKind;
- } | null;
+  .get(messageId) as OutboundLedgerRow | null;
 }
 // The root message is the conversation key, so a topic's first message and its follow-ups share one
 // conversation. Addresses without a root (other channels, rows written before the split) keep keying on
@@ -235,6 +233,8 @@ export type StoredTurn = {
  output: string | null;
  reason: string | null;
  created_at: number;
+ started_at?: number | null;
+ priority?: number;
  source_message_id: string | null;
  received_reaction_id: string | null;
  reaction_state: "pending" | "active" | "done_pending" | "done";
@@ -286,6 +286,7 @@ export function acceptMessage(
  event: Extract<ChannelEvent, { kind: "message" }>,
  ownerId: string,
  workId: string | null = null,
+ priority = 0,
 ): {
  duplicate: boolean;
  conversationId: string | null;
@@ -352,7 +353,7 @@ export function acceptMessage(
    const sequence = row.n;
    const turnId = randomUUID();
    db.run(
-    "INSERT INTO conversation_turns(id,conversation_id,sequence,text,state,created_at,source_message_id) VALUES(?,?,?,?,?,?,?)",
+    "INSERT INTO conversation_turns(id,conversation_id,sequence,text,state,created_at,priority,source_message_id) VALUES(?,?,?,?,?,?,?,?)",
     [
      turnId,
      conversation.id,
@@ -360,12 +361,19 @@ export function acceptMessage(
      event.text,
      "queued",
      event.receivedAt,
+     priority,
      event.messageId,
     ],
    );
    return { duplicate: false, conversationId: conversation.id, turnId };
   })
   .immediate();
+}
+export function clearQueuedTurns(db: Database, conversationId: string): number {
+ return db.run(
+  "DELETE FROM conversation_turns WHERE conversation_id=? AND state='queued'",
+  [conversationId],
+ ).changes;
 }
 export function bindSession(
  db: Database,

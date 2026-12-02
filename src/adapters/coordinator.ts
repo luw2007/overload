@@ -2,6 +2,7 @@ import {Database} from 'bun:sqlite';
 import {randomUUID,timingSafeEqual} from 'node:crypto';
 import {getWork} from '../control/store';
 import {Coordinator} from '../orchestrator/coordinator';
+import {executePersonalTool} from './personal-tools';
 import {ensureAdapterSchema,type Conversation} from './store';
 import type {CoordinatorBinding,SessionReference} from './types';
 import type {Server} from 'bun';
@@ -10,7 +11,7 @@ function object(value:unknown):Record<string,unknown>{if(!value||typeof value!==
 export class CoordinatorBridge{
  readonly coordinator:Coordinator;
  private server:Server<undefined>|null=null;
- constructor(readonly db:Database,readonly orchestratorDb:Database){
+ constructor(readonly db:Database,readonly orchestratorDb:Database,readonly proactiveStateDir?:string){
   ensureAdapterSchema(db);
   this.coordinator=new Coordinator(orchestratorDb,db);
   db.exec(`CREATE TABLE IF NOT EXISTS channel_coordinators(work_id TEXT PRIMARY KEY,conversation_id TEXT UNIQUE NOT NULL,session_id TEXT UNIQUE NOT NULL,contract_revision INTEGER NOT NULL,token TEXT NOT NULL,cursor INTEGER NOT NULL DEFAULT 0);CREATE TABLE IF NOT EXISTS coordinator_wakeups(work_id TEXT NOT NULL,event_id INTEGER NOT NULL,turn_id TEXT NOT NULL,PRIMARY KEY(work_id,event_id));`);
@@ -46,6 +47,7 @@ export class CoordinatorBridge{
    else if(method==='/coordinator_dispatch')result=await this.coordinator.dispatch(input);
    else if(method==='/coordinator_review')result=await this.coordinator.review(input);
    else if(method==='/coordinator_deliver')result=await this.coordinator.deliver(input);
+   else if(method.startsWith('/personal_'))result=executePersonalTool(this.db,method.slice(1),input,{owner:work.contract.decision_owner,proactiveStateDir:this.proactiveStateDir,invocationSeed:`coord:${workId}:${String(input.tool_call_id??randomUUID())}`});
    else return new Response('Not found',{status:404});return Response.json(result);
   }catch(error){return Response.json({error:error instanceof Error?error.message:'coordinator_error'},{status:400});}
  }

@@ -11,7 +11,9 @@ import {
   type RawCardActionEvent,
   type RawMessageEvent,
 } from "@larksuiteoapi/node-sdk";
+import { createHash } from "node:crypto";
 import { assertOkResponse, type FeishuCardCallbackResponse, type FeishuRawCardKitApi } from "./feishu-cardkit";
+import type { OutboundLedgerEntry, OutboundLedgerRow } from "./store";
 import type { ChannelAddress, ChannelMessage, DeliveryReceipt } from "./types";
 
 export type FeishuSdkOptions = {
@@ -32,6 +34,12 @@ export type FeishuChannelConfig = {
   controlPath?: string;
   profilePath?: string;
   maxMessageAgeMs?: number;
+  lookupOutbound?: (messageId: string) => OutboundLedgerRow | null;
+  recordOutbound?: (entry: OutboundLedgerEntry) => void;
+  executeUndo?: (token: string) => { ok: boolean; summary: string };
+  botOpenId?: string;
+  ambientWake?: boolean;
+  followOpenIds?: string[];
 };
 
 export type FeishuSdkMessage = Pick<
@@ -71,6 +79,9 @@ export type FeishuRawMessageApi = {
     path: { message_id: string };
     data: { msg_type: string; content: string };
   }): Promise<unknown>;
+  list?(payload: {
+    params: { container_id_type: "chat"; container_id: string; page_size?: number; sort_type?: string };
+  }): Promise<unknown>;
 };
 
 export type FeishuRawReactionApi = {
@@ -88,6 +99,7 @@ export type FeishuRawClient = {
     v1: {
       message: FeishuRawMessageApi;
       messageReaction: FeishuRawReactionApi;
+      chat?: { get(payload: { path: { chat_id: string } }): Promise<unknown> };
     };
   };
   cardkit: {
@@ -181,9 +193,18 @@ export function registerFeishuDispatcherHandlers(
     },
     "card.action.trigger": async (raw: unknown) => {
       const eventId = rawField(raw, "event_id");
-      if (eventId && !rememberEvent(`action:${eventId}`)) return;
       const evt = normalizeCardAction(raw as RawCardActionEvent, { includeRaw: true });
       if (!evt) return;
+      if (eventId) {
+        if (!rememberEvent(`action:${eventId}`)) return;
+      } else {
+        const rawAct = field(field(raw, "event") ?? raw, "action");
+        const fv = field(rawAct, "form_value");
+        const digest = createHash("sha256")
+          .update(`${evt.messageId}|${evt.operator.openId}|${JSON.stringify(evt.action.value)}|${JSON.stringify(fv ?? null)}`)
+          .digest("hex");
+        if (!rememberEvent(`action_hash:${digest}`)) return;
+      }
       return await handlers.onCardAction(evt);
     },
   });
@@ -343,8 +364,9 @@ export const GATE_LABELS: Record<string, string> = {
 export function decisionLines(
   decision: NonNullable<ChannelMessage["decision"]>,
   labels: string[],
+  omitDetail = false,
 ): string[] {
-  const lines = [decision.state, ...(decision.detail ? [decision.detail] : [])];
+  const lines = [decision.state, ...(!omitDetail && decision.detail ? [decision.detail] : [])];
   const deadline =
     decision.expiresAt === undefined
       ? undefined

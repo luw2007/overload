@@ -1,13 +1,12 @@
 import { GRANT_ANSWERS, GRANT_ITEM_PREFIX, answerGrantCard, grantAlways, requestFullAccess, revokeSessionGrants, syncGrantCards } from "./grant-cards";
 import { executePluginChannelCommand } from "../plugins/runtime";
-import { executePersonalAgentChannelCommand, isPersonalAgentCommand } from "./personal-commands";
+import { handleNextCommandOp, handleRequesterWriteOp } from "./service-guardrails";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
  getAttention,
  getAttentionMaterial,
  resolveAttention,
- upsertAttention,
 } from "../control/store";
 import {
  endGrantsForSession,
@@ -87,6 +86,9 @@ export type AdapterServiceConfig = {
   actor: string,
  ) => boolean;
  proactiveStateDir?: string;
+ webBaseUrl?: string;
+ ownerDmAddress?: (ownerId: string, instanceId: string, tenantId: string, excludeChatId?: string) => ChannelAddress | null;
+ requesterGuardrails?: boolean;
 };
 export class AdapterService {
  readonly token = randomUUID();
@@ -220,13 +222,8 @@ export class AdapterService {
     await this.commandConversation(event, owner, command, workId);
     return;
    }
-   if (isPersonalAgentCommand(command)) {
-    await executePersonalAgentChannelCommand(this.db, event, owner, command, workId, {
-     proactiveStateDir: this.config.proactiveStateDir,
-     onAsyncPulseCompleted: () => {
-      void this.flush().catch(() => {});
-     },
-    });
+   if (command === "/next" || command.startsWith("/next ")) {
+    handleNextCommandOp(this.db, event, owner, workId, command, () => void this.syncReactions().catch(() => {}));
     return;
    }
    if (
@@ -238,7 +235,19 @@ export class AdapterService {
    }
   }
   if (event.kind === "message") {
-   const accepted = acceptMessage(this.db, event, owner, workId);
+   if (
+    role === "requester" &&
+    this.config.requesterGuardrails !== false &&
+    handleRequesterWriteOp(this.db, event, owner, workId, this.config.cwd, this.config.ownerDmAddress)
+   ) {
+    return;
+   }
+   const accepted = acceptMessage(
+    this.db,
+    role === "requester" ? { ...event, requesterReadOnly: true } : event,
+    owner,
+    workId,
+   );
    if (!accepted.duplicate) void this.syncReactions().catch(() => {});
    return;
   }
@@ -406,7 +415,7 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
      "/model <provider>：列出该 provider 可用模型",
      "/model <provider>/<model>：设置下次全新运行时模型",
      "/cancel：取消当前运行",
-     "/pa：个人记忆、专题委派、目标、定时任务与回流指令（输入 /pa 查看详情）",
+     "/next <指令>：将后续指令加入优先插队队列（/next clear 清空）；个人记忆/目标/专题/提醒直接用自然语言对话",
      `可用模型：${allowedModels.join("、") || "未配置"}`,
     ].join("\n"),
    );
@@ -595,7 +604,7 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
     .get(c.id);
    const turn = this.db
     .query(
-     "SELECT * FROM conversation_turns WHERE conversation_id=? AND state='queued' ORDER BY sequence LIMIT 1",
+     "SELECT * FROM conversation_turns WHERE conversation_id=? AND state='queued' ORDER BY priority DESC, sequence ASC LIMIT 1",
     )
     .get(c.id) as StoredTurn | null;
    if (!turn && !c.session_reference) return;
@@ -672,15 +681,19 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
      reason: error instanceof Error ? error.message : "runtime_submit_failed",
     };
    }
+   const nextTurnState =
+    receipt.state === "accepted"
+     ? "running"
+     : receipt.state === "rejected"
+       ? "failed"
+       : "unknown";
    this.db.run(
-    "UPDATE conversation_turns SET state=?,reason=? WHERE id=? AND state='submitting'",
+    "UPDATE conversation_turns SET state=?,reason=?,started_at=CASE WHEN ?='running' AND started_at IS NULL THEN ? ELSE started_at END WHERE id=? AND state='submitting'",
     [
-     receipt.state === "accepted"
-      ? "running"
-      : receipt.state === "rejected"
-        ? "failed"
-        : "unknown",
+     nextTurnState,
      receipt.reason ?? null,
+     nextTurnState,
+     this.clock(),
      turn.id,
     ],
    );
@@ -837,8 +850,10 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
        "UPDATE conversation_turns SET reaction_state='done' WHERE id=? AND reaction_state='done_pending'",
        [turn.id],
       );
-      if (current.state === "completed")
-       await channel.addReaction(turn.source_message_id!, "DONE");
+      await channel.addReaction(
+       turn.source_message_id!,
+       current.state === "completed" ? "DONE" : "ERROR",
+      );
      }
     } catch {
      /* Reaction retries on the next lifecycle sync. */
@@ -904,6 +919,7 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
     progressCalls: this.progressCalls,
     progressLast: this.progressLast,
     isStopping: () => this.stopping,
+    webBaseUrl: this.config.webBaseUrl,
     scheduleFlush: (ms) => this.scheduleProgressFlush(ms),
     onOverflowEnqueued: () => {
      queueMicrotask(() => {
