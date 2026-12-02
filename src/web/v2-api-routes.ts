@@ -6,6 +6,8 @@ import {
   type RecallExternalMessageResult,
   type RecallMessageTransport,
 } from "../adapters/message-recaller";
+import { actOnAttention, getAttention, resolveAttention } from "../control/store";
+import { writeHumanAnswer } from "../decision-bot/mailbox";
 import type { ConsumerOwner } from "../decision-bot/schema";
 import {
   listMemoryRevisions,
@@ -141,6 +143,69 @@ function mapMemoryWriteResponse(
       return jsonRes({ ok: false, error: "topic_write_locked", code: err.code, topicId: err.topicId, message: err.message }, 403);
     }
     throw err;
+  }
+}
+
+async function handleFocusDecision(req: Request, ctx: V2ApiRouteContext): Promise<Response> {
+  const auth = requireOperatorMutationAuth(req, ctx.auth);
+  if (!auth.ok) return auth.response;
+  const body = await readJsonObject(req);
+  if (!body) return jsonRes({ ok: false, error: "invalid_json_body" }, 400);
+
+  const itemId = typeof body.itemId === "string" ? body.itemId.trim() : "";
+  const decision = typeof body.decision === "string" ? body.decision.trim() : "";
+  if (!itemId || !["approved", "denied", "deferred", "approve", "deny", "defer"].includes(decision)) {
+    return jsonRes({ ok: false, error: "invalid_focus_decision" }, 400);
+  }
+
+  if (itemId.startsWith("upcoming:")) {
+    return jsonRes({ ok: true, itemId, decision });
+  }
+
+  try {
+    const item = getAttention(ctx.db, itemId);
+    if (!item) return jsonRes({ ok: false, error: "not_found" }, 404);
+    const normalized =
+      decision === "approved" || decision === "approve"
+        ? "approve"
+        : decision === "denied" || decision === "deny"
+          ? "deny"
+          : "defer";
+
+    if (normalized === "defer") {
+      const now = Date.now();
+      actOnAttention(ctx.db, itemId, item.revision, "defer", { defer_until: now + 3_600_000 }, auth.session.actor, now);
+      return jsonRes({ ok: true, itemId, decision: "deferred" });
+    }
+
+    if (item.approval_id && item.consumer_owner) {
+      const targetVersion = typeof item.evidence?.target_version === "string" ? item.evidence.target_version : undefined;
+      const ans = writeHumanAnswer(
+        ctx.db,
+        item.consumer_owner,
+        item.approval_id,
+        normalized,
+        auth.session.actor,
+        Date.now(),
+        targetVersion,
+      );
+      if (!ans.ok) return jsonRes({ ok: false, error: ans.reason }, 409);
+      return jsonRes({ ok: true, itemId, decision: normalized });
+    }
+
+    resolveAttention(
+      ctx.db,
+      itemId,
+      {
+        selected_option: normalized,
+        reason: "workbench focus triage",
+        attention_revision: item.revision,
+      },
+      auth.session.actor,
+    );
+    return jsonRes({ ok: true, itemId, decision: normalized });
+  } catch (err) {
+    return jsonRes({ ok: false, error: err instanceof Error ? err.message : "focus_decision_failed" }, 409);
   }
 }
 
@@ -498,6 +563,9 @@ export async function handleV2ApiRoute(req: Request, ctx: V2ApiRouteContext): Pr
   }
   if (pathname === "/api/v2/focus") {
     return req.method === "GET" ? handleFocusList(req, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+  }
+  if (pathname === "/api/v2/focus/decide") {
+    return req.method === "POST" ? handleFocusDecision(req, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
   }
   if (pathname === "/api/v2/topics") {
     return req.method === "GET" ? handleTopicsList(req, url, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);

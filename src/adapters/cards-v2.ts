@@ -633,6 +633,7 @@ export function buildFormAskCardV2(input: FormAskCardV2Input): FeishuCardV2 {
       text: plain(input.submitLabel ?? "提交确认"),
       type: "primary",
       action_type: "form_submit",
+      form_action_type: "submit",
       value: payload,
       behaviors: [{ type: "callback", value: payload }],
     });
@@ -654,6 +655,41 @@ export function buildFormAskCardV2(input: FormAskCardV2Input): FeishuCardV2 {
     input.fallbackWebUrl,
     input.maxBytes,
   );
+}
+
+export interface DecisionAskCardV2Input extends Omit<FormAskCardV2Input, "prompt" | "fields"> {
+  prompt?: string | undefined;
+  question?: string | undefined;
+  approvalId?: string | undefined;
+  fields?: ReadonlyArray<FormAskFieldSpec> | undefined;
+  options?: ReadonlyArray<AskOptionItem | string> | undefined;
+}
+
+export function buildDecisionAskCardV2(input: DecisionAskCardV2Input): FeishuCardV2 {
+  const prompt = input.prompt ?? input.question ?? input.title;
+  const askId = input.askId ?? input.approvalId ?? input.itemId;
+  const fields: ReadonlyArray<FormAskFieldSpec> =
+    input.fields && input.fields.length > 0
+      ? input.fields
+      : input.options && input.options.length > 0
+        ? [
+            {
+              kind: "single_select",
+              name: "decision_choice",
+              label: "请选择决策项",
+              required: true,
+              options: input.options.map(opt =>
+                typeof opt === "string" ? { label: opt, value: opt } : opt,
+              ),
+            },
+          ]
+        : [];
+  return buildFormAskCardV2({
+    ...input,
+    askId,
+    prompt,
+    fields,
+  });
 }
 
 export interface InlineChoiceCardV2Input {

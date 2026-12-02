@@ -26,11 +26,17 @@ const VALID_RESOURCES = new Set<MemoryResource>([
 ]);
 
 const SHORTHAND_DOC_KEYS: Record<string, { resource: MemoryResource; id: string }> = {
+  user: { resource: "profile", id: "owner" },
   profile: { resource: "profile", id: "owner" },
+  "USER_PROFILE.md": { resource: "profile", id: "owner" },
   soul: { resource: "soul", id: "default" },
+  "SOUL.md": { resource: "soul", id: "default" },
   memory: { resource: "memory", id: "default" },
+  "MEMORY.md": { resource: "memory", id: "default" },
   goals: { resource: "goals", id: "default" },
+  "GOALS.md": { resource: "goals", id: "default" },
   upcoming: { resource: "upcoming", id: "default" },
+  "UPCOMING.md": { resource: "upcoming", id: "default" },
 };
 
 export interface MemoryDocument {
@@ -124,7 +130,7 @@ export function parseRevision(expectedRevision: number | string): number | null 
   if (typeof expectedRevision === "number") {
     return Number.isSafeInteger(expectedRevision) && expectedRevision >= 0 ? expectedRevision : null;
   }
-  const cleaned = expectedRevision.trim().replace(/^"|"$/g, "");
+  const cleaned = expectedRevision.trim().replace(/^["rR]|"$/g, "");
   if (!/^\d+$/.test(cleaned)) return null;
   const n = Number(cleaned);
   return Number.isSafeInteger(n) && n >= 0 ? n : null;
@@ -170,21 +176,48 @@ function normalizeHeadingTitle(raw: string): string | null {
   return cleaned;
 }
 
+interface FenceState {
+  char: "`" | "~";
+  len: number;
+}
+
+/**
+ * CommonMark-compliant fenced code block state transition:
+ * - Up to 3 leading spaces allowed; 4+ spaces is an indented line, not a fence.
+ * - Closing fence must match `char`, have length >= `open.len`, and have NO info string.
+ */
+function advanceFenceState(current: FenceState | null, line: string): { next: FenceState | null; isFenceLine: boolean } {
+  if (!current) {
+    const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (!openMatch) return { next: null, isFenceLine: false };
+    const seq = openMatch[1]!;
+    const rest = openMatch[2] ?? "";
+    const ch = seq[0] as "`" | "~";
+    if (ch === "`" && rest.includes("`")) return { next: null, isFenceLine: false };
+    return { next: { char: ch, len: seq.length }, isFenceLine: true };
+  }
+  const closeRe = current.char === "`"
+    ? new RegExp(`^ {0,3}\`{${current.len},}[ \\t]*$`)
+    : new RegExp(`^ {0,3}~{${current.len},}[ \\t]*$`);
+  if (closeRe.test(line)) {
+    return { next: null, isFenceLine: true };
+  }
+  return { next: current, isFenceLine: false };
+}
+
 export function findMarkdownLevel2Section(
   lines: readonly string[],
   headingTitle: string,
 ): { headerIdx: number; endIdx: number } | null {
   const targetRe = new RegExp(`^##\\s+${escapeRegExp(headingTitle)}\\s*$`);
-  let inFence = false;
+  let fence: FenceState | null = null;
   let headerIdx = -1;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (/^\s*(?:```|~~~)/.test(line)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
+    const step = advanceFenceState(fence, line);
+    fence = step.next;
+    if (step.isFenceLine || fence !== null) continue;
     if (headerIdx === -1) {
       if (targetRe.test(line)) headerIdx = i;
     } else if (/^#{1,2}\s+\S/.test(line)) {
@@ -257,14 +290,12 @@ function applySinglePatchOperation(currentText: string, op: MemoryPatchOperation
       searchEnd = section.endIdx;
     }
 
-    let inFence = false;
+    let fence: FenceState | null = null;
     for (let i = 0; i < searchEnd; i++) {
       const line = lines[i]!;
-      if (/^\s*(?:```|~~~)/.test(line)) {
-        inFence = !inFence;
-        continue;
-      }
-      if (inFence || i < searchStart) continue;
+      const step = advanceFenceState(fence, line);
+      fence = step.next;
+      if (step.isFenceLine || fence !== null || i < searchStart) continue;
 
       const bulletMatch = line.match(/^(\s*)([-*+])\s+(.*)$/);
       if (!bulletMatch) continue;

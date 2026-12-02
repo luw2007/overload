@@ -177,6 +177,9 @@ function isTimeoutError(err: unknown): boolean {
   return name === "aborterror" || name === "timeouterror" || msg.includes("timeout") || msg.includes("timed out") || msg.includes("aborted");
 }
 
+// Per-message in-flight serialization guard eliminating TOCTOU double-recall races.
+const inFlightRecalls = new Set<string>();
+
 /**
  * One-click external message recall with SQLite audit ledger closure:
  * verifies receipt & actor authorization, invokes `recallTransport`, and only commits
@@ -213,58 +216,63 @@ export async function recallExternalMessage(
       error: `actor "${actor || "anonymous"}" is not authorized to recall message ${receipt.externalMessageId}`,
     };
   }
-  if (receipt.recalledAt) {
+  if (receipt.recalledAt || inFlightRecalls.has(receipt.externalMessageId)) {
     return { ok: false, reason: "already_recalled", receipt };
   }
 
-  let transportResult: RecallTransportResult | void;
+  inFlightRecalls.add(receipt.externalMessageId);
   try {
-    transportResult = await recallTransport(receipt.externalMessageId);
-  } catch (err) {
+    let transportResult: RecallTransportResult | void;
+    try {
+      transportResult = await recallTransport(receipt.externalMessageId);
+    } catch (err) {
+      return {
+        ok: false,
+        reason: isTimeoutError(err) ? "transport_timeout" : "transport_failed",
+        receipt,
+        error: err instanceof Error ? err.message : String(err),
+        retryable: true,
+      };
+    }
+
+    if (transportResult && transportResult.ok === false) {
+      const timedOut = Boolean(transportResult.timedOut);
+      return {
+        ok: false,
+        reason: timedOut ? "transport_timeout" : "transport_failed",
+        receipt,
+        statusCode: transportResult.statusCode,
+        errorCode: transportResult.errorCode,
+        error: transportResult.errorMessage ?? "upstream recall API returned failure",
+        retryable: transportResult.retryable ?? timedOut,
+      };
+    }
+
+    const marked = markExternalMessageRecalled(db, {
+      receiptId: receipt.receiptId ?? undefined,
+      externalMessageId: receipt.externalMessageId,
+      consumerOwner: receipt.consumerOwner ?? input.consumerOwner,
+      approvalId: receipt.approvalId ?? approvalId,
+      recallActor: actor,
+      recalledAt: input.recalledAt,
+    });
+
+    if (!marked.ok) {
+      return marked.reason === "already_recalled"
+        ? { ok: false, reason: "already_recalled", receipt: marked.receipt }
+        : { ok: false, reason: "ledger_update_failed", receipt, error: `markExternalMessageRecalled failed: ${marked.reason}` };
+    }
+
     return {
-      ok: false,
-      reason: isTimeoutError(err) ? "transport_timeout" : "transport_failed",
-      receipt,
-      error: err instanceof Error ? err.message : String(err),
-      retryable: true,
+      ok: true,
+      receipt: marked.receipt,
+      externalMessageId: marked.receipt.externalMessageId,
+      recalledAt: marked.receipt.recalledAt ?? input.recalledAt ?? new Date().toISOString(),
+      recallActor: marked.receipt.recallActor ?? actor,
     };
+  } finally {
+    inFlightRecalls.delete(receipt.externalMessageId);
   }
-
-  if (transportResult && transportResult.ok === false) {
-    const timedOut = Boolean(transportResult.timedOut);
-    return {
-      ok: false,
-      reason: timedOut ? "transport_timeout" : "transport_failed",
-      receipt,
-      statusCode: transportResult.statusCode,
-      errorCode: transportResult.errorCode,
-      error: transportResult.errorMessage ?? "upstream recall API returned failure",
-      retryable: transportResult.retryable ?? timedOut,
-    };
-  }
-
-  const marked = markExternalMessageRecalled(db, {
-    receiptId: receipt.receiptId ?? undefined,
-    externalMessageId: receipt.externalMessageId,
-    consumerOwner: receipt.consumerOwner ?? input.consumerOwner,
-    approvalId: receipt.approvalId ?? approvalId,
-    recallActor: actor,
-    recalledAt: input.recalledAt,
-  });
-
-  if (!marked.ok) {
-    return marked.reason === "already_recalled"
-      ? { ok: false, reason: "already_recalled", receipt: marked.receipt }
-      : { ok: false, reason: "ledger_update_failed", receipt, error: `markExternalMessageRecalled failed: ${marked.reason}` };
-  }
-
-  return {
-    ok: true,
-    receipt: marked.receipt,
-    externalMessageId: marked.receipt.externalMessageId,
-    recalledAt: marked.receipt.recalledAt ?? input.recalledAt ?? new Date().toISOString(),
-    recallActor: marked.receipt.recallActor ?? actor,
-  };
 }
 
 /** Pure HTTP transport factory targeting Feishu `DELETE /open-apis/im/v1/messages/:message_id`. */

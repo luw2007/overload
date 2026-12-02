@@ -197,9 +197,17 @@ describe("Wave 3B Thin Wiring: createOverloadV2WebHandler E2E Pipeline", () => {
     expect(tkList.status).toBe(200);
     expect(((await tkList.json()) as { count: number }).count).toBe(1);
 
+    const unauthProxyRes = await handle(
+      new Request(`${ORIGIN}/takeover/${createdSession.sessionHandle}/index.html`, {
+        method: "GET",
+      }),
+    );
+    expect(unauthProxyRes.status).toBe(401);
+
     const proxyRes = await handle(
       new Request(`${ORIGIN}/takeover/${createdSession.sessionHandle}/index.html`, {
         method: "GET",
+        headers: { Cookie: cookie },
       }),
     );
     expect(proxyRes.status).toBe(200);

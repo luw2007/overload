@@ -2,7 +2,8 @@ import type { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { canonicalJson } from "../adapters/progress";
 import {
   buildMorningBriefCardV2,
   cbBtn,
@@ -250,10 +251,13 @@ export async function sendFeishuInteractiveCard(
 ): Promise<string> {
   const chatId = resolveBriefFeishuChatId(ledger?.feishuConfigOptions);
   const transport = ledger?.transport ?? createFeishuTransportPortFromConfig(ledger?.feishuConfigOptions);
+  const stableBusinessKey =
+    ledger?.businessKey?.trim()
+    || `${ledger?.cardKind ?? "brief"}:${createHash("sha256").update(canonicalJson(card)).digest("hex").slice(0, 24)}`;
   if (ledger?.store) {
     const res = await dispatchChannelDelivery(
       {
-        businessKey: ledger.businessKey ?? `${ledger.cardKind}:${randomUUID()}`,
+        businessKey: stableBusinessKey,
         conversationId: `brief:${chatId}`,
         chatId,
         card,
@@ -270,8 +274,8 @@ export async function sendFeishuInteractiveCard(
   const receipt = await toChannelCardPort(transport).sendCard({
     chatId,
     card,
-    businessKey: `brief:${randomUUID()}`,
-    deliveryId: randomUUID(),
+    businessKey: stableBusinessKey,
+    deliveryId: stableBusinessKey.slice(0, 50),
   });
   if (receipt.state !== "sent" || !receipt.messageId) {
     throw new Error(`Feishu send failed (${receipt.state}): ${receipt.reason ?? "missing_message_id"}`);
@@ -589,9 +593,10 @@ export async function runDailyBrief(
     if (options?.dryRun) {
       return { brief, signals };
     }
+    const briefBusinessKey = `brief:${localCalendarDay(now)}`;
     const messageId = options?.sendCard
       ? await send(card)
-      : await sendFeishuInteractiveCard(card, { store, cardKind: "brief" });
+      : await sendFeishuInteractiveCard(card, { store, cardKind: "brief", businessKey: briefBusinessKey });
     if (options?.sendCard && messageId) {
       recordOutboundMessage(store.database, {
         messageId,
@@ -703,9 +708,10 @@ export async function runWatch(
     if (options?.dryRun) {
       return { pushed: false, count: freshUrgent.length, reason: "dry_run", signals };
     }
+    const watchBusinessKey = `watch:${localCalendarDay(now)}:${createHash("sha256").update(canonicalJson(freshUrgent.map(x => x.id))).digest("hex").slice(0, 16)}`;
     const messageId = options?.sendCard
       ? await send(card)
-      : await sendFeishuInteractiveCard(card, { store, cardKind: "watch" });
+      : await sendFeishuInteractiveCard(card, { store, cardKind: "watch", businessKey: watchBusinessKey });
     if (options?.sendCard && messageId) {
       recordOutboundMessage(store.database, {
         messageId,

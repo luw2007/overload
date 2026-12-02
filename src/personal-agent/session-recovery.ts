@@ -164,17 +164,29 @@ const isEsrchError = (err: unknown): boolean =>
 
 const defaultSleep: SleepFn = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-/** Best-effort detection of the current process's PGID on Linux via `/proc/self/stat`. */
+/** Cross-platform PGID detection supporting both Linux (`/proc/self/stat`) and macOS/Darwin (`ps -o pgid=`). */
 export function resolveCurrentProcessGroupId(): number | null {
-  try {
-    const stat = readFileSync("/proc/self/stat", "utf8");
-    const rparen = stat.lastIndexOf(")");
-    if (rparen === -1) return null;
-    const pgrp = Number(stat.slice(rparen + 2).trim().split(/\s+/)[2]);
-    return Number.isInteger(pgrp) && pgrp > 1 ? pgrp : null;
-  } catch {
-    return null;
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync("/proc/self/stat", "utf8");
+      const rparen = stat.lastIndexOf(")");
+      if (rparen !== -1) {
+        const pgrp = Number(stat.slice(rparen + 2).trim().split(/\s+/)[2]);
+        if (Number.isInteger(pgrp) && pgrp > 1) return pgrp;
+      }
+    } catch {}
   }
+  try {
+    const out = Bun.spawnSync(["ps", "-o", "pgid=", "-p", String(process.pid)], {
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    if (out.exitCode === 0) {
+      const pgrp = Number(new TextDecoder().decode(out.stdout).trim());
+      if (Number.isInteger(pgrp) && pgrp > 1) return pgrp;
+    }
+  } catch {}
+  return null;
 }
 
 function isGroupAlive(killFn: KillFn, targetNegPgid: number): boolean {

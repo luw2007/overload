@@ -13,7 +13,7 @@ const MAX_REVOKED_HISTORY = 1000;
 const STRIPPED_CLIENT_HEADERS = new Set([
   "authorization", "proxy-authorization", "x-vnc-password", "x-takeover-secret", "x-api-key",
   "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "forwarded",
-  "host", "cookie", "connection", "keep-alive", "transfer-encoding", "te", "trailer",
+  "host", "cookie", "keep-alive", "transfer-encoding", "te", "trailer",
 ]);
 
 export type TakeoverFetcher = (url: string, init: RequestInit) => Promise<Response>;
@@ -74,26 +74,43 @@ function assertValidPort(port: number): number {
   return port;
 }
 
+function assertUpstreamLoopbackHost(rawHost: string): void {
+  const host = rawHost.trim().toLowerCase();
+  if (host !== "[::1]" && host !== "::1") {
+    assertLoopbackHost(rawHost);
+  }
+}
+
 function parseUpstreamUrl(rawUrl: string): URL {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) throw new Error("upstreamUrl is required");
   let parsed: URL;
   try { parsed = new URL(rawUrl.trim()); } catch { throw new Error("upstreamUrl must be a valid http(s) URL"); }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error(`Unsupported upstreamUrl protocol: ${parsed.protocol}`);
   if (parsed.username || parsed.password) throw new Error("INV-08 violation: upstreamUrl must not embed credentials in URL");
-  const host = parsed.hostname.trim().toLowerCase();
-  if (!ALLOWED_LOOPBACK_HOSTS.has(host) && host !== "[::1]" && host !== "::1") {
-    throw new Error(`INV-08 violation: upstreamUrl host "${parsed.hostname}" is not in loopback allowlist (127.0.0.1, localhost)`);
-  }
+  assertUpstreamLoopbackHost(parsed.hostname);
   return parsed;
+}
+
+function hasDotDotTraversal(raw: string): boolean {
+  let decoded = raw;
+  try { decoded = decodeURIComponent(raw); } catch { return true; }
+  for (const candidate of [raw, decoded]) {
+    const pathOnly = candidate.split(/[?#]/)[0] ?? "";
+    const segments = pathOnly.split("/");
+    if (segments.some(seg => seg === ".." || seg === ".")) return true;
+  }
+  return false;
 }
 
 function normalizeForwardPath(pathAndQuery: string): string | null {
   const raw = pathAndQuery || "/";
-  if (/[\r\n\\]/.test(raw) || /^https?:\/\//i.test(raw) || raw.startsWith("//")) return null;
+  if (/[\r\n\\\0]/.test(raw) || /^https?:\/\//i.test(raw) || raw.startsWith("//")) return null;
+  if (hasDotDotTraversal(raw)) return null;
   return raw.startsWith("/") ? raw : `/${raw}`;
 }
 
 function combineUpstreamUrl(base: URL, normalizedPath: string): string {
+  assertUpstreamLoopbackHost(base.hostname);
   const basePath = base.pathname.endsWith("/") ? base.pathname.slice(0, -1) : base.pathname;
   const qIdx = normalizedPath.indexOf("?");
   const subPath = qIdx === -1 ? normalizedPath : normalizedPath.slice(0, qIdx);
@@ -203,13 +220,17 @@ export class TakeoverProxyPool {
     if (!normalizedPath) return { ok: false, status: 400, error: "invalid_path" };
 
     const headers = new Headers();
-    if (incomingHeaders) {
-      const entries = incomingHeaders instanceof Headers ? incomingHeaders.entries() : Object.entries(incomingHeaders);
-      for (const [key, value] of entries) {
-        const lower = key.toLowerCase();
-        if (STRIPPED_CLIENT_HEADERS.has(lower) || lower === session.authHeaderName) continue;
-        headers.set(key, value);
+    const rawHeaders = incomingHeaders instanceof Headers ? incomingHeaders : new Headers(incomingHeaders ?? {});
+    const isWsUpgrade = rawHeaders.get("upgrade")?.trim().toLowerCase() === "websocket";
+
+    for (const [key, value] of rawHeaders.entries()) {
+      const lower = key.toLowerCase();
+      if (lower === "connection") {
+        if (isWsUpgrade) headers.set("connection", "Upgrade");
+        continue;
       }
+      if (STRIPPED_CLIENT_HEADERS.has(lower) || lower === session.authHeaderName) continue;
+      headers.set(key, value);
     }
 
     headers.set(session.authHeaderName, session.authScheme ? `${session.authScheme} ${session.upstreamSecret}` : session.upstreamSecret);
@@ -271,25 +292,50 @@ export class TakeoverProxyPool {
   }
 }
 
+function extractRawPathnameFromRequestUrl(rawUrl: string): string {
+  const withoutOrigin = rawUrl.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*/, "");
+  return (withoutOrigin.split(/[?#]/)[0] ?? "") || "/";
+}
+
+function hasRawTraversalOrForbiddenChars(rawSegment: string): boolean {
+  if (!rawSegment) return false;
+  if (/(?:\.\.|%2e|%252e|%00|[\\\0\r\n])/i.test(rawSegment)) return true;
+  return hasDotDotTraversal(rawSegment);
+}
+
 export async function handleTakeoverRoute(req: Request, pool: TakeoverProxyPool, authCheck?: RouteAuthCheck): Promise<Response | null> {
   const url = new URL(req.url);
   const { pathname } = url;
+  const rawPath = extractRawPathnameFromRequestUrl(req.url);
   const isSessions = pathname === "/api/v2/takeover/sessions";
   const deleteMatch = pathname.match(/^\/api\/v2\/takeover\/sessions\/([^/]+)$/);
+  const rawProxyMatch = rawPath.match(/^\/takeover\/([^/?#]+)(\/[^?#]*)?$/);
   const proxyMatch = pathname.match(/^\/takeover\/([^/]+)(\/.*)?$/);
-  if (!isSessions && !deleteMatch && !proxyMatch) return null;
+  if (!isSessions && !deleteMatch && !rawProxyMatch && !proxyMatch) return null;
 
-  if (proxyMatch) {
-    const handle = decodeURIComponent(proxyMatch[1]);
-    const forward = pool.buildUpstreamForwardRequest(handle, `${proxyMatch[2] ?? "/"}${url.search}`, req.headers);
-    if (!forward.ok) return Response.json({ error: forward.error }, { status: forward.status });
-    return pool.forwardRequest(req, forward);
-  }
-
+  // Enforce operator session authentication BEFORE `/takeover/:handle` forwarding or path inspection!
   if (authCheck) {
     const auth = await authCheck(req);
     if (auth instanceof Response) return auth;
     if (auth === false) return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+
+  if (rawProxyMatch || proxyMatch) {
+    const rawHandleSeg = rawProxyMatch?.[1] ?? proxyMatch?.[1] ?? "";
+    const rawSubOnly = rawProxyMatch ? (rawProxyMatch[2] ?? "/") : (proxyMatch?.[2] ?? "/");
+    if (hasRawTraversalOrForbiddenChars(rawHandleSeg) || hasRawTraversalOrForbiddenChars(rawSubOnly)) {
+      return Response.json({ error: "invalid_path" }, { status: 400 });
+    }
+
+    let handle: string;
+    try { handle = decodeURIComponent(rawHandleSeg); } catch { return Response.json({ error: "invalid_path" }, { status: 400 }); }
+    const rawSubPath = extractRawTakeoverSubPath(req.url, rawHandleSeg) ?? `${rawSubOnly}${url.search}`;
+    if (hasRawTraversalOrForbiddenChars(rawSubPath.split("?")[0] ?? "")) {
+      return Response.json({ error: "invalid_path" }, { status: 400 });
+    }
+    const forward = pool.buildUpstreamForwardRequest(handle, rawSubPath, req.headers);
+    if (!forward.ok) return Response.json({ error: forward.error }, { status: forward.status });
+    return pool.forwardRequest(req, forward);
   }
 
   if (isSessions && req.method === "POST") {
@@ -321,4 +367,12 @@ export async function handleTakeoverRoute(req: Request, pool: TakeoverProxyPool,
     return Response.json({ revoked: true, sessionHandle: handle });
   }
   return Response.json({ error: "method_not_allowed" }, { status: 405 });
+}
+
+function extractRawTakeoverSubPath(rawUrl: string, rawHandleSegment: string): string | null {
+  const withoutOrigin = rawUrl.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*/, "").split("#")[0] ?? "";
+  const prefix = `/takeover/${rawHandleSegment}`;
+  if (!withoutOrigin.startsWith(prefix)) return null;
+  const rest = withoutOrigin.slice(prefix.length);
+  return rest || "/";
 }

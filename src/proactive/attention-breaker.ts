@@ -41,6 +41,7 @@ export interface AttentionBreakerState {
   readonly pendingGateCount: number;
   readonly dailyElasticSentCount: number;
   readonly lastInterruptAt?: number | string | Date | null;
+  readonly lastElasticSentAt?: number | string | Date | null;
   readonly recentDedupTimestamps?: DedupHistory;
 }
 
@@ -250,10 +251,10 @@ export function evaluateAttentionBreaker(
       });
     }
 
-    const lastInterruptMs = toEpochMs(state.lastInterruptAt);
-    if (lastInterruptMs !== undefined) {
+    const lastInterruptMs = toEpochMs(state.lastInterruptAt ?? state.lastElasticSentAt);
+    if (lastInterruptMs !== undefined && lastInterruptMs <= nowMs) {
       const elapsedMs = nowMs - lastInterruptMs;
-      if (elapsedMs >= 0 && elapsedMs < config.minInterruptIntervalMs) {
+      if (elapsedMs < config.minInterruptIntervalMs) {
         trace.push({
           gate: "gate4_daily_budget_interval",
           outcome: "suppress",
@@ -278,8 +279,8 @@ export function evaluateAttentionBreaker(
   // Gate 5: Semantic Fingerprint Dedup Cooldown (guards both elastic & rigid signals)
   const lastDedupMs = lookupDedupTimestamp(state.recentDedupTimestamps, candidate.dedupKey);
   if (lastDedupMs !== undefined) {
-    const dedupElapsedMs = nowMs - lastDedupMs;
-    if (dedupElapsedMs >= 0 && dedupElapsedMs < config.dedupCooldownMs) {
+    if (lastDedupMs <= nowMs && nowMs - lastDedupMs < config.dedupCooldownMs) {
+      const dedupElapsedMs = nowMs - lastDedupMs;
       trace.push({
         gate: "gate5_dedup_cooldown",
         outcome: "suppress",

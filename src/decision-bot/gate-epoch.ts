@@ -14,20 +14,17 @@ import {
   type WriteGateAnswerResult,
 } from "./schema";
 
-const DISPLAY_ONLY_KEYS = new Set([
+/**
+ * Top-level-only UI presentation metadata keys excluded from `computeGateMaterialDigest`.
+ * Nested objects (`payload`, `args`, `env`, `body`, etc.) are hashed in full so mutating
+ * any nested wire content (`payload.title`, `evidence.url`, `evidence.env`, etc.) ALWAYS bumps `gateEpoch`.
+ */
+const TOP_LEVEL_UI_METADATA_KEYS = new Set([
   "title",
   "task_title",
   "taskTitle",
-  "summary",
-  "description",
-  "label",
-  "subtitle",
-  "note",
-  "hint",
   "cardHint",
   "card_hint",
-  "ui",
-  "display",
   "card_id",
   "cardId",
   "message_id",
@@ -41,92 +38,31 @@ const DISPLAY_ONLY_KEYS = new Set([
   "createdAt",
   "expires_at",
   "expiresAt",
-  "question",
-  "trigger",
-  "impact",
-  "recommendation",
   "status_label",
   "statusLabel",
 ]);
 
-const MATERIAL_EVIDENCE_KEYS = [
-  "command",
-  "cmd",
-  "argv",
-  "args",
-  "arguments",
-  "input",
-  "digest",
-  "args_digest",
-  "argsDigest",
-  "param_digest",
-  "paramDigest",
-  "payload_digest",
-  "payloadDigest",
-  "payload",
-  "path",
-  "paths",
-  "file",
-  "files",
-  "target",
-  "target_path",
-  "targetPath",
-  "target_paths",
-  "targetPaths",
-  "cwd",
-  "repo",
-  "worktree",
-  "root",
-  "tool",
-  "tool_name",
-  "toolName",
-  "action_kind",
-  "actionKind",
-  "receiveId",
-  "receive_id",
-  "receiveIdType",
-  "owner",
-  "issueNumber",
-  "head",
-  "base",
-  "checkpoint_reference",
-  "rule",
-  "ruleClass",
-  "rule_class",
-] as const;
-
-function stripDisplayMetadata(value: unknown): unknown {
-  if (value === null || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map(stripDisplayMetadata);
-  const rec = value as Record<string, unknown>;
-  const cleaned: Record<string, unknown> = {};
-  for (const key of Object.keys(rec)) {
-    if (DISPLAY_ONLY_KEYS.has(key)) continue;
-    cleaned[key] = stripDisplayMetadata(rec[key]);
+function stripTopLevelUiMetadata(record: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(record)) {
+    if (TOP_LEVEL_UI_METADATA_KEYS.has(key) || record[key] === undefined) continue;
+    out[key] = record[key];
   }
-  return cleaned;
+  return out;
 }
 
 /**
- * Computes a deterministic SHA-256 digest over ONLY the security-critical gate parameters
- * (effect, allowed options, controlled command/arguments/digest, and target paths/scope).
- * Refreshing non-material display fields (`question`, `expiresAt`, titles/labels/UI hints)
- * leaves this digest unchanged so `gate_epoch` is preserved.
+ * Fail-closed SHA-256 digest over ALL material gate parameters (`effect`, `options`, `toolCallId`,
+ * `scopeFingerprint`, full `scope`, and full `evidence` excluding only top-level UI card timestamps/labels).
  */
 export function computeGateMaterialDigest(input: GateMaterialInput): string {
-  const materialEvidence: Record<string, unknown> = {};
-  for (const key of MATERIAL_EVIDENCE_KEYS) {
-    if (key in input.evidence && input.evidence[key] !== undefined) {
-      materialEvidence[key] = stripDisplayMetadata(input.evidence[key]);
-    }
-  }
   return sha256Digest({
     effect: input.effect,
     options: [...input.options],
     toolCallId: input.toolCallId ?? null,
     scopeFingerprint: input.scopeFingerprint ?? null,
-    scope: stripDisplayMetadata(input.scope),
-    materialEvidence,
+    scope: stripTopLevelUiMetadata(input.scope),
+    evidence: stripTopLevelUiMetadata(input.evidence),
   });
 }
 
@@ -215,10 +151,20 @@ export function upsertGateTarget(
 
     const gateEpoch = resolveNextGateEpoch(previous, input);
 
-    if (previous && previous.targetVersion !== targetVersion) {
-      if (gateEpoch === previous.gateEpoch) {
-        // Non-material display refresh: preserve answers bound to the same gate_epoch,
-        // while pinning legacy non-epoch answers to previous.targetVersion.
+    if (previous) {
+      if (gateEpoch > previous.gateEpoch) {
+        // INV-06 anti-ABA guard: a material epoch bump permanently invalidates any unconsumed prior-epoch
+        // human answer so reverting parameters at Epoch N+2 (V1 -> V2 -> V1) can NEVER revive Epoch-1 approval.
+        const metaOwner = db
+          .query("SELECT consumer_owner FROM answer_metadata WHERE approval_id=?")
+          .get(input.approvalId) as { consumer_owner: string | null } | null;
+        if (!metaOwner || !metaOwner.consumer_owner || metaOwner.consumer_owner === input.consumerOwner) {
+          db.run("DELETE FROM answers WHERE approval_id=?", [input.approvalId]);
+          db.run("DELETE FROM answer_metadata WHERE approval_id=?", [input.approvalId]);
+        }
+      } else if (previous.targetVersion !== targetVersion) {
+        // Non-material display refresh: advance answers explicitly bound to this `gate_epoch`,
+        // while pinning legacy non-epoch answers to `previous.targetVersion`.
         db.query(
           `UPDATE answer_metadata
            SET target_version=?
@@ -226,13 +172,13 @@ export function upsertGateTarget(
              AND (consumer_owner IS NULL OR consumer_owner=?)
              AND gate_epoch=?`,
         ).run(targetVersion, input.approvalId, input.consumerOwner, gateEpoch);
+        db.query(
+          `INSERT INTO answer_metadata(approval_id,consumer_owner,provenance,target_version)
+           SELECT approval_id,?,'human',? FROM answers WHERE approval_id=?
+           ON CONFLICT(approval_id) DO UPDATE SET target_version=COALESCE(answer_metadata.target_version,excluded.target_version)
+           WHERE answer_metadata.consumer_owner IS NULL OR answer_metadata.consumer_owner=excluded.consumer_owner`,
+        ).run(input.consumerOwner, previous.targetVersion, input.approvalId);
       }
-      db.query(
-        `INSERT INTO answer_metadata(approval_id,consumer_owner,provenance,target_version)
-         SELECT approval_id,?,'human',? FROM answers WHERE approval_id=?
-         ON CONFLICT(approval_id) DO UPDATE SET target_version=COALESCE(answer_metadata.target_version,excluded.target_version)
-         WHERE answer_metadata.consumer_owner IS NULL OR answer_metadata.consumer_owner=excluded.consumer_owner`,
-      ).run(input.consumerOwner, previous.targetVersion, input.approvalId);
     }
 
     db.run(
@@ -408,7 +354,8 @@ export function submitGateAnswer(
 }
 
 /**
- * Queries a human answer matching the target's `gate_epoch` (or legacy `target_version`).
+ * Strictly matches epoch-bound answers ONLY against `m.gate_epoch = gateEpoch` (never falling
+ * back to `target_version` when `m.gate_epoch IS NOT NULL`, blocking ABA `Epoch 1 -> 2 -> 3` bypass).
  * Shared by both `consumeGateAnswer` and `mailbox.ts#consumeDecisionResult`.
  */
 export function findConsumableHumanAnswer(
@@ -427,8 +374,7 @@ export function findConsumableHumanAnswer(
          AND (m.consumer_owner=? OR m.consumer_owner IS NULL)
          AND (
            (m.gate_epoch IS NOT NULL AND m.gate_epoch=?)
-           OR m.target_version IS NULL
-           OR m.target_version=?
+           OR (m.gate_epoch IS NULL AND (m.target_version IS NULL OR m.target_version=?))
          )
        LIMIT 1`,
     )

@@ -2,14 +2,12 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { runImmediate } from "../shared/sqlite-helpers";
 import {
   applyMemoryPatchOperations,
-  DEFAULT_MEMORY_DOC_MAX_BYTES,
   defaultMaxBytesForDoc,
   formatMemoryDocKey,
   mapMemoryDoc,
   mapMemoryDocMeta,
   parseMemoryDocKey,
   parseRevision,
-  PROFILE_OWNER_MAX_BYTES,
   SUMMARY_MAX_BYTES,
   TITLE_MAX_BYTES,
   utf8Bytes,
@@ -23,6 +21,8 @@ import {
   type MemoryResource,
 } from "./memory-markdown";
 import {
+  assertTopicAgentWriteAllowed,
+  commitMemoryContentMutation,
   listMemoryRevisions,
   MEMORY_REVISION_HISTORY_LIMIT,
   recordMemoryRevisionSnapshot,
@@ -35,17 +35,6 @@ import { ensurePersonalAgentSchema } from "./schema";
 
 export * from "./memory-markdown";
 export * from "./memory-revisions";
-
-export class TopicWriteLockedError extends Error {
-  readonly code = "TOPIC_WRITE_LOCKED" as const;
-  readonly topicId: string;
-
-  constructor(topicId: string, message?: string) {
-    super(message ?? `Topic "${topicId}" is archived (allow_agent_writes=0); agent write rejected`);
-    this.name = "TopicWriteLockedError";
-    this.topicId = topicId;
-  }
-}
 
 export interface PatchMemoryDocInput {
   readonly docKey: string;
@@ -115,27 +104,6 @@ export type SaveMemoryResult =
     };
 
 /**
- * INV-05 Guard: When a topic's `allow_agent_writes` lock is `0`, any late or concurrent
- * `actor === "agent"` write MUST throw `TopicWriteLockedError`, while `actor === "owner"`
- * manual edits remain permitted.
- */
-export function assertTopicAgentWriteAllowed(
-  db: Database,
-  topicId: string,
-  actor: MemoryActor = "owner",
-): void {
-  if (actor !== "agent") return;
-  const row = db
-    .query<{ allow_agent_writes: number }, SQLQueryBindings[]>(
-      "SELECT allow_agent_writes FROM personal_topics WHERE topic_id=?",
-    )
-    .get(topicId);
-  if (row && row.allow_agent_writes === 0) {
-    throw new TopicWriteLockedError(topicId);
-  }
-}
-
-/**
  * Atomic compare-and-swap partial Markdown patch (`BEGIN IMMEDIATE` + `expectedRevision`).
  * Supports `append_bullet`, `replace_bullet`, and `upsert_section` with UTF-8 byte caps
  * (`profile/owner` defaults to 4096 bytes; other docs default to 32768 bytes; configurable)
@@ -167,180 +135,46 @@ export function patchMemoryDoc(db: Database, input: PatchMemoryDocInput): PatchM
   }
 
   const expectedRev = parseRevision(input.expectedRevision);
-  const actor: MemoryActor = input.actor ?? "owner";
-  const nowIso = input.nowIso ?? new Date().toISOString();
-
-  return runImmediate(db, () => {
-    if (parsed.resource === "topics") {
-      assertTopicAgentWriteAllowed(db, parsed.id, actor);
-    }
-
-    let current = db
-      .query<MemoryDocRow, SQLQueryBindings[]>(
-        "SELECT * FROM personal_memory_docs WHERE resource=? AND doc_id=? AND deleted=0",
-      )
-      .get(parsed.resource, parsed.id);
-
-    if (!current) {
-      if (input.createIfMissing && expectedRev === 0) {
-        const defaultCap = input.maxBytes ?? defaultMaxBytesForDoc(parsed.resource, parsed.id);
-        const initialTitle = (input.title?.trim() || parsed.id).slice(0, TITLE_MAX_BYTES);
-        db.query(
-          "INSERT INTO personal_memory_docs(resource,doc_id,title,text,summary,revision,agent_writes,deleted,max_bytes,created_at,updated_at) VALUES(?,?,?,'','',0,'enabled',0,?,?,?)",
-        ).run(parsed.resource, parsed.id, initialTitle, defaultCap, nowIso, nowIso);
-        current = db
-          .query<MemoryDocRow, SQLQueryBindings[]>(
-            "SELECT * FROM personal_memory_docs WHERE resource=? AND doc_id=? AND deleted=0",
-          )
-          .get(parsed.resource, parsed.id)!;
-      } else {
-        return {
-          ok: false,
-          status: "rejected",
-          reason: "not_found",
-          message: `Memory document "${parsed.docKey}" not found`,
-        };
-      }
-    }
-
-    if (actor === "agent" && current.agent_writes === "disabled") {
-      if (parsed.resource === "topics") {
-        throw new TopicWriteLockedError(parsed.id);
-      }
+  const outcome = commitMemoryContentMutation(db, {
+    resource: parsed.resource,
+    id: parsed.id,
+    actor: input.actor ?? "owner",
+    expectedRevision: expectedRev,
+    requireExpectedRevision: true,
+    allowZeroRevisionCreate: input.createIfMissing,
+    titleIfCreated: input.title,
+    maxBytesOverride: input.maxBytes,
+    nowIso: input.nowIso ?? new Date().toISOString(),
+    computeNext: (current) => {
+      const applied = applyMemoryPatchOperations(current.text, ops);
+      if (!applied.ok) return applied;
       return {
-        ok: false,
-        status: "rejected",
-        reason: "writes_disabled",
-        message: `Agent writes are disabled on "${parsed.docKey}"`,
+        ok: true,
+        nextText: applied.text,
+        nextSummary: input.summary !== undefined ? input.summary : current.summary,
       };
-    }
-
-    if (expectedRev === null || current.revision !== expectedRev) {
-      return {
-        ok: false,
-        status: "conflict",
-        docKey: parsed.docKey,
-        expectedRevision: input.expectedRevision,
-        currentRevision: current.revision,
-        currentContent: current.text,
-        currentSummary: current.summary,
-      };
-    }
-
-    const applied = applyMemoryPatchOperations(current.text, ops);
-    if (!applied.ok) {
-      return {
-        ok: false,
-        status: "rejected",
-        reason: applied.reason,
-        message: applied.message,
-      };
-    }
-    const workingText = applied.text;
-
-    const effectiveMaxBytes =
-      input.maxBytes
-      ?? (parsed.docKey === "profile/owner" ? PROFILE_OWNER_MAX_BYTES : DEFAULT_MEMORY_DOC_MAX_BYTES);
-    const nextBytes = utf8Bytes(workingText);
-    if (nextBytes > effectiveMaxBytes) {
-      return {
-        ok: false,
-        status: "rejected",
-        reason: "too_large",
-        message: `Patched content (${nextBytes} bytes) exceeds limit (${effectiveMaxBytes} bytes) for ${parsed.docKey}`,
-        bytes: nextBytes,
-        maxBytes: effectiveMaxBytes,
-      };
-    }
-
-    const nextSummary = input.summary !== undefined ? input.summary : current.summary;
-    const summaryBytes = utf8Bytes(nextSummary);
-    if (summaryBytes > SUMMARY_MAX_BYTES) {
-      return {
-        ok: false,
-        status: "rejected",
-        reason: "too_large",
-        message: `Summary (${summaryBytes} bytes) exceeds ${SUMMARY_MAX_BYTES} bytes`,
-        bytes: summaryBytes,
-        maxBytes: SUMMARY_MAX_BYTES,
-      };
-    }
-
-    if (current.revision >= 1) {
-      recordMemoryRevisionSnapshot(
-        db,
-        {
-          docKey: parsed.docKey,
-          revision: current.revision,
-          content: current.text,
-          updatedAt: current.updated_at,
-          actor: "system",
-          summary: current.summary,
-        },
-        { preserveExisting: true },
-      );
-    }
-
-    const nextRev = current.revision + 1;
-    const updated = db
-      .query(
-        "UPDATE personal_memory_docs SET text=?,summary=?,revision=?,updated_at=? WHERE resource=? AND doc_id=? AND revision=? AND deleted=0",
-      )
-      .run(workingText, nextSummary, nextRev, nowIso, parsed.resource, parsed.id, current.revision);
-
-    if (!updated.changes) {
-      const fresh = db
-        .query<MemoryDocRow, SQLQueryBindings[]>(
-          "SELECT * FROM personal_memory_docs WHERE resource=? AND doc_id=? AND deleted=0",
-        )
-        .get(parsed.resource, parsed.id);
-      if (!fresh) {
-        return {
-          ok: false,
-          status: "rejected",
-          reason: "not_found",
-          message: `Memory document "${parsed.docKey}" disappeared during patch`,
-        };
-      }
-      return {
-        ok: false,
-        status: "conflict",
-        docKey: parsed.docKey,
-        expectedRevision: input.expectedRevision,
-        currentRevision: fresh.revision,
-        currentContent: fresh.text,
-        currentSummary: fresh.summary,
-      };
-    }
-
-    recordMemoryRevisionSnapshot(db, {
-      docKey: parsed.docKey,
-      revision: nextRev,
-      content: workingText,
-      updatedAt: nowIso,
-      actor,
-      summary: nextSummary,
-    });
-
-    const saved = db
-      .query<MemoryDocRow, SQLQueryBindings[]>(
-        "SELECT * FROM personal_memory_docs WHERE resource=? AND doc_id=?",
-      )
-      .get(parsed.resource, parsed.id)!;
-    const document = mapMemoryDoc(saved);
-
-    return {
-      ok: true,
-      status: "patched",
-      docKey: parsed.docKey,
-      revision: nextRev,
-      previousRevision: current.revision,
-      content: workingText,
-      bytes: nextBytes,
-      maxBytes: effectiveMaxBytes,
-      document,
-    };
+    },
   });
+
+  if (!outcome.ok) {
+    if (outcome.status === "conflict") {
+      return { ...outcome, expectedRevision: input.expectedRevision };
+    }
+    return {
+      ok: false,
+      status: "rejected",
+      reason: outcome.reason as Extract<PatchMemoryDocResult, { status: "rejected" }>["reason"],
+      message: outcome.message,
+      ...(outcome.bytes !== undefined ? { bytes: outcome.bytes } : {}),
+      ...(outcome.maxBytes !== undefined ? { maxBytes: outcome.maxBytes } : {}),
+    };
+  }
+
+  return {
+    ok: true,
+    status: "patched",
+    ...outcome,
+  };
 }
 
 /**
@@ -442,88 +276,50 @@ export class PersonalMemoryStore {
   ): SaveMemoryResult {
     if (!validDocumentId(id)) return { status: "rejected", reason: "invalid_id" };
     const rev = parseRevision(expectedRevision);
-    const actor: MemoryActor = options?.actor ?? "owner";
-    const nowIso = options?.nowIso ?? new Date().toISOString();
+    const outcome = commitMemoryContentMutation(this.db, {
+      resource,
+      id,
+      actor: options?.actor ?? "owner",
+      expectedRevision: rev !== null && rev >= 1 ? rev : null,
+      requireExpectedRevision: true,
+      nowIso: options?.nowIso ?? new Date().toISOString(),
+      computeNext: (current) => ({
+        ok: true,
+        nextText: body.text,
+        nextSummary: body.summary === undefined ? current.summary : body.summary,
+      }),
+    });
 
-    return this.atomic(() => {
-      if (resource === "topics") {
-        assertTopicAgentWriteAllowed(this.db, id, actor);
-      }
-
-      const current = this.db
-        .query<MemoryDocRow, SQLQueryBindings[]>(
-          "SELECT * FROM personal_memory_docs WHERE resource=? AND doc_id=? AND deleted=0",
-        )
-        .get(resource, id);
-      if (!current) return { status: "rejected", reason: "not_found" };
-      if (actor === "agent" && current.agent_writes === "disabled") {
-        return { status: "rejected", reason: "writes_disabled" };
-      }
-      const textBytes = utf8Bytes(body.text);
-      if (textBytes > current.max_bytes) {
-        return { status: "rejected", reason: "too_large", field: "text", bytes: textBytes, maxBytes: current.max_bytes };
-      }
-      const nextSummary = body.summary === undefined ? current.summary : body.summary;
-      const summaryBytes = utf8Bytes(nextSummary);
-      if (summaryBytes > SUMMARY_MAX_BYTES) {
-        return { status: "rejected", reason: "too_large", field: "summary", bytes: summaryBytes, maxBytes: SUMMARY_MAX_BYTES };
-      }
-      if (rev === null || rev < 1 || current.revision !== rev) {
+    if (!outcome.ok) {
+      if (outcome.status === "conflict") {
         return {
           status: "conflict",
-          text: current.text,
-          summary: current.summary,
-          revision: String(current.revision),
+          text: outcome.currentContent,
+          summary: outcome.currentSummary,
+          revision: String(outcome.currentRevision),
         };
       }
-
-      const docKey = formatMemoryDocKey(resource, id);
-      recordMemoryRevisionSnapshot(
-        this.db,
-        {
-          docKey,
-          revision: current.revision,
-          content: current.text,
-          updatedAt: current.updated_at,
-          actor: "system",
-          summary: current.summary,
-        },
-        { preserveExisting: true },
-      );
-
-      const nextRev = current.revision + 1;
-      const res = this.db
-        .query(
-          "UPDATE personal_memory_docs SET text=?,summary=?,revision=?,updated_at=? WHERE resource=? AND doc_id=? AND revision=? AND deleted=0",
-        )
-        .run(body.text, nextSummary, nextRev, nowIso, resource, id, current.revision);
-      if (!res.changes) {
-        const fresh = this.db
-          .query<MemoryDocRow, SQLQueryBindings[]>(
-            "SELECT * FROM personal_memory_docs WHERE resource=? AND doc_id=? AND deleted=0",
-          )
-          .get(resource, id);
-        if (!fresh) return { status: "rejected", reason: "not_found" };
-        return { status: "conflict", text: fresh.text, summary: fresh.summary, revision: String(fresh.revision) };
+      if (outcome.reason === "too_large") {
+        return {
+          status: "rejected",
+          reason: "too_large",
+          field: outcome.field ?? "text",
+          bytes: outcome.bytes!,
+          maxBytes: outcome.maxBytes!,
+        };
       }
+      return {
+        status: "rejected",
+        reason: outcome.reason === "writes_disabled" ? "writes_disabled" : "not_found",
+      };
+    }
 
-      recordMemoryRevisionSnapshot(this.db, {
-        docKey,
-        revision: nextRev,
-        content: body.text,
-        updatedAt: nowIso,
-        actor,
-        summary: nextSummary,
-      });
-
-      const saved = this.db
-        .query<MemoryDocRow, SQLQueryBindings[]>(
-          "SELECT * FROM personal_memory_docs WHERE resource=? AND doc_id=?",
-        )
-        .get(resource, id)!;
-      const doc = mapMemoryDoc(saved);
-      return { status: "saved", revision: doc.revision, bytes: doc.bytes, document: doc };
-    });
+    return {
+      status: "saved",
+      revision: outcome.document.revision,
+      bytes: outcome.document.bytes,
+      document: outcome.document,
+    };
   }
 
   /** Owner metadata patch: rename title or toggle `agentWrites` (archive/unarchive). */

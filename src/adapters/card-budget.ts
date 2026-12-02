@@ -18,7 +18,6 @@ export interface InteractiveCompactTier {
   mdCap: number;
   maxOptions: number;
   optionLabelBytes: number;
-  optionValueBytes: number;
   labelBytes: number;
   inputDefaultBytes: number;
   buttonTextBytes: number;
@@ -34,7 +33,6 @@ const COMPACT_TIERS: ReadonlyArray<InteractiveCompactTier> = [
     mdCap: 2_400,
     maxOptions: 25,
     optionLabelBytes: 140,
-    optionValueBytes: 140,
     labelBytes: 96,
     inputDefaultBytes: 320,
     buttonTextBytes: 64,
@@ -48,7 +46,6 @@ const COMPACT_TIERS: ReadonlyArray<InteractiveCompactTier> = [
     mdCap: 800,
     maxOptions: 14,
     optionLabelBytes: 72,
-    optionValueBytes: 96,
     labelBytes: 64,
     inputDefaultBytes: 120,
     buttonTextBytes: 48,
@@ -62,7 +59,6 @@ const COMPACT_TIERS: ReadonlyArray<InteractiveCompactTier> = [
     mdCap: 240,
     maxOptions: 6,
     optionLabelBytes: 40,
-    optionValueBytes: 64,
     labelBytes: 40,
     inputDefaultBytes: 48,
     buttonTextBytes: 32,
@@ -76,7 +72,6 @@ const COMPACT_TIERS: ReadonlyArray<InteractiveCompactTier> = [
     mdCap: 64,
     maxOptions: 3,
     optionLabelBytes: 24,
-    optionValueBytes: 48,
     labelBytes: 24,
     inputDefaultBytes: 16,
     buttonTextBytes: 24,
@@ -173,31 +168,20 @@ function compactSelectOptions(
   mustKeepValues: ReadonlyArray<string>,
   maxOptions: number,
   labelBytes: number,
-  valueBytes: number,
 ): FeishuSelectOption[] {
   const keepSet = new Set(mustKeepValues);
   const pinned = options.filter(o => keepSet.has(o.value));
   const rest = options.filter(o => !keepSet.has(o.value));
   const combined = [...pinned, ...rest].slice(0, Math.max(1, maxOptions));
-  const usedValues = new Set<string>();
 
-  return combined.map((opt, idx) => {
-    let val =
-      Buffer.byteLength(opt.value, "utf8") <= valueBytes
-        ? opt.value
-        : sliceCodePointsToBytes(opt.value, Math.max(8, valueBytes - 6));
-    if (usedValues.has(val)) {
-      val = `${sliceCodePointsToBytes(val, Math.max(4, valueBytes - 8))}_${idx}`;
-    }
-    usedValues.add(val);
-    return {
-      text: {
-        tag: "plain_text",
-        content: truncatePlainUtf8(opt.text.content, labelBytes) || `选项 ${idx + 1}`,
-      },
-      value: val,
-    };
-  });
+  // NEVER mutate `opt.value` into `${prefix}_${idx}` — keep callback option IDs intact!
+  return combined.map((opt, idx) => ({
+    text: {
+      tag: "plain_text",
+      content: truncatePlainUtf8(opt.text.content, labelBytes) || `选项 ${idx + 1}`,
+    },
+    value: opt.value,
+  }));
 }
 
 function compactActionValue(
@@ -300,7 +284,6 @@ export function compactInteractiveElements(
         el.initial_option ? [el.initial_option] : [],
         tier.maxOptions,
         tier.optionLabelBytes,
-        tier.optionValueBytes,
       );
       if (el.initial_option && !el.options.some(o => o.value === el.initial_option)) {
         delete el.initial_option;
@@ -316,7 +299,6 @@ export function compactInteractiveElements(
         selected,
         tier.maxOptions,
         tier.optionLabelBytes,
-        tier.optionValueBytes,
       );
       if (el.selected_values) {
         const validSet = new Set(el.options.map(o => o.value));
@@ -523,3 +505,5 @@ export function enforceCardByteBudget(
   card.body = { elements: [notice] };
   return card;
 }
+
+export const budgetCardPayload = enforceCardByteBudget;

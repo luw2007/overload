@@ -58,6 +58,7 @@ export interface FeishuButtonElement {
   type?: "default" | "primary" | "danger" | "primary_filled" | "danger_filled" | "laser" | undefined;
   size?: "tiny" | "small" | "medium" | "large" | undefined;
   action_type?: "link" | "request" | "multi" | "form_submit" | "form_reset" | undefined;
+  form_action_type?: "submit" | "reset" | undefined;
   value?: Record<string, unknown> | undefined;
   url?: string | undefined;
   multi_url?:
