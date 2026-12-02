@@ -463,6 +463,7 @@ export function startWebServer(options: StartWebServerOptions = {}) {
   const server = bindOrRelease(() => Bun.serve<TakeoverWsData>({
     hostname: "127.0.0.1",
     port,
+    idleTimeout: 255,
     async fetch(request, srv) {
       if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
         const url = new URL(request.url);

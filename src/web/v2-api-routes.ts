@@ -311,16 +311,16 @@ function handleFocusList(req: Request, ctx: V2ApiRouteContext): Response {
   const items: Array<Record<string, unknown>> = [];
   if (tableExists(ctx.db, "control_attention")) {
     const rows = ctx.db.query<Record<string, unknown>, []>(
-      "SELECT item_id, title, summary, reason, category, state, created_at, approval_id, work_id FROM control_attention WHERE state IN ('open', 'pending', 'deferred') ORDER BY created_at DESC LIMIT 50",
+      "SELECT item_id, conclusion, trigger, impact, urgency, state, created_at, approval_id, work_id FROM control_attention WHERE state IN ('open', 'pending', 'deferred') ORDER BY created_at DESC LIMIT 50",
     ).all();
     for (const row of rows) {
-      const rawCat = String(row.category || "").toLowerCase();
-      const category = rawCat.includes("hung") || rawCat.includes("now") ? "now" : "gate";
+      const rawUrgency = String(row.urgency || "").toLowerCase();
+      const category = rawUrgency === "now" || rawUrgency === "urgent" ? "now" : "gate";
       items.push({
         id: String(row.item_id),
         category,
-        title: String(row.title || row.item_id),
-        summary: String(row.summary || row.reason || ""),
+        title: String(row.conclusion || row.item_id),
+        summary: String(row.trigger || row.impact || ""),
         status: row.state === "deferred" ? "deferred" : "pending",
         ...(row.work_id ? { topicId: String(row.work_id) } : {}),
         ...(row.created_at ? { waitingSince: new Date(Number(row.created_at)).toISOString() } : {}),
@@ -446,13 +446,13 @@ function handleGovernanceState(req: Request, ctx: V2ApiRouteContext): Response {
   const receipts: Array<Record<string, unknown>> = [];
   if (tableExists(ctx.db, "decision_receipts")) {
     const rows = ctx.db.query<Record<string, unknown>, []>(
-      "SELECT receipt_id, consumer_owner, approval_id, external_message_id, effect_state, consumed_at, recalled_at, recall_actor FROM decision_receipts ORDER BY consumed_at DESC LIMIT 50",
+      "SELECT receipt_id, consumer_owner, approval_id, external_message_id, outcome, consumed_at, recalled_at, recall_actor FROM decision_receipts ORDER BY consumed_at DESC LIMIT 50",
     ).all();
     for (const row of rows) {
       receipts.push({
         receiptId: row.receipt_id ? String(row.receipt_id) : undefined,
         externalMessageId: row.external_message_id ? String(row.external_message_id) : "",
-        effectState: row.recalled_at ? "recalled" : String(row.effect_state || "sent"),
+        effectState: row.recalled_at ? "recalled" : String(row.outcome || "sent"),
         channel: row.consumer_owner ? String(row.consumer_owner) : undefined,
         sentAt: row.consumed_at ? String(row.consumed_at) : undefined,
         recalledAt: row.recalled_at ? String(row.recalled_at) : undefined,
