@@ -97,6 +97,12 @@ function parseActions(raw: unknown): Action[] | undefined {
   const actions: Action[] = [];
   for (const item of raw) {
     if (!isRecord(item) || typeof item.kind !== "string" || !isRecord(item.payload)) continue;
+    if (item.kind === "plugin_action") {
+      if (typeof item.payload.pluginId === "string" && typeof item.payload.actionName === "string" && isRecord(item.payload.args)) {
+        actions.push({ kind: "plugin_action", payload: item.payload });
+      }
+      continue;
+    }
     if (["deliver_local", "lark_message", "lark_task", "github_comment", "github_pull_request"].includes(item.kind)) {
       actions.push({ kind: item.kind as Action["kind"], payload: item.payload });
     }

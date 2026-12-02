@@ -43,6 +43,10 @@ function summarizeActionImpact(action: Action): string {
       const files = Array.isArray(p.files) ? p.files.length : 0;
       return `在 GitHub ${String(p.owner ?? "")}/${String(p.repo ?? "")} 创建草稿 PR (${String(p.head ?? "")} -> ${String(p.base ?? "")}, ${files} 个文件)`;
     }
+    case "plugin_action": {
+      const src = typeof p.expectedSourceId === "string" && p.expectedSourceId ? ` (${p.expectedSourceId})` : "";
+      return `执行插件受控写动作 ${String(p.pluginId ?? "?")}:${String(p.actionName ?? "?")}${src}`;
+    }
   }
 }
 
@@ -93,6 +97,7 @@ function ensureTaskOutboxWork(
         "outbox:lark_task",
         "outbox:github_comment",
         "outbox:github_pull_request",
+        "outbox:plugin_action",
       ],
     },
     budget: {},
@@ -237,7 +242,10 @@ export function projectOutboxApproval(
     const expiresAt = existing?.expires_at ?? now + (options?.expiresInMs ?? DEFAULT_APPROVAL_TTL_MS);
     const toolCallId = `outbox:${approval.id}`;
     const effect = `outbox:${approval.action.kind}`;
-    const conclusion = `[Outbox · ${approval.action.kind}] ${task ? task.title : approval.id.slice(0, 8)}`;
+    const actionLabel = approval.action.kind === "plugin_action"
+      ? `plugin_action:${String(approval.action.payload.pluginId ?? "?")}/${String(approval.action.payload.actionName ?? "?")}`
+      : approval.action.kind;
+    const conclusion = `[Outbox · ${actionLabel}] ${task ? task.title : approval.id.slice(0, 8)}`;
 
     const target = registerTarget(db, {
       consumerOwner: "proactive",

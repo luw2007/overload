@@ -161,7 +161,8 @@ export type ActionKind =
   | "lark_message"
   | "lark_task"
   | "github_comment"
-  | "github_pull_request";
+  | "github_pull_request"
+  | "plugin_action";
 
 export interface Action {
   kind: ActionKind;

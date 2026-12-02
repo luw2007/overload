@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { recordOutboundMessage } from "../adapters/store";
 import { computeScopeFingerprint, getTarget } from "../decision-bot/mailbox";
+import { executePluginAction } from "../plugins/runtime";
 import { executeGithubPullRequest, readGithubPolicy, validateGithubAction, type ActionExecutionResult } from "./github-action";
 import { submitAndReconcileOutboxDecision } from "./outbox-bridge";
 import { payloadDigest, type ProactiveStore } from "./store";
@@ -287,6 +288,7 @@ export async function executeProactiveAction(
   if (approval.action.kind === "github_pull_request") return await executeGithubPullRequest(approval, config, store);
   if (approval.action.kind === "lark_message") return await larkMessage(approval, config, store, data);
   if (approval.action.kind === "lark_task") return await larkTask(approval, config, store, data);
+  if (approval.action.kind === "plugin_action") return await executePluginAction(approval, config, store, data);
   return failed("Unsupported action kind");
 }
 

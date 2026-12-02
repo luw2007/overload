@@ -14,6 +14,8 @@ import {
 } from "./collect";
 import { canBlockChat, messageContext } from "./message-filters";
 import { ProactiveCardStore } from "./card-state";
+import { findPluginBySource, loadPlugins } from "../plugins/registry";
+import { runPluginPreCollect } from "../plugins/runtime";
 import { findInvestDomain, loadDomains, matchDomainForSignal, type DomainConfig } from "./domains";
 import { ProactiveStore } from "./store";
 import { defaultProactiveStateDir, loadProactiveConfig } from "./types";
@@ -533,7 +535,16 @@ export async function runWatch(
   if (!options?.dryRun && isQuietHours(now, cfg.quietStart, cfg.quietEnd)) {
     return { pushed: false, count: 0, reason: "quiet_hours" };
   }
-  if (!options?.skipInvestScan) {
+  const loadedPlugins = loadPlugins(cfg.stateDir).plugins;
+  const hasInvestPlugin = loadedPlugins.some(
+    p => p.manifest.id === "invest" || p.manifest.collector?.source === "invest",
+  );
+  for (const plugin of loadedPlugins) {
+    if (plugin.manifest.collector?.preCollect) {
+      await runPluginPreCollect(plugin.manifest, { dryRun: Boolean(options?.dryRun), stateDir: cfg.stateDir });
+    }
+  }
+  if (!options?.skipInvestScan && !hasInvestPlugin) {
     try {
       await runInvestSignalScan(Boolean(options?.dryRun), cfg.stateDir);
     } catch {}
@@ -563,10 +574,12 @@ export async function runWatch(
       overview: `检测到 ${freshUrgent.length} 条新的外部高优先信号，可一键交给 Agent 接手处理：`,
       items: freshUrgent.slice(0, 4).map(it => {
         const isInvest = it.source === "invest";
+        const matchedPlugin = findPluginBySource(it.source, cfg.stateDir);
         const matched = matchDomainForSignal(it, domains) ?? (isInvest ? investDomain : undefined);
-        const workspaceHint = matched?.cwd ? `在工作区 ${matched.cwd} ` : "";
+        const effectiveCwd = matched?.cwd ?? matchedPlugin?.manifest.cwd;
+        const workspaceHint = effectiveCwd ? `在工作区 ${effectiveCwd} ` : "";
         return {
-          category: isInvest ? "投研动态" : it.source,
+          category: isInvest ? "投研动态" : (matchedPlugin?.manifest.category ?? it.source),
           title: it.title.slice(0, 50),
           fact: it.summary.slice(0, 140),
           suggestion: isInvest
@@ -579,8 +592,8 @@ export async function runWatch(
           ignoreRule: `忽略来自 ${it.source} 的类似提醒：${it.title.slice(0, 40)}`,
           sourceId: it.id,
           source: it.source,
-          domainId: matched?.id,
-          cwd: matched?.cwd,
+          domainId: matched?.id ?? matchedPlugin?.manifest.id,
+          cwd: effectiveCwd,
         };
       }),
     }, signals, store);

@@ -9,13 +9,15 @@ import { collectUrgentMentionPatterns, findInvestDomain, loadDomains, matchDomai
 import { MessageFilterStore, matchesMessageFilter, type MessageContext, type MessageFilter } from "./message-filters";
 import type { ProactiveStore } from "./store";
 import { SignalTriageRuleStore } from "./triage-rules";
+import { loadPlugins } from "../plugins/registry";
+import { collectPluginSignals } from "../plugins/runtime";
 import type { ProactiveConfig } from "./types";
 
 export { collectInvestSignals, collectLocalInbox };
 
 export interface SignalItem {
   id: string;
-  source: "overload" | "invest" | "calendar" | "messages" | "mail" | "tasks" | "documents" | "github" | "git" | "local-inbox";
+  source: "overload" | "invest" | "calendar" | "messages" | "mail" | "tasks" | "documents" | "github" | "git" | "local-inbox" | (string & {});
   title: string;
   summary: string;
   occurredAt?: string;
@@ -612,21 +614,29 @@ export async function collectHighSignal(
   const now = options?.now ?? new Date();
   const src = options?.sources;
   const includeOverload = options?.includeOverloadContext ?? false;
-  const domains = loadDomains(options?.store?.stateDir ?? join(homedir(), ".overload"), src?.repositories ?? DEFAULT_REPOS);
+  const stateDir = options?.store?.stateDir ?? join(homedir(), ".overload");
+  const domains = loadDomains(stateDir, src?.repositories ?? DEFAULT_REPOS);
   const investDomain = findInvestDomain(domains);
+  const loadedPlugins = loadPlugins(stateDir);
+  const pluginCollectors = loadedPlugins.plugins.filter(p => Boolean(p.manifest.collector));
+  const hasInvestPlugin = pluginCollectors.some(
+    p => p.manifest.id === "invest" || p.manifest.collector?.source === "invest",
+  );
   const syncResults: Array<{ summary: SourceSummary; items: SignalItem[] }> = [];
 
   if (includeOverload) {
     syncResults.push(collectOverloadLedger({ dbPath: options?.ledgerPath, now: now.getTime() }));
   }
-  syncResults.push(
-    collectInvestSignals({
-      baseDir: options?.investBaseDir ?? investDomain?.investBaseDir,
-      dbPath: options?.investDbPath ?? investDomain?.investDbPath,
-      now: now.getTime(),
-      windowHours,
-    }),
-  );
+  if (!hasInvestPlugin) {
+    syncResults.push(
+      collectInvestSignals({
+        baseDir: options?.investBaseDir ?? investDomain?.investBaseDir,
+        dbPath: options?.investDbPath ?? investDomain?.investDbPath,
+        now: now.getTime(),
+        windowHours,
+      }),
+    );
+  }
   const inboxDir = options?.localInboxDir ?? src?.localInbox;
   syncResults.push(collectLocalInbox(inboxDir));
 
@@ -637,6 +647,9 @@ export async function collectHighSignal(
   ];
   const msgWatermark = options?.store ? getSignalCursor(options.store.database, "messages")?.watermark : undefined;
   const asyncTasks: Array<Promise<{ summary: SourceSummary; items: SignalItem[] }>> = [];
+  for (const plugin of pluginCollectors) {
+    asyncTasks.push(collectPluginSignals(plugin.manifest, { windowHours, now, stateDir }));
+  }
   if (src?.calendar !== false) asyncTasks.push(collectCalendar(now));
   if (src?.messages !== false) asyncTasks.push(collectMessages(now, windowHours, options?.store ? new MessageFilterStore(options.store.database).list() : [], urgentMentions, msgWatermark));
   if (src?.mail !== false) asyncTasks.push(collectMail(now, windowHours));

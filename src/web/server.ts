@@ -15,6 +15,7 @@ import { mgmtRoute } from "./mgmt-routes";
 import { contextRoute } from "./context-routes";
 import { conversationRoute } from "./conversation-routes";
 import { proactiveRoute } from "./proactive-routes";
+import { PluginSidecarManager, pluginRoute } from "../plugins";
 import { managerRoute, type ManagerRouteDeps } from "../manager/routes";
 import { recordAcceptance } from "../manage/manifest";
 import { getAttention, listAttention, listAttentionPage, listAttentionFollowUps, openControl, openStore } from "../control/store";
@@ -64,7 +65,7 @@ const staticRoot = fileURLToPath(new URL("./static/", import.meta.url));
 // is a transition-state minimal trusted injection: production must bind actor to
 // an authenticated session/token instead of an env var. Do NOT read actor from
 // request headers / body / query.
-export function startWebServer(options: { ledgerPath?: string; controlPath?: string; policyPath?: string; orchestratorPath?: string; operatorTokenPath?: string; spoolRoot?: string; publishIntervalMs?: number; contextIngest?: { max_files?: number; max_lines?: number; max_bytes?: number }; port?: number; jump?: (target: JumpTarget) => Promise<JumpResult>; resume?: ResumeExecutor; processAlive?: ProcessProbe; checkpointProbe?: CheckpointProbe; actor?: string; waitAdapters?: WaitSourceAdapters; conditionWaits?: boolean; manager?: Omit<ManagerRouteDeps, "controlPath" | "ledgerPath"> } = {}) {
+export function startWebServer(options: { ledgerPath?: string; controlPath?: string; policyPath?: string; orchestratorPath?: string; operatorTokenPath?: string; spoolRoot?: string; pluginsDir?: string; publishIntervalMs?: number; contextIngest?: { max_files?: number; max_lines?: number; max_bytes?: number }; port?: number; jump?: (target: JumpTarget) => Promise<JumpResult>; resume?: ResumeExecutor; processAlive?: ProcessProbe; checkpointProbe?: CheckpointProbe; actor?: string; waitAdapters?: WaitSourceAdapters; conditionWaits?: boolean; manager?: Omit<ManagerRouteDeps, "controlPath" | "ledgerPath"> } = {}) {
   // 在创建任何 DB/SpoolWriter 之前显式解析全部路径：不允许把 undefined 传到 open*
   // （Bun 会据 undefined 在 CWD 创建名为 "undefined" 的文件）。
   const ledgerPath = options.ledgerPath ?? process.env.OVERLOAD_LEDGER_PATH ?? join(homedir(), ".overload", "ledger.db");
@@ -157,6 +158,7 @@ export function startWebServer(options: { ledgerPath?: string; controlPath?: str
   }
   const timer = setInterval(publish, options.publishIntervalMs ?? 1_000);
   timer.unref?.();
+  const pluginSidecars = new PluginSidecarManager();
   const server = bindOrRelease(() => Bun.serve({
     // Loopback is the v1 trust boundary. Add authentication before supporting
     // shared machines or any non-loopback bind address.
@@ -195,6 +197,8 @@ export function startWebServer(options: { ledgerPath?: string; controlPath?: str
         if (handoff) return handoff;
         const proactive = await proactiveRoute(request, url, { controlPath, actor });
         if (proactive) return proactive;
+        const pluginRes = await pluginRoute(request, url, { stateDir: spoolRoot, pluginsDir: options.pluginsDir, sidecars: pluginSidecars });
+        if (pluginRes) return pluginRes;
         if (request.method === "GET" && url.pathname === "/api/summary") return json(withReadonlyDb(ledgerPath, (db) => {
           const health = queryHealth(db);
           const control = openControl(controlPath);
@@ -334,9 +338,9 @@ export function startWebServer(options: { ledgerPath?: string; controlPath?: str
         return json({ error: "internal server error" }, { status: 500 });
       }
     },
-  }), () => { clearInterval(timer); if (ingestTimer) clearInterval(ingestTimer); closePersistentDbs(); });
+  }), () => { pluginSidecars.stopAll(); clearInterval(timer); if (ingestTimer) clearInterval(ingestTimer); closePersistentDbs(); });
   const originalStop = server.stop.bind(server);
-  server.stop = ((closeActiveConnections?: boolean) => { clearInterval(timer); if (ingestTimer) clearInterval(ingestTimer); closePersistentDbs(); return originalStop(closeActiveConnections); }) as typeof server.stop;
+  server.stop = ((closeActiveConnections?: boolean) => { pluginSidecars.stopAll(); clearInterval(timer); if (ingestTimer) clearInterval(ingestTimer); closePersistentDbs(); return originalStop(closeActiveConnections); }) as typeof server.stop;
   return server;
 }
 

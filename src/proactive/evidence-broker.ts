@@ -6,6 +6,8 @@ import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
+import { getPlugin } from "../plugins/registry";
+import { callPluginMcp, collectPluginSignals, listPluginMcpTools } from "../plugins/runtime";
 import { collectInvestSignals } from "./collect";
 import { findInvestDomain, loadDomains } from "./domains";
 import type { ProactiveStore } from "./store";
@@ -32,6 +34,9 @@ export const READ_TOOL_CATALOG = [
   { name: "read_skill", input: { name: "installed skill directory name" }, purpose: "Read installed SKILL.md as untrusted reference" },
   { name: "invest_signals", input: { windowHours: "optional lookback hours (1..168, default 24)" }, purpose: "Read latest daily/weekly invest-tools run summaries, pending screenshot drafts, and recent recommendation plans" },
   { name: "invest_query", input: { tool: "read-only invest_tools name (e.g. records.list, records.get, research.context, watchlist.get, screenshot.pending)", args: "JSON object arguments for the tool" }, purpose: "Query local immutable invest-tools SQLite via readonly MCP server (zero writes, no broker orders)" },
+  { name: "plugin_signals", input: { pluginId: "enabled plugin ID", windowHours: "optional lookback hours (1..168, default 24)" }, purpose: "Run an enabled plugin collector in read-only mode and return normalized signals" },
+  { name: "plugin_list_tools", input: { pluginId: "enabled plugin ID" }, purpose: "List read-only MCP tools advertised by an enabled plugin" },
+  { name: "plugin_query", input: { pluginId: "enabled plugin ID", tool: "read-only MCP tool name", args: "JSON object arguments for the tool" }, purpose: "Call an enabled plugin's readonly MCP server (zero writes)" },
 ] as const;
 
 const GH_BIN = "/opt/homebrew/bin/gh";
@@ -297,7 +302,7 @@ function resolveInvestPython(investRepo: string): string {
 }
 
 function resolveInvestDbPath(stateDir?: string): string {
-  const fromDomain = findInvestDomain(loadDomains(stateDir))?.dbPath?.trim();
+  const fromDomain = findInvestDomain(loadDomains(stateDir))?.investDbPath?.trim();
   if (fromDomain) return fromDomain;
   const fromEnv = process.env.INVEST_TOOLS_DB?.trim();
   if (fromEnv) return fromEnv;
@@ -607,6 +612,44 @@ export async function runReadTool(
         if (!isRecord(args)) throw new Error("invest_query args must be a JSON object");
         const data = await callInvestMcpReadOnly(tool, args, signal, config.stateDir);
         result = { tool, data, trust: "local-ledger" };
+        break;
+      }
+      case "plugin_signals": {
+        const pluginId = reqString(request.input.pluginId, "pluginId", 40);
+        const loaded = getPlugin(pluginId, config.stateDir);
+        if (!loaded) throw new Error(`Plugin '${pluginId}' is not installed or is disabled`);
+        const rawHours = request.input.windowHours;
+        const windowHours = typeof rawHours === "number" && Number.isFinite(rawHours)
+          ? Math.max(1, Math.min(168, Math.round(rawHours)))
+          : 24;
+        const collected = await collectPluginSignals(loaded.manifest, { windowHours, stateDir: config.stateDir });
+        result = {
+          pluginId,
+          observedAt: new Date().toISOString(),
+          windowHours,
+          summary: collected.summary,
+          items: collected.items,
+          trust: "plugin-readonly",
+        };
+        break;
+      }
+      case "plugin_list_tools": {
+        const pluginId = reqString(request.input.pluginId, "pluginId", 40);
+        const loaded = getPlugin(pluginId, config.stateDir);
+        if (!loaded) throw new Error(`Plugin '${pluginId}' is not installed or is disabled`);
+        const tools = await listPluginMcpTools(loaded.manifest, "readonly", signal);
+        result = { pluginId, tools, trust: "plugin-readonly" };
+        break;
+      }
+      case "plugin_query": {
+        const pluginId = reqString(request.input.pluginId, "pluginId", 40);
+        const tool = reqString(request.input.tool, "tool", 80);
+        const args = request.input.args === undefined ? {} : request.input.args;
+        if (!isRecord(args)) throw new Error("plugin_query args must be a JSON object");
+        const loaded = getPlugin(pluginId, config.stateDir);
+        if (!loaded) throw new Error(`Plugin '${pluginId}' is not installed or is disabled`);
+        const data = await callPluginMcp(loaded.manifest, "readonly", tool, args, signal);
+        result = { pluginId, tool, data, trust: "plugin-readonly" };
         break;
       }
       default:

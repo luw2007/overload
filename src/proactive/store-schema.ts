@@ -120,6 +120,7 @@ export const VALID_ACTION_KINDS = new Set([
   "lark_task",
   "github_comment",
   "github_pull_request",
+  "plugin_action",
 ]);
 
 export const PROACTIVE_SCHEMA = `

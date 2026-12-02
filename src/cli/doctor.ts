@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { STALL_PROFILE_MS } from "../shared/types";
 import { defaultExecutor, type Executor } from "../shared/jump";
+import { inspectPluginHealth, loadPlugins } from "../plugins/registry";
 
 export type Status = "OK" | "WARN" | "FAIL";
 export type CheckResult = { status: Status; label: string; detail: string };
@@ -249,6 +250,22 @@ export async function runDoctor(deps: DoctorDeps): Promise<{ checks: CheckResult
   checks.push(await checkHeartbeat(deps, "ingest", join(deps.overloadRoot, "ingest.heartbeat"), INGEST_HEARTBEAT_MAX_AGE_MS, "FAIL"));
   checks.push(await checkHeartbeat(deps, "pull", join(deps.overloadRoot, "pull.heartbeat"), PULL_HEARTBEAT_MAX_AGE_MS, "WARN"));
   checks.push(...await checkProactivePulse(deps));
+  const pluginState = loadPlugins(deps.overloadRoot, { includeDisabled: true });
+  const pluginHealth = pluginState.plugins.map(inspectPluginHealth);
+  const brokenEnabled = pluginHealth.filter(p => p.enabled && !p.ok);
+  if (pluginState.errors.length > 0 || brokenEnabled.length > 0) {
+    const details = [
+      ...pluginState.errors.map(e => `${e.file}: ${e.error}`),
+      ...brokenEnabled.map(p => `${p.id}: ${p.issues.join(", ")}`),
+    ].join("; ");
+    checks.push({ status: "WARN", label: "plugins", detail: details });
+  } else {
+    checks.push({
+      status: "OK",
+      label: "plugins",
+      detail: `${pluginHealth.filter(p => p.enabled).length} enabled / ${pluginHealth.length} total`,
+    });
+  }
   checks.push(await checkTelemetryLiveness(deps, db));
   checks.push(...await checkPermissions(deps));
   db?.close();

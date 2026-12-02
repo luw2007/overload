@@ -1,4 +1,5 @@
 import { GRANT_ANSWERS, GRANT_ITEM_PREFIX, answerGrantCard, grantAlways, requestFullAccess, revokeSessionGrants, syncGrantCards } from "./grant-cards";
+import { executePluginChannelCommand } from "../plugins/runtime";
 import { executePersonalAgentChannelCommand, isPersonalAgentCommand } from "./personal-commands";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -219,6 +220,13 @@ export class AdapterService {
       void this.flush().catch(() => {});
      },
     });
+    return;
+   }
+   if (
+    await executePluginChannelCommand(this.db, event, owner, command, workId, {
+     proactiveStateDir: this.config.proactiveStateDir,
+    })
+   ) {
     return;
    }
   }

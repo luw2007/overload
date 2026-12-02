@@ -1,9 +1,10 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { inspectPluginHealth, loadPlugins } from "../plugins/registry";
 import { isRecord, type ProactiveConfig } from "./types";
 
-export type CapabilityKind = "cli" | "runtime" | "skill" | "mcp" | "environment" | "source";
+export type CapabilityKind = "cli" | "runtime" | "skill" | "mcp" | "environment" | "source" | "plugin";
 
 export interface Capability {
   name: string;
@@ -271,10 +272,23 @@ export async function discoverCapabilities(config?: ProactiveConfig): Promise<Ca
       ]
     : [];
 
+  const pluginCaps: Capability[] = loadPlugins(config?.stateDir, { includeDisabled: true }).plugins.map(loaded => {
+    const health = inspectPluginHealth(loaded);
+    return {
+      name: `plugin:${loaded.manifest.id}`,
+      kind: "plugin",
+      description: `${loaded.manifest.name} v${loaded.manifest.version} (${health.slots.join(", ") || "no-slots"})`,
+      available: loaded.manifest.enabled && health.ok,
+      version: loaded.manifest.version,
+      ...(loaded.manifest.enabled ? (health.ok ? {} : { reason: health.issues.join("; ") }) : { reason: "disabled" }),
+    };
+  });
+
   const [larkSkills, loopxCap] = await Promise.all([probeLarkSkills(), probeLoopxStatus()]);
   return [
     ...cliCaps,
     ...sourceCaps,
+    ...pluginCaps,
     ...discoverEnvironmentCapabilities(config),
     ...(loopxCap ? [loopxCap] : []),
     ...discoverLocalSkills(),
