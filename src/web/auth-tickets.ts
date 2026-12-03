@@ -102,9 +102,20 @@ function sanitizeTargetPath(rawPath?: string): string {
   return trimmed;
 }
 
-function resolveHmacSecret(explicitSecret?: string): string | undefined {
+function resolveHmacSecret(explicitSecret?: string, db?: Database): string | undefined {
   const s = explicitSecret ?? process.env.OVERLOAD_WEB_TICKET_SECRET;
-  return typeof s === "string" && s.trim().length > 0 ? s.trim() : undefined;
+  if (typeof s === "string" && s.trim().length > 0) return s.trim();
+  if (db) {
+    try {
+      const row = db
+        .query("SELECT value FROM adapter_runtime_secrets WHERE key='web_ticket_hmac_secret'")
+        .get() as { value?: string } | null;
+      if (typeof row?.value === "string" && row.value.trim().length > 0) {
+        return row.value.trim();
+      }
+    } catch {}
+  }
+  return undefined;
 }
 
 function mintUrlSafeTicket(hmacSecret?: string): string {
@@ -149,7 +160,7 @@ export function issueExchangeTicket(
 
   const issuedAt = input.nowMs ?? Date.now();
   const expiresAt = Math.floor(issuedAt + ttlMs);
-  const secret = resolveHmacSecret(input.hmacSecret);
+  const secret = resolveHmacSecret(input.hmacSecret, db);
   const ticket = mintUrlSafeTicket(secret);
   const ticketHash = hashExchangeTicket(ticket);
   const endpoint = (input.exchangeEndpoint ?? DEFAULT_EXCHANGE_ENDPOINT).trim() || DEFAULT_EXCHANGE_ENDPOINT;
@@ -194,7 +205,7 @@ export function redeemExchangeTicket(
     return { ok: false, reason: "invalid_ticket" };
   }
 
-  const secret = resolveHmacSecret(options?.hmacSecret);
+  const secret = resolveHmacSecret(options?.hmacSecret, db);
   if (!verifyTicketMacIfConfigured(trimmed, secret)) {
     return { ok: false, reason: "invalid_signature" };
   }

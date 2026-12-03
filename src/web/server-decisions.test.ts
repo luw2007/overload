@@ -214,7 +214,7 @@ test("generic stop changes work state and stale decision conflicts", async () =>
     current_effect_state: "succeeded",
   });
   expect(conflict.current_revision).toBeGreaterThan(item.revision);
-  expect(conflict.decision_package_url).toContain("/api/context/decision-package?");
+  expect(conflict.decision_package_url).toContain("/api/v2/focus?");
 });
 
 test("generic narrow without replacement contract stays open", async () => {

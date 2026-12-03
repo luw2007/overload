@@ -145,6 +145,9 @@ export function bootWorkbench({
             resources: res.resources ?? paneData.memory.resources,
             conflict: null,
           };
+          if (typeof res.docKey === "string" && res.docKey) {
+            updateShell({ activeTargetId: res.docKey });
+          }
           render();
         }
       } else if (tab === "governance") {
@@ -450,7 +453,7 @@ export function bootWorkbench({
       if (shellState.activeTab !== "focus") return;
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       const tag = ev.target?.tagName?.toLowerCase?.();
-      if (tag === "input" || tag === "textarea" || ev.target?.isContentEditable) return;
+      if (tag === "input" || tag === "textarea" || tag === "select" || ev.target?.isContentEditable) return;
       const decisionKeyMap = { a: "approve", d: "deny", r: "defer" };
       const mappedDecision = decisionKeyMap[ev.key];
       if (mappedDecision) {

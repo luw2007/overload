@@ -457,6 +457,13 @@ export function createDaemonFocusCardPatchHandler(deps: {
       console.warn(
         `[daemon] onFocusCardPatch channel update failed (itemId=${event.itemId}, messageId=${event.messageId}): ${receipt.reason ?? receipt.state}`,
       );
+    } else if (typeof receipt.cardSequence === "number" && receipt.cardSequence > (event.cardSequence ?? 0)) {
+      try {
+        db.run("UPDATE channel_card_bindings SET card_sequence=? WHERE item_id=?", [
+          receipt.cardSequence,
+          event.itemId,
+        ]);
+      } catch {}
     }
   };
 }

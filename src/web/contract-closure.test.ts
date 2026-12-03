@@ -64,7 +64,7 @@ test('resolve with projected material enforces fingerprint CAS and returns a sta
   const badBody=await bad.json();
   expect(badBody.current_revision).toBe(item.revision);
   expect(badBody.current_state).toBe('open');
-  expect(badBody.decision_package_url).toContain('decision-package');
+  expect(badBody.decision_package_url).toContain('/api/v2/focus?');
   // correct fingerprint but stale revision → 409, body reflects the current revision
   const stale=await post(`/api/attention/${encodeURIComponent(item.item_id)}/resolve`,{attention_revision:item.revision+99,selected_option:'continue',material_fingerprint:material.fingerprint});
   expect(stale.status).toBe(409);

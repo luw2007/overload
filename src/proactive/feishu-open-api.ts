@@ -1,3 +1,4 @@
+import { basename, dirname } from "node:path";
 import { Client } from "@larksuiteoapi/node-sdk";
 import {
   isOAuthTokenExpiringSoon,
@@ -29,7 +30,20 @@ export class FeishuUncertainOutcomeError extends Error {
 export function isFeishuUncertainError(err: unknown): boolean {
   if (err instanceof FeishuUncertainOutcomeError) return true;
   if (!err || typeof err !== "object") return false;
-  const record = err as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+  const record = err as {
+    name?: unknown;
+    code?: unknown;
+    message?: unknown;
+    cause?: unknown;
+    status?: unknown;
+    response?: { status?: unknown };
+  };
+  const status = typeof record.response?.status === "number"
+    ? record.response.status
+    : typeof record.status === "number"
+      ? record.status
+      : undefined;
+  if (typeof status === "number" && status >= 500) return true;
   const name = typeof record.name === "string" ? record.name : "";
   if (name === "TimeoutError" || name === "AbortError") return true;
   const code = typeof record.code === "string" ? record.code : "";
@@ -89,7 +103,13 @@ function createTimeoutFetch(
 
 export function resolveFeishuCredentials(stateDir?: string): FeishuConfig | null {
   try {
-    return loadFeishuConfig(stateDir ? { stateDir } : undefined);
+    const direct = loadFeishuConfig(stateDir ? { stateDir } : undefined);
+    if (direct) return direct;
+    // ProactiveConfig.stateDir defaults to ~/.overload/proactive while unified feishu.json lives at ~/.overload/feishu.json.
+    if (stateDir && basename(stateDir) === "proactive") {
+      return loadFeishuConfig({ stateDir: dirname(stateDir) });
+    }
+    return null;
   } catch {
     return null;
   }
@@ -239,6 +259,11 @@ async function openApiJson<T = Record<string, unknown>>(
       };
     }
     if (!res.ok || (typeof parsed.code === "number" && parsed.code !== 0)) {
+      if (res.status === 401 || parsed.code === 99991663 || parsed.code === 99991664) {
+        for (const [k, entry] of tenantTokenCache.entries()) {
+          if (entry.token === options.token) tenantTokenCache.delete(k);
+        }
+      }
       const serverUncertain = Boolean(options.mutating && res.status >= 500);
       return {
         ok: false,
@@ -309,8 +334,14 @@ export async function sendFeishuBotMessage(params: {
       }),
       timeoutPromise,
     ]);
-    const messageId = (res as { data?: { message_id?: string }; message_id?: string })?.data?.message_id
-      ?? (res as { message_id?: string })?.message_id;
+    const sdkRes = res as { code?: number; msg?: string; data?: { message_id?: string }; message_id?: string };
+    if (typeof sdkRes?.code === "number" && sdkRes.code !== 0) {
+      return {
+        ok: false,
+        error: `Feishu SDK error (${sdkRes.code}): ${sdkRes.msg ?? "unknown error"}`,
+      };
+    }
+    const messageId = sdkRes?.data?.message_id ?? sdkRes?.message_id;
     if (!messageId) {
       return { ok: false, error: "Feishu SDK accepted request but returned no message_id.", uncertain: true };
     }
@@ -639,13 +670,29 @@ export async function fetchFeishuMailMessages(params: {
             : detailRes.data;
         const from = formatMailFrom(msgObj.from ?? msgObj.head_from ?? msgObj.sender);
         const date = formatEpochToIso(msgObj.date ?? msgObj.internal_date);
+        const rawBodyPlain =
+          typeof msgObj.body_plain_text === "string" && msgObj.body_plain_text.trim()
+            ? msgObj.body_plain_text.trim()
+            : "";
+        const decodedBodyPlain = rawBodyPlain
+          ? (/^[A-Za-z0-9_-]{12,}={0,2}$/.test(rawBodyPlain)
+            ? (() => {
+                try {
+                  const decoded = Buffer.from(rawBodyPlain, "base64url").toString("utf8").trim();
+                  return decoded && !decoded.includes("\uFFFD") ? decoded : rawBodyPlain;
+                } catch {
+                  return rawBodyPlain;
+                }
+              })()
+            : rawBodyPlain)
+          : "";
         const snippet =
           typeof msgObj.snippet === "string" && msgObj.snippet.trim()
             ? msgObj.snippet.trim()
             : typeof msgObj.summary === "string" && msgObj.summary.trim()
               ? msgObj.summary.trim()
-              : typeof msgObj.body_plain_text === "string" && msgObj.body_plain_text.trim()
-                ? msgObj.body_plain_text.trim().slice(0, 200)
+              : decodedBodyPlain
+                ? decodedBodyPlain.slice(0, 200)
                 : undefined;
         return {
           ...msgObj,

@@ -227,7 +227,7 @@ export function authorizeTakeoverUpgradeRequest(
   const url = new URL(request.url);
   const session = verifyOperatorSession(request, authOptions);
   if (session.ok) {
-    if (session.method === "cookie" && authOptions.strictOriginForCookie) {
+    if (session.method === "cookie") {
       const originCheck = verifySameOrigin(request, authOptions, session.method);
       if (!originCheck.ok) {
         return {
@@ -577,7 +577,12 @@ export function startWebServer(options: StartWebServerOptions = {}) {
             nowMs: options.nowMs?.(),
           });
           if (!authCheck.ok) return authCheck.response;
-          const handle = decodeURIComponent(match[1]);
+          let handle: string;
+          try {
+            handle = decodeURIComponent(match[1]);
+          } catch {
+            return jsonResponse({ error: "invalid_takeover_handle" }, 400);
+          }
           const forward = takeoverPool.buildUpstreamForwardRequest(
             handle,
             `${match[2] ?? "/"}${authCheck.sanitizedSearch}`,

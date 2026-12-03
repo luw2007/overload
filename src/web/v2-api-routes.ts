@@ -35,6 +35,12 @@ import {
 } from "./auth-middleware";
 import type { TakeoverProxyPool } from "./takeover-proxy";
 import { collectV2HealthMetrics } from "./v2-health-metrics";
+import {
+  handleMemoryDoc,
+  handleMemoryPatch,
+  handleMemoryRevisions,
+  handleMemoryRollback,
+} from "./v2-memory-routes";
 
 export type V2EventCategory = "focus" | "topic" | "memory" | "governance";
 const VALID_CATEGORIES = new Set<V2EventCategory>(["focus", "topic", "memory", "governance"]);
@@ -114,16 +120,6 @@ async function readJsonObject(req: Request): Promise<Record<string, unknown> | n
   }
 }
 
-function resolveMemoryActor(raw: unknown, fallback: string): MemoryActor {
-  return raw === "agent" || raw === "owner" ? raw : fallback === "agent" ? "agent" : "owner";
-}
-
-function memoryRejectStatus(reason: string): number {
-  if (reason === "not_found" || reason === "revision_not_found") return 404;
-  if (reason === "too_large") return 413;
-  return reason === "writes_disabled" ? 403 : 400;
-}
-
 export function createV2EventBus(initialSnapshot: readonly V2StreamEvent[] = []): V2EventBus {
   const listeners = new Set<V2EventSubscriber>();
   let seq = 0;
@@ -149,22 +145,6 @@ export function createV2EventBus(initialSnapshot: readonly V2StreamEvent[] = [])
     },
     subscriberCount: () => listeners.size,
   };
-}
-
-function mapMemoryWriteResponse(
-  work: () => ReturnType<typeof patchMemoryDoc> | ReturnType<typeof rollbackMemoryDoc>,
-): Response {
-  try {
-    const result = work();
-    if (result.ok) return jsonRes(result, 200);
-    if (result.status === "conflict") return jsonRes({ ...result, error: "revision_conflict" }, 409);
-    return jsonRes({ ...result, error: result.reason }, memoryRejectStatus(result.reason));
-  } catch (err) {
-    if (err instanceof TopicWriteLockedError) {
-      return jsonRes({ ok: false, error: "topic_write_locked", code: err.code, topicId: err.topicId, message: err.message }, 403);
-    }
-    throw err;
-  }
 }
 
 function ensureFocusUpcomingDecisionsTable(db: Database): void {
@@ -249,7 +229,7 @@ async function patchFeishuCardBinding(
       cardPatched = true;
     } catch {}
   }
-  return { bindingUpdated, cardPatched: cardPatched || bindingUpdated };
+  return { bindingUpdated, cardPatched };
 }
 
 async function handleFocusDecision(req: Request, ctx: V2ApiRouteContext): Promise<Response> {
@@ -367,6 +347,12 @@ async function handleFocusDecision(req: Request, ctx: V2ApiRouteContext): Promis
   try {
     const item = getAttention(ctx.db, itemId);
     if (!item) return jsonRes({ ok: false, error: "not_found" }, 404);
+    if (item.state !== "open") {
+      return jsonRes(
+        { ok: false, error: "already_resolved", state: item.state, currentRevision: item.revision },
+        409,
+      );
+    }
     if (
       typeof body.expectedRevision === "number"
       && Number.isSafeInteger(body.expectedRevision)
@@ -410,21 +396,6 @@ async function handleFocusDecision(req: Request, ctx: V2ApiRouteContext): Promis
       });
     }
 
-    if (item.approval_id && item.consumer_owner) {
-      const targetVersion = typeof item.evidence?.target_version === "string" ? item.evidence.target_version : undefined;
-      const webActor = auth.session.actor.startsWith("web:") ? auth.session.actor : `web:${auth.session.actor}`;
-      const ans = writeHumanAnswer(
-        ctx.db,
-        item.consumer_owner,
-        item.approval_id,
-        normalized,
-        webActor,
-        now,
-        targetVersion,
-      );
-      if (!ans.ok) return jsonRes({ ok: false, error: ans.reason }, 409);
-    }
-
     const nextRevision = item.revision + 1;
     const nextEvidence = {
       ...(item.evidence ?? {}),
@@ -435,23 +406,55 @@ async function handleFocusDecision(req: Request, ctx: V2ApiRouteContext): Promis
       decided_at: now,
       decision_reason: typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "workbench focus triage",
     };
-    const upd = ctx.db.query(
-      "UPDATE control_attention SET state='resolved', effect_state='succeeded', revision=?, defer_until=NULL, evidence=?, updated_at=? WHERE item_id=? AND revision=?",
-    ).run(nextRevision, JSON.stringify(nextEvidence), now, itemId, item.revision);
-    if (upd.changes !== 1) {
-      return jsonRes({ ok: false, error: "stale_attention" }, 409);
-    }
-    if (tableExists(ctx.db, "control_attention_events")) {
-      try {
-        ctx.db.query(
-          "INSERT INTO control_attention_events(item_id, revision, kind, detail, created_at) VALUES (?, ?, 'resolved', ?, ?)",
-        ).run(
-          itemId,
-          nextRevision,
-          JSON.stringify({ selected_option: normalized, actor: auth.session.actor, decision_source: "web" }),
+
+    const txResult = ctx.db.transaction((): { ok: true } | { ok: false; error: string } => {
+      if (item.approval_id && item.consumer_owner) {
+        const targetVersion = typeof item.evidence?.target_version === "string" ? item.evidence.target_version : undefined;
+        const webActor = auth.session.actor.startsWith("web:") ? auth.session.actor : `web:${auth.session.actor}`;
+        const ans = writeHumanAnswer(
+          ctx.db,
+          item.consumer_owner,
+          item.approval_id,
+          normalized,
+          webActor,
           now,
+          targetVersion,
         );
-      } catch {}
+        if (!ans.ok) return { ok: false, error: ans.reason };
+      }
+
+      const upd = ctx.db.query(
+        "UPDATE control_attention SET state='resolved', effect_state='succeeded', revision=?, defer_until=NULL, evidence=?, updated_at=? WHERE item_id=? AND revision=? AND state='open'",
+      ).run(nextRevision, JSON.stringify(nextEvidence), now, itemId, item.revision);
+      if (upd.changes !== 1) {
+        throw new Error("stale_attention_cas_conflict");
+      }
+      if (tableExists(ctx.db, "control_attention_events")) {
+        try {
+          ctx.db.query(
+            "INSERT INTO control_attention_events(item_id, revision, kind, detail, created_at) VALUES (?, ?, 'resolved', ?, ?)",
+          ).run(
+            itemId,
+            nextRevision,
+            JSON.stringify({ selected_option: normalized, actor: auth.session.actor, decision_source: "web" }),
+            now,
+          );
+        } catch {}
+      }
+      return { ok: true };
+    });
+
+    let committed: { ok: true } | { ok: false; error: string };
+    try {
+      committed = txResult();
+    } catch (txErr) {
+      if (txErr instanceof Error && txErr.message === "stale_attention_cas_conflict") {
+        return jsonRes({ ok: false, error: "stale_attention" }, 409);
+      }
+      throw txErr;
+    }
+    if (!committed.ok) {
+      return jsonRes({ ok: false, error: committed.error }, 409);
     }
 
     const { cardPatched } = await patchFeishuCardBinding(ctx, {
@@ -474,73 +477,6 @@ async function handleFocusDecision(req: Request, ctx: V2ApiRouteContext): Promis
   } catch (err) {
     return jsonRes({ ok: false, error: err instanceof Error ? err.message : "focus_decision_failed" }, 409);
   }
-}
-
-async function handleMemoryPatch(req: Request, ctx: V2ApiRouteContext): Promise<Response> {
-  const auth = requireOperatorMutationAuth(req, ctx.auth);
-  if (!auth.ok) return auth.response;
-  const body = await readJsonObject(req);
-  if (!body) return jsonRes({ ok: false, error: "invalid_json_body" }, 400);
-
-  const docKey = typeof body.docKey === "string" ? body.docKey.trim() : "";
-  const expectedRevision = body.expectedRevision;
-  if (!docKey || (typeof expectedRevision !== "number" && typeof expectedRevision !== "string")) {
-    return jsonRes({ ok: false, error: "missing_docKey_or_expectedRevision" }, 400);
-  }
-  return mapMemoryWriteResponse(() =>
-    patchMemoryDoc(ctx.db, {
-      docKey,
-      expectedRevision,
-      operations: Array.isArray(body.operations) ? (body.operations as MemoryPatchOperation[]) : undefined,
-      operation: body.operation && typeof body.operation === "object" ? (body.operation as MemoryPatchOperation) : undefined,
-      actor: resolveMemoryActor(body.actor, auth.session.actor),
-      summary: typeof body.summary === "string" ? body.summary : undefined,
-      maxBytes: typeof body.maxBytes === "number" ? body.maxBytes : undefined,
-      createIfMissing: typeof body.createIfMissing === "boolean" ? body.createIfMissing : undefined,
-      title: typeof body.title === "string" ? body.title : undefined,
-      nowIso: ctx.nowIso?.(),
-    }),
-  );
-}
-
-function handleMemoryRevisions(req: Request, url: URL, ctx: V2ApiRouteContext): Response {
-  const session = verifyOperatorSession(req, ctx.auth);
-  if (!session.ok) return jsonRes({ ok: false, error: "unauthorized", reason: session.reason }, 401);
-  const docKey = url.searchParams.get("docKey")?.trim() ?? "";
-  if (!docKey) return jsonRes({ ok: false, error: "missing_docKey" }, 400);
-
-  const rawLimit = url.searchParams.get("limit");
-  const limit = rawLimit !== null ? Number(rawLimit) : undefined;
-  if (limit !== undefined && (!Number.isFinite(limit) || limit < 1)) {
-    return jsonRes({ ok: false, error: "invalid_limit" }, 400);
-  }
-  return jsonRes({ ok: true, docKey, revisions: listMemoryRevisions(ctx.db, docKey, limit) }, 200);
-}
-
-async function handleMemoryRollback(req: Request, ctx: V2ApiRouteContext): Promise<Response> {
-  const auth = requireOperatorMutationAuth(req, ctx.auth);
-  if (!auth.ok) return auth.response;
-  const body = await readJsonObject(req);
-  if (!body) return jsonRes({ ok: false, error: "invalid_json_body" }, 400);
-
-  const docKey = typeof body.docKey === "string" ? body.docKey.trim() : "";
-  const toRevision = body.toRevision;
-  if (!docKey || (typeof toRevision !== "number" && typeof toRevision !== "string")) {
-    return jsonRes({ ok: false, error: "missing_docKey_or_toRevision" }, 400);
-  }
-  return mapMemoryWriteResponse(() =>
-    rollbackMemoryDoc(ctx.db, {
-      docKey,
-      toRevision,
-      expectedRevision:
-        typeof body.expectedRevision === "number" || typeof body.expectedRevision === "string"
-          ? body.expectedRevision
-          : undefined,
-      actor: resolveMemoryActor(body.actor, auth.session.actor),
-      summary: typeof body.summary === "string" ? body.summary : undefined,
-      nowIso: ctx.nowIso?.(),
-    }),
-  );
 }
 
 async function handleMessageRecall(req: Request, ctx: V2ApiRouteContext): Promise<Response> {
@@ -756,162 +692,6 @@ async function handleTopicContinue(req: Request, topicId: string, ctx: V2ApiRout
     bus.publish({ category: "topic", event: "topic_continued", payload: { topicId, taskId: result.taskId } });
   }
   return jsonRes({ ok: true, ...result }, 200);
-}
-
-const VALID_MEMORY_RESOURCES: readonly MemoryResource[] = [
-  "profile",
-  "soul",
-  "memory",
-  "goals",
-  "upcoming",
-  "topics",
-];
-const VALID_MEMORY_RESOURCE_SET = new Set<string>(VALID_MEMORY_RESOURCES);
-
-function isMemoryResource(value: string): value is MemoryResource {
-  return VALID_MEMORY_RESOURCE_SET.has(value);
-}
-
-function defaultIdForMemoryResource(resource: MemoryResource): string {
-  return resource === "profile" ? "owner" : "default";
-}
-
-function serializeMemoryDocSummary(doc: MemoryDocument) {
-  return {
-    resource: doc.resource,
-    id: doc.id,
-    docKey: `${doc.resource}/${doc.id}`,
-    title: doc.title,
-    summary: doc.summary,
-    revision: doc.revision,
-    bytes: doc.bytes,
-    maxBytes: doc.maxBytes,
-    agentWrites: doc.agentWrites,
-    updatedAt: doc.updatedAt,
-  };
-}
-
-function handleMemoryDoc(req: Request, url: URL, ctx: V2ApiRouteContext): Response {
-  const session = verifyOperatorSession(req, ctx.auth);
-  if (!session.ok) return jsonRes({ ok: false, error: "unauthorized", reason: session.reason }, 401);
-
-  const rawDocKey = url.searchParams.get("docKey")?.trim() ?? "";
-  const rawResource = url.searchParams.get("resource")?.trim() ?? "";
-
-  if (rawResource && !isMemoryResource(rawResource)) {
-    return jsonRes(
-      {
-        ok: false,
-        error: "invalid_memory_resource",
-        resource: rawResource,
-        allowedResources: VALID_MEMORY_RESOURCES,
-      },
-      400,
-    );
-  }
-
-  if (!tableExists(ctx.db, "personal_memory_docs")) {
-    const fallbackResource: MemoryResource = rawResource && isMemoryResource(rawResource) ? rawResource : "profile";
-    const fallbackDocKey = rawDocKey || `${fallbackResource}/${defaultIdForMemoryResource(fallbackResource)}`;
-    const emptyResources = Object.fromEntries(VALID_MEMORY_RESOURCES.map((r) => [r, []]));
-    return jsonRes(
-      {
-        ok: true,
-        resource: fallbackResource,
-        docKey: fallbackDocKey,
-        revision: 1,
-        content: "",
-        maxBytes: RESOURCE_MAX_BYTES[fallbackResource],
-        bytes: 0,
-        revisions: [],
-        ...(rawResource ? { documents: [] } : { resources: emptyResources, documents: [] }),
-      },
-      200,
-    );
-  }
-
-  const store = new PersonalMemoryStore(ctx.db);
-  store.ensureCoreDocuments();
-
-  if (rawResource && isMemoryResource(rawResource)) {
-    const resourceDocs = store.list(rawResource);
-    let targetId: string | null = null;
-    if (rawDocKey) {
-      const parsed = parseMemoryDocKey(rawDocKey);
-      if (parsed && parsed.resource === rawResource) {
-        targetId = parsed.id;
-      } else if (rawDocKey.startsWith(`${rawResource}/`)) {
-        targetId = rawDocKey.slice(rawResource.length + 1);
-      } else {
-        targetId = rawDocKey;
-      }
-    }
-    const doc =
-      (targetId ? store.get(rawResource, targetId) : null)
-      ?? store.get(rawResource, defaultIdForMemoryResource(rawResource))
-      ?? resourceDocs[0]
-      ?? null;
-    const canonicalDocKey = doc
-      ? `${doc.resource}/${doc.id}`
-      : `${rawResource}/${targetId || defaultIdForMemoryResource(rawResource)}`;
-    const revisions = listMemoryRevisions(ctx.db, canonicalDocKey, 20);
-    return jsonRes(
-      {
-        ok: true,
-        resource: rawResource,
-        docKey: canonicalDocKey,
-        revision: doc?.revision ?? 1,
-        content: doc?.text ?? "",
-        maxBytes: doc?.maxBytes ?? RESOURCE_MAX_BYTES[rawResource],
-        bytes: doc ? doc.bytes : 0,
-        revisions,
-        documents: resourceDocs.map(serializeMemoryDocSummary),
-      },
-      200,
-    );
-  }
-
-  // Aggregate all 6 legal memory resources when ?resource is omitted
-  const resources = {} as Record<MemoryResource, ReturnType<typeof serializeMemoryDocSummary>[]>;
-  const documents: ReturnType<typeof serializeMemoryDocSummary>[] = [];
-  for (const resName of VALID_MEMORY_RESOURCES) {
-    const list = store.list(resName).map(serializeMemoryDocSummary);
-    resources[resName] = list;
-    documents.push(...list);
-  }
-
-  const parsedDocKey = rawDocKey ? parseMemoryDocKey(rawDocKey) : { resource: "profile" as const, id: "owner" };
-  if (rawDocKey && !parsedDocKey) {
-    return jsonRes(
-      {
-        ok: false,
-        error: "invalid_memory_doc_key",
-        docKey: rawDocKey,
-        allowedResources: VALID_MEMORY_RESOURCES,
-      },
-      400,
-    );
-  }
-  const selectedResource: MemoryResource = parsedDocKey?.resource ?? "profile";
-  const selectedId = parsedDocKey?.id ?? "owner";
-  const doc = store.get(selectedResource, selectedId) ?? store.get("profile", "owner");
-  const canonicalDocKey = doc ? `${doc.resource}/${doc.id}` : `${selectedResource}/${selectedId}`;
-  const revisions = listMemoryRevisions(ctx.db, canonicalDocKey, 20);
-  return jsonRes(
-    {
-      ok: true,
-      resource: doc?.resource ?? selectedResource,
-      docKey: canonicalDocKey,
-      revision: doc?.revision ?? 1,
-      content: doc?.text ?? "",
-      maxBytes: doc?.maxBytes ?? RESOURCE_MAX_BYTES[selectedResource],
-      bytes: doc ? doc.bytes : 0,
-      revisions,
-      resources,
-      documents,
-    },
-    200,
-  );
 }
 
 function handleGovernanceState(req: Request, ctx: V2ApiRouteContext): Response {

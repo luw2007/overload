@@ -85,7 +85,9 @@ export async function runLiveChecklist(
   opts: LiveChecklistOptions = {},
 ): Promise<{ report?: ChecklistRunReport; missingConfig?: string[] }> {
   const env = opts.env ?? process.env;
-  const fetchImpl = opts.fetchImpl ?? fetch;
+  const rawFetch = opts.fetchImpl ?? fetch;
+  const fetchImpl: typeof fetch = (input, init) =>
+    rawFetch(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(15_000) });
   const apiBaseUrl = (opts.apiBaseUrl ?? "https://open.feishu.cn").replace(/\/+$/, "");
 
   const cfgPath = resolveFeishuConfigPath();

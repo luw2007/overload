@@ -43,6 +43,7 @@ import type {
  CoordinatorBinding,
 } from "./types";
 import type { AttentionItem } from "../control/types";
+import { syncConversationReactionsOp } from "./service-reactions";
 import type { StaleRecoveryPlan } from "../personal-agent/session-recovery";
 import {
  cancelSessionProcessGroupOp,
@@ -686,8 +687,8 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
    }
    if (
     !this.db.run(
-     "UPDATE conversation_turns SET state='submitting' WHERE id=? AND state='queued'",
-     [turn.id],
+     "UPDATE conversation_turns SET state='submitting', last_activity_at=? WHERE id=? AND state='queued'",
+     [this.clock(), turn.id],
     ).changes
    )
     return;
@@ -832,56 +833,10 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
  }
  private syncReactions(): Promise<void> {
   if (this.reactionSync) return this.reactionSync;
-  return (this.reactionSync = (async () => {
-   const turns = this.db
-    .query(
-     "SELECT t.*,c.address FROM conversation_turns t JOIN conversations c ON c.id=t.conversation_id WHERE t.source_message_id IS NOT NULL AND t.reaction_state IN ('pending','active','done_pending')",
-    )
-    .all() as Array<StoredTurn & { address: string }>;
-   for (const turn of turns) {
-    try {
-     const address = JSON.parse(turn.address) as ChannelAddress;
-     const channel = this.config.channels.find(
-      (value) => value.instanceId === address.instanceId,
-     );
-     if (!channel?.addReaction || !channel.removeReaction) continue;
-     if (turn.reaction_state === "pending") {
-      const reactionId = await channel.addReaction(
-       turn.source_message_id!,
-       "GoGoGo",
-      );
-      this.db.run(
-       "UPDATE conversation_turns SET received_reaction_id=?,reaction_state=CASE WHEN state IN ('completed','failed','unknown') THEN 'done_pending' ELSE 'active' END WHERE id=? AND reaction_state='pending'",
-       [reactionId, turn.id],
-      );
-     }
-     const current = this.db
-      .query(
-       "SELECT state,received_reaction_id,reaction_state FROM conversation_turns WHERE id=?",
-      )
-      .get(turn.id) as Pick<
-      StoredTurn,
-      "state" | "received_reaction_id" | "reaction_state"
-     >;
-     if (current.reaction_state === "done_pending") {
-      await channel.removeReaction(
-       turn.source_message_id!,
-       current.received_reaction_id!,
-      );
-      this.db.run(
-       "UPDATE conversation_turns SET reaction_state='done' WHERE id=? AND reaction_state='done_pending'",
-       [turn.id],
-      );
-      await channel.addReaction(
-       turn.source_message_id!,
-       current.state === "completed" ? "DONE" : "ERROR",
-      );
-     }
-    } catch {
-     /* Reaction retries on the next lifecycle sync. */
-    }
-   }
-  })().finally(() => {
+  return (this.reactionSync = syncConversationReactionsOp(
+   this.db,
+   this.config.channels,
+  ).finally(() => {
    this.reactionSync = null;
   }));
  }
