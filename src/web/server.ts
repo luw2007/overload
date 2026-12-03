@@ -25,6 +25,7 @@ import {
   handleAuthExchange,
   requireOperatorMutationAuth,
   verifyOperatorSession,
+  verifySameOrigin,
   WEB_OPERATOR_COOKIE,
   type OperatorAuthOptions,
 } from "./auth-middleware";
@@ -45,6 +46,7 @@ import { handleTakeoverRoute, TakeoverProxyPool } from "./takeover-proxy";
 import {
   createV2EventBus,
   handleV2ApiRoute,
+  type OnFocusCardPatch,
   type V2EventStreamSource,
 } from "./v2-api-routes";
 import { handoffRoute } from "./wait-routes";
@@ -84,6 +86,7 @@ export interface OverloadV2WebHandlerDeps {
   readonly selectionStore?: SelectionChipStore;
   readonly takeoverPool?: TakeoverProxyPool;
   readonly recallTransport?: RecallMessageTransport;
+  readonly onFocusCardPatch?: OnFocusCardPatch;
   readonly recallOwnerId?: string;
   readonly recallAuthorizedActors?: readonly string[];
   readonly eventSource?: V2EventStreamSource;
@@ -187,6 +190,34 @@ export type TakeoverUpgradeAuthResult =
  * Accepts either a valid operator session (HttpOnly cookie / Bearer token) or a single-use
  * exchange ticket (`?ticket=` or `x-auth-ticket`), stripping the ticket before upstream forwarding.
  */
+function stripTicketFromSearch(searchParams: URLSearchParams): string {
+  const cleaned = new URLSearchParams(searchParams);
+  cleaned.delete("ticket");
+  const qs = cleaned.toString();
+  return qs ? `?${qs}` : "";
+}
+
+function matchesTakeoverTicketTargetPath(requestPathname: string, ticketTargetPath: string): boolean {
+  const reqMatch = requestPathname.match(TAKEOVER_PATH_RE);
+  if (!reqMatch) return false;
+  let reqHandle: string;
+  try {
+    reqHandle = decodeURIComponent(reqMatch[1]);
+  } catch {
+    return false;
+  }
+  const cleanTarget = ticketTargetPath.split(/[?#]/)[0] || "";
+  const ticketMatch = cleanTarget.match(TAKEOVER_PATH_RE);
+  if (!ticketMatch) return false;
+  let ticketHandle: string;
+  try {
+    ticketHandle = decodeURIComponent(ticketMatch[1]);
+  } catch {
+    return false;
+  }
+  return ticketHandle === reqHandle;
+}
+
 export function authorizeTakeoverUpgradeRequest(
   request: Request,
   db: Database,
@@ -196,7 +227,16 @@ export function authorizeTakeoverUpgradeRequest(
   const url = new URL(request.url);
   const session = verifyOperatorSession(request, authOptions);
   if (session.ok) {
-    return { ok: true, method: "session", sanitizedSearch: url.search };
+    if (session.method === "cookie" && authOptions.strictOriginForCookie) {
+      const originCheck = verifySameOrigin(request, authOptions, session.method);
+      if (!originCheck.ok) {
+        return {
+          ok: false,
+          response: jsonResponse({ ok: false, error: "forbidden_origin", reason: originCheck.reason }, 403),
+        };
+      }
+    }
+    return { ok: true, method: "session", sanitizedSearch: stripTicketFromSearch(url.searchParams) };
   }
 
   const rawTicket = url.searchParams.get("ticket")?.trim() || request.headers.get("x-auth-ticket")?.trim() || "";
@@ -208,10 +248,16 @@ export function authorizeTakeoverUpgradeRequest(
       ticketOptions.hmacSecret ? { hmacSecret: ticketOptions.hmacSecret } : undefined,
     );
     if (redeemed.ok) {
-      const cleaned = new URLSearchParams(url.searchParams);
-      cleaned.delete("ticket");
-      const qs = cleaned.toString();
-      return { ok: true, method: "ticket", sanitizedSearch: qs ? `?${qs}` : "" };
+      if (!matchesTakeoverTicketTargetPath(url.pathname, redeemed.targetPath)) {
+        return {
+          ok: false,
+          response: jsonResponse(
+            { ok: false, error: "forbidden_ticket_scope", reason: "ticket_target_mismatch" },
+            403,
+          ),
+        };
+      }
+      return { ok: true, method: "ticket", sanitizedSearch: stripTicketFromSearch(url.searchParams) };
     }
     return {
       ok: false,
@@ -309,6 +355,7 @@ export function createOverloadV2WebHandler(
         auth: authOptions,
         stateDir: deps.spoolRoot,
         takeoverPool,
+        onFocusCardPatch: deps.onFocusCardPatch,
         recallTransport: deps.recallTransport,
         recallOwnerId: deps.recallOwnerId,
         recallAuthorizedActors: deps.recallAuthorizedActors,

@@ -645,6 +645,12 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
       if (!turn || waiting || !this.config.runtime.capabilities.restore || !this.config.runtime.restore || !(error instanceof Error) || error.message !== "runtime_not_live") throw error;
       handle = await this.config.runtime.restore(reference, { ...this.config.runtimeConfig?.(c), permissionSecret: ensureSessionSecret(this.db, reference.sessionId) });
      }
+     if (handle.reference) {
+      this.db.run("UPDATE conversations SET session_reference=? WHERE id=?", [
+       JSON.stringify(handle.reference),
+       c.id,
+      ]);
+     }
     } else {
      const sessionId = reference.sessionId;
      bindSession(this.db, c.id, reference);
@@ -700,13 +706,16 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
      : receipt.state === "rejected"
        ? "failed"
        : "unknown";
+   const turnNow = this.clock();
    this.db.run(
-    "UPDATE conversation_turns SET state=?,reason=?,started_at=CASE WHEN ?='running' AND started_at IS NULL THEN ? ELSE started_at END WHERE id=? AND state='submitting'",
+    "UPDATE conversation_turns SET state=?,reason=?,started_at=CASE WHEN ?='running' AND started_at IS NULL THEN ? ELSE started_at END,last_activity_at=CASE WHEN ?='running' THEN ? ELSE last_activity_at END WHERE id=? AND state='submitting'",
     [
      nextTurnState,
      receipt.reason ?? null,
      nextTurnState,
-     this.clock(),
+     turnNow,
+     nextTurnState,
+     turnNow,
      turn.id,
     ],
    );
@@ -950,11 +959,25 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
   if (this.stopping) return;
   await consumeProactiveOutboxOp(this.db, this.config.proactiveStateDir, () => this.clock());
  }
- planStaleRecoveries(nowMs = this.clock(), staleAfterMs = 60_000): StaleRecoveryPlan {
-  return planStaleRecoveriesOp(this.db, nowMs, staleAfterMs);
+ planStaleRecoveries(nowMs = this.clock(), staleAfterMs = 60_000, liveStaleAfterMs?: number): StaleRecoveryPlan {
+  return planStaleRecoveriesOp(this.db, nowMs, staleAfterMs, {
+   liveStaleAfterMs,
+   activeConversationIds: new Set(this.handles.keys()),
+  });
  }
- async reconcileStaleRecoveries(nowMs = this.clock(), staleAfterMs = 60_000): Promise<StaleRecoveryExecutionResult> {
-  return executeStaleRecoveriesOp({ db: this.db, nowMs, staleAfterMs, handles: this.handles });
+ async reconcileStaleRecoveries(
+  nowMs = this.clock(),
+  staleAfterMs = 60_000,
+  options?: { liveStaleAfterMs?: number; maxAutoRequeueAttempts?: number },
+ ): Promise<StaleRecoveryExecutionResult> {
+  return executeStaleRecoveriesOp({
+   db: this.db,
+   nowMs,
+   staleAfterMs,
+   liveStaleAfterMs: options?.liveStaleAfterMs,
+   maxAutoRequeueAttempts: options?.maxAutoRequeueAttempts,
+   handles: this.handles,
+  });
  }
  private async reconcileOutcomeReturnPaths(): Promise<void> {
   if (this.stopping) return;

@@ -4,10 +4,11 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
-import { openStore } from "../control/store";
+import { getAttention, openStore } from "../control/store";
 import { openMailbox } from "../decision-bot/mailbox";
 import { Orchestrator } from "../orchestrator/orchestrator";
 import { SpoolWriter } from "../orchestrator/spool";
+import { ProactiveStore } from "../proactive/store";
 import {
   defaultOverloadStateDir,
   migrateLegacyProactiveControlDbIfNeeded,
@@ -15,6 +16,7 @@ import {
 } from "../proactive/types";
 import { loadWebConfig, startWebServer } from "../web/server";
 import { acquireAppLock } from "./app-lock";
+import { buildSecurityGateCardV2 } from "./cards-v2";
 import { CoordinatorBridge } from "./coordinator";
 import { FeishuChannel, type FeishuChannelConfig } from "./feishu";
 import {
@@ -30,7 +32,9 @@ import {
 import { executeUndoToken } from "./personal-tools";
 import { PiRuntime } from "./pi";
 import { loadRuntimeConfigs } from "./runtime-config";
+import { runProactiveTriageConvergence } from "./feishu-v2-ops";
 import { AdapterService } from "./service";
+import { resolveDefaultWebBaseUrl, resolveWebTicketHmacSecret } from "./service-lifecycle-bridge";
 import { lookupOutboundMessage, recordOutboundMessage } from "./store";
 import type { AgentRuntime, ChannelAdapter, ChannelAddress, ChannelIdentity } from "./types";
 import { CoordinatorWorkers } from "./worker-runtime";
@@ -43,6 +47,20 @@ export type AuthorizationEntry = ChannelIdentity & {
   workId?: string;
   runtimeConfigPath?: string;
 };
+
+export interface DaemonFocusCardPatchEvent {
+  readonly itemId: string;
+  readonly revision: number;
+  readonly decision: "approve" | "deny" | "defer";
+  readonly state: "resolved" | "deferred";
+  readonly actor: string;
+  readonly conversationId?: string;
+  readonly messageId?: string | null;
+  readonly cardId?: string | null;
+  readonly cardSequence?: number;
+}
+
+export type DaemonOnFocusCardPatch = (event: DaemonFocusCardPatchEvent) => void | Promise<void>;
 
 export type FeishuCredentials = { app_id: string; app_secret: string };
 export type ChannelFactory = (config: FeishuChannelConfig) => ChannelAdapter;
@@ -334,6 +352,7 @@ function createFeishuTenantTokenProvider(appId: string, appSecret: string): () =
         method: "POST",
         headers: { "content-type": "application/json; charset=utf-8" },
         body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
+        signal: AbortSignal.timeout(15_000),
       },
     );
     if (!response.ok) {
@@ -356,7 +375,7 @@ function createFeishuTenantTokenProvider(appId: string, appSecret: string): () =
 }
 
 /** The control plane is one HTTP server per machine on a well-known port: the extension the
- *  runtime loads resolves that port from configuration (`web_port` > `OVERLOAD_WEB_PORT` > 4870)
+ *  runtime loads resolves that port from configuration (`web_port` > `OVERLOAD_WEB_PORT` > 4173)
  *  and cannot discover an ephemeral one, and every instance is the same stateless view over one
  *  control database. So the daemon hosts it only when nobody else does. On a host that also runs
  *  the `web` agent that agent owns the port, and the channel must stay up rather than die on
@@ -375,12 +394,79 @@ function isPortListening(port: number): Promise<boolean> {
   });
 }
 
+export function createDaemonFocusCardPatchHandler(deps: {
+  getDb: () => Database | undefined;
+  getChannel: () => ChannelAdapter | undefined;
+}): DaemonOnFocusCardPatch {
+  return async (event) => {
+    const db = deps.getDb();
+    const channel = deps.getChannel();
+    if (!db || !channel || !event.messageId) return;
+
+    const convRow = (event.conversationId
+      ? db.query("SELECT address FROM conversations WHERE id=? LIMIT 1").get(event.conversationId)
+      : db
+          .query(
+            "SELECT c.address FROM channel_card_bindings b JOIN conversations c ON c.id=b.conversation_id WHERE b.item_id=? LIMIT 1",
+          )
+          .get(event.itemId)) as { address: string } | null;
+    if (!convRow?.address) return;
+
+    const address = JSON.parse(convRow.address) as ChannelAddress;
+    const item = getAttention(db, event.itemId);
+    const isDenied = event.decision === "deny";
+    const isDeferred = event.decision === "defer" || event.state === "deferred";
+    const title = isDeferred
+      ? "安全门禁已延后处理"
+      : isDenied
+        ? "安全门禁已在 Web 端拒绝"
+        : "安全门禁已在 Web 端批准";
+    const humanConclusion = isDeferred
+      ? `操作员（${event.actor}）已在 Web 控制台延后处理此事项。`
+      : isDenied
+        ? `操作员（${event.actor}）已在 Web 控制台拒绝此操作请求。`
+        : `操作员（${event.actor}）已在 Web 控制台批准此操作请求。`;
+    const updatedCard = buildSecurityGateCardV2({
+      cardId: event.cardId ?? event.messageId,
+      itemId: event.itemId,
+      approvalId: item?.approval_id ?? event.itemId,
+      targetVersion: event.revision,
+      title,
+      humanConclusion,
+      canonicalTarget: item?.conclusion ?? event.itemId,
+      expiresAt: Date.now(),
+      evidenceDetails: [`来源: Web 控制台`, `操作人: ${event.actor}`, `决定: ${event.decision}`],
+      state: isDenied ? "denied" : isDeferred ? "pending" : "resolved",
+      receiptStage: "recorded",
+    });
+
+    const receipt = await channel.send({
+      deliveryId: `focus-patch:${event.itemId}:${event.revision}:${event.decision}`,
+      address,
+      replaceMessageId: event.messageId,
+      ...(event.cardId ? { replaceCardId: event.cardId } : {}),
+      ...(typeof event.cardSequence === "number"
+        ? { replaceCardSequence: Math.max(0, event.cardSequence - 1) }
+        : {}),
+      card: updatedCard as unknown as Record<string, unknown>,
+      text: `${title}：${humanConclusion}`,
+      importance: "important",
+      terminal: !isDeferred,
+    });
+    if (receipt.state !== "sent") {
+      console.warn(
+        `[daemon] onFocusCardPatch channel update failed (itemId=${event.itemId}, messageId=${event.messageId}): ${receipt.reason ?? receipt.state}`,
+      );
+    }
+  };
+}
+
 async function hostControlPlane(
-  configPath: string | undefined,
+  port: number,
   controlPath: string,
   recallTransport?: RecallMessageTransport,
+  onFocusCardPatch?: DaemonOnFocusCardPatch,
 ) {
-  const port = (await loadWebConfig(configPath)).web_port;
   if (await isPortListening(port)) {
     console.error(
       `adapter: control plane already served on 127.0.0.1:${port}; not hosting a second one`,
@@ -392,7 +478,8 @@ async function hostControlPlane(
       controlPath,
       port,
       ...(recallTransport ? { recallTransport } : {}),
-    });
+      ...(onFocusCardPatch ? { onFocusCardPatch } : {}),
+    } as Parameters<typeof startWebServer>[0]);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
     console.error(
@@ -485,32 +572,16 @@ async function startLockedDaemon(
   let service: AdapterService | undefined;
   let timer: NodeJS.Timeout | undefined;
 
-  const channel = selectFactory(
+  const channelFactory = selectFactory(
     channelRegistry,
     process.env.OVERLOAD_CHANNEL ?? "feishu",
     "channel",
-  )({
-    appId: authSetup.app.app_id,
-    appSecret: authSetup.app.app_secret,
-    instanceId: authSetup.instanceId,
-    proactiveStateDir: paths.proactiveStateDir,
-    controlPath: paths.controlPath,
-    lookupOutbound: (id) => (db ? lookupOutboundMessage(db, id) : null),
-    recordOutbound: (entry) => {
-      if (db) recordOutboundMessage(db, entry);
-    },
-    executeUndo: (token) =>
-      db ? executeUndoToken(db, token) : { ok: false, summary: "数据库未就绪" },
-    botOpenId: process.env.FEISHU_BOT_OPEN_ID,
-    ambientWake: process.env.OVERLOAD_AMBIENT_WAKE === "1",
-    followOpenIds: process.env.OVERLOAD_VIP_OPEN_IDS?.split(",").filter(Boolean),
-  });
-
-  const runtime = selectFactory(
+  );
+  const runtimeFactory = selectFactory(
     runtimeRegistry,
     process.env.OVERLOAD_RUNTIME ?? "pi",
     "runtime",
-  )();
+  );
 
   const cwd =
     options?.cwd?.trim() ||
@@ -521,6 +592,10 @@ async function startLockedDaemon(
 
   try {
     db = openMailbox(paths.controlPath);
+    // Ensure a stable HMAC ticket secret is shared between adapter ticket issuance and control-plane redemption.
+    if (!process.env.OVERLOAD_WEB_TICKET_SECRET?.trim()) {
+      process.env.OVERLOAD_WEB_TICKET_SECRET = resolveWebTicketHmacSecret(db);
+    }
     const recallTransport =
       authSetup.app.app_id && authSetup.app.app_secret
         ? createFeishuMessageRecallTransport({
@@ -530,7 +605,63 @@ async function startLockedDaemon(
             ),
           })
         : undefined;
-    web = await hostControlPlane(options?.webConfigPath, paths.controlPath, recallTransport);
+    const webConfig = await loadWebConfig(options?.webConfigPath);
+    const webPort = webConfig.web_port;
+    const webBaseUrl = resolveDefaultWebBaseUrl(
+      process.env.OVERLOAD_WEB_BASE_URL?.trim() ||
+        (process.env.OVERLOAD_WEB_PORT?.trim()
+          ? `http://127.0.0.1:${process.env.OVERLOAD_WEB_PORT.trim()}`
+          : `http://127.0.0.1:${webPort}`),
+    );
+    let activeChannel: ChannelAdapter | undefined;
+    const onFocusCardPatch = createDaemonFocusCardPatchHandler({
+      getDb: () => db,
+      getChannel: () => activeChannel,
+    });
+    web = await hostControlPlane(webPort, paths.controlPath, recallTransport, onFocusCardPatch);
+
+    const oauthConfigOptions = {
+      ...(options?.feishuConfigPath ? { configPath: options.feishuConfigPath } : {}),
+      stateDir: paths.stateDir,
+    };
+
+    const channel = channelFactory({
+      appId: authSetup.app.app_id,
+      appSecret: authSetup.app.app_secret,
+      instanceId: authSetup.instanceId,
+      db,
+      webBaseUrl,
+      recallTransport,
+      oauthConfigOptions,
+      proactiveStateDir: paths.proactiveStateDir,
+      controlPath: paths.controlPath,
+      lookupOutbound: (id) => (db ? lookupOutboundMessage(db, id) : null),
+      recordOutbound: (entry) => {
+        if (db) recordOutboundMessage(db, entry);
+      },
+      executeUndo: (token) =>
+        db ? executeUndoToken(db, token) : { ok: false, summary: "数据库未就绪" },
+      executeTriageNow: async ({ chatId, actorId }) => {
+        const store = new ProactiveStore(paths.proactiveStateDir, { db });
+        store.recoverInterrupted();
+        const res = runProactiveTriageConvergence(store, { chatId, actorId });
+        if (service) {
+          void service.tick().catch(() => {});
+        }
+        return {
+          summary: res.summary,
+          scannedObservations: res.scannedObservations,
+          vipCount: res.vipCount,
+          pendingApprovals: res.pendingApprovals,
+        };
+      },
+      botOpenId: process.env.FEISHU_BOT_OPEN_ID,
+      ambientWake: process.env.OVERLOAD_AMBIENT_WAKE === "1",
+      followOpenIds: process.env.OVERLOAD_VIP_OPEN_IDS?.split(",").filter(Boolean),
+    });
+    activeChannel = channel;
+
+    const runtime = runtimeFactory();
 
     if (authSetup.entries.some((entry) => entry.workId)) {
       if (process.env.OVERLOAD_ORCHESTRATOR_PATH) {
@@ -598,9 +729,7 @@ async function startLockedDaemon(
       provider: process.env.OVERLOAD_PI_PROVIDER,
       model: process.env.OVERLOAD_PI_MODEL,
       allowedModels: process.env.OVERLOAD_PI_ALLOWED_MODELS?.split(",").filter(Boolean),
-      webBaseUrl: process.env.OVERLOAD_WEB_PORT
-        ? `http://127.0.0.1:${process.env.OVERLOAD_WEB_PORT}`
-        : undefined,
+      webBaseUrl,
       ownerDmAddress: (ownerId, instanceId, tenantId, excludeChatId) => {
         const dm = authSetup.entries.find(
           (entry) =>

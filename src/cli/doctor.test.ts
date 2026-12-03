@@ -251,4 +251,35 @@ describe("P1-3: app.overload.feishu daemon checks & custom stateDir resolution",
       if (prevOrch !== undefined) process.env.OVERLOAD_ORCHESTRATOR_PATH = prevOrch;
     }
   });
+
+  test("P1-7: prioritizes unified feishu.json over legacy feishu-app.json while preserving fallback", async () => {
+    const unifiedOnly = await runDoctor(baseDeps({
+      exec: launchctlOf({
+        ingest: { state: "running" },
+        web: { state: "running" },
+        feishu: { state: "running" },
+        maintenance: { state: "not running", lastExit: 0 },
+        pull: { state: "not running", lastExit: 0 },
+      }),
+      extraFiles: {
+        [join(OVERLOAD_ROOT, "feishu.json")]: { mtimeMs: NOW, mode: 0o100600 },
+        [join(OVERLOAD_ROOT, "feishu-app.json")]: { mtimeMs: NOW, mode: 0o100644 },
+      },
+    }));
+    expect(unifiedOnly.exitCode).toBe(0);
+    const cfgCheck = unifiedOnly.checks.find((c) => c.label === "feishu:config");
+    expect(cfgCheck?.status).toBe("OK");
+    expect(cfgCheck?.detail).toContain("feishu.json");
+    expect(cfgCheck?.detail).not.toContain("feishu-app.json");
+
+    const unifiedMissingDaemon = await runDoctor(baseDeps({
+      extraFiles: {
+        [join(OVERLOAD_ROOT, "feishu.json")]: { mtimeMs: NOW, mode: 0o100600 },
+      },
+    }));
+    expect(unifiedMissingDaemon.exitCode).toBe(1);
+    const daemonCheck = unifiedMissingDaemon.checks.find((c) => c.label === "launchd:feishu");
+    expect(daemonCheck?.status).toBe("FAIL");
+    expect(daemonCheck?.detail).toContain("feishu.json");
+  });
 });

@@ -10,6 +10,7 @@ import { getPlugin } from "../plugins/registry";
 import { callPluginMcp, collectPluginSignals, listPluginMcpTools } from "../plugins/runtime";
 import { collectInvestSignals } from "./collect";
 import { findInvestDomain, loadDomains } from "./domains";
+import { fetchFeishuDocumentContent, fetchFeishuTaskDetail } from "./feishu-open-api";
 import type { ProactiveStore } from "./store";
 import { isRecord, type ProactiveConfig, type Run, type Task } from "./types";
 

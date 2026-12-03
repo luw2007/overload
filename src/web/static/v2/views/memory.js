@@ -22,6 +22,41 @@ export const MEMORY_PATCH_OPS = Object.freeze([
   "upsert_section",
 ]);
 
+export const MEMORY_RESOURCES = Object.freeze([
+  "profile",
+  "soul",
+  "memory",
+  "goals",
+  "upcoming",
+  "topics",
+]);
+
+const MEMORY_RESOURCE_LABELS = Object.freeze({
+  profile: "Profile 档案",
+  soul: "Soul 原则",
+  memory: "Memory 记忆",
+  goals: "Goals 目标",
+  upcoming: "Upcoming 近期",
+  topics: "Topics 话题",
+});
+
+function defaultDocKeyForResource(resource) {
+  return resource === "profile" ? "profile/owner" : `${resource}/default`;
+}
+
+function inferResourceFromDocKey(docKey, explicitResource) {
+  if (explicitResource && MEMORY_RESOURCES.includes(explicitResource)) return explicitResource;
+  const raw = String(docKey || "").trim();
+  const slashIdx = raw.indexOf("/");
+  if (slashIdx > 0) {
+    const prefix = raw.slice(0, slashIdx);
+    if (MEMORY_RESOURCES.includes(prefix)) return prefix;
+  }
+  if (raw === "user" || raw === "profile") return "profile";
+  if (MEMORY_RESOURCES.includes(raw)) return raw;
+  return "profile";
+}
+
 export const MEMORY_REVISION_LIMIT = 20;
 const DEFAULT_MAX_BYTES = 16384;
 const TEXT_ENCODER = new TextEncoder();
@@ -186,6 +221,48 @@ function renderConflictBanner(conflict) {
   ].join("");
 }
 
+function renderResourceSwitcher(activeResource, activeDocKey, resourcesMap, documents) {
+  const resourceButtons = MEMORY_RESOURCES.map((res) => {
+    const isActive = res === activeResource;
+    const bucket = Array.isArray(resourcesMap?.[res]) ? resourcesMap[res] : null;
+    const targetDocKey = bucket?.[0]?.docKey || defaultDocKeyForResource(res);
+    const countBadge = bucket ? ` <span class="v2-badge">${bucket.length}</span>` : "";
+    return (
+      `<button type="button" class="v2-resource-btn${isActive ? " is-active" : ""}" ` +
+      `data-action="select-memory-resource" data-resource="${escapeHtml(res)}" ` +
+      `data-doc-key="${escapeHtml(targetDocKey)}" aria-pressed="${isActive ? "true" : "false"}">` +
+      `${escapeHtml(MEMORY_RESOURCE_LABELS[res] || res)}${countBadge}</button>`
+    );
+  }).join("");
+
+  const activeBucket = Array.isArray(resourcesMap?.[activeResource])
+    ? resourcesMap[activeResource]
+    : Array.isArray(documents)
+      ? documents.filter((d) => d && d.resource === activeResource)
+      : [];
+
+  const docButtons = activeBucket.length > 1
+    ? `<div class="v2-memory-doc-list" data-memory-doc-list="true">${activeBucket
+        .map((doc) => {
+          const key = String(doc.docKey || `${doc.resource}/${doc.id}`);
+          const active = key === activeDocKey;
+          return (
+            `<button type="button" class="v2-doc-btn${active ? " is-active" : ""}" ` +
+            `data-action="select-memory-doc" data-doc-key="${escapeHtml(key)}" ` +
+            `aria-pressed="${active ? "true" : "false"}">${escapeHtml(doc.title || key)}</button>`
+          );
+        })
+        .join("")}</div>`
+    : "";
+
+  return [
+    `<nav class="v2-memory-resources" data-memory-resources="true" data-active-resource="${escapeHtml(activeResource)}" aria-label="Memory 6 类资源切换">`,
+    `<div class="v2-memory-resource-tabs">${resourceButtons}</div>`,
+    docButtons,
+    `</nav>`,
+  ].join("");
+}
+
 function renderPatchForm(docKey, revision, selectedOp = "append_bullet") {
   const opOptions = MEMORY_PATCH_OPS.map((op) => {
     const selected = op === selectedOp ? " selected" : "";
@@ -195,8 +272,9 @@ function renderPatchForm(docKey, revision, selectedOp = "append_bullet") {
     `<form class="v2-memory-patch-form" data-form="memory-patch" data-doc-key="${escapeHtml(docKey)}">`,
     `<input type="hidden" name="expectedRevision" value="${escapeHtml(String(revision))}" />`,
     `<label>局部 Patch 算子 <select name="op" data-field="patch-op">${opOptions}</select></label>`,
-    `<label>目标章节 / 锚点 <input type="text" name="section" placeholder="例如：## 偏好与约束" /></label>`,
-    `<label>变更内容 <textarea name="text" rows="3" placeholder="输入局部写入内容..."></textarea></label>`,
+    `<label>目标章节标题 (heading) <input type="text" name="heading" data-field="patch-heading" placeholder="例如：偏好与约束" /></label>`,
+    `<label>原条目内容 (oldBullet，仅 replace_bullet 必填) <input type="text" name="oldBullet" data-field="patch-old-bullet" placeholder="替换旧条目时填写原条目文本" /></label>`,
+    `<label>变更内容 (bullet / newBullet / content) <textarea name="content" data-field="patch-content" rows="3" placeholder="输入局部写入内容..."></textarea></label>`,
     `<button type="submit" data-action="submit-memory-patch">提交 CAS Patch (${escapeHtml(formatRev(revision))})</button>`,
     `</form>`,
   ].join("");
@@ -233,7 +311,8 @@ function renderRevisionsList(revisions = [], currentRevision) {
 
 /** Renders the Memory CAS patch, UTF-8 meter, side-by-side diff, 409 conflict, and 20-revision rollback view. */
 export function renderMemoryView(state = {}) {
-  const docKey = String(state.docKey || "user");
+  const docKey = String(state.docKey || "profile/owner");
+  const activeResource = inferResourceFromDocKey(docKey, state.resource);
   const revision = state.revision ?? 1;
   const content = String(state.content ?? "");
   const maxBytes = Number(state.maxBytes) > 0 ? Number(state.maxBytes) : DEFAULT_MAX_BYTES;
@@ -249,7 +328,7 @@ export function renderMemoryView(state = {}) {
   const diff = computeLineDiff(compareBaseText, compareTargetText);
 
   return [
-    `<div class="v2-memory-view" data-view="memory" data-doc-key="${escapeHtml(docKey)}" data-revision="${escapeHtml(formatRev(revision))}">`,
+    `<div class="v2-memory-view" data-view="memory" data-resource="${escapeHtml(activeResource)}" data-doc-key="${escapeHtml(docKey)}" data-revision="${escapeHtml(formatRev(revision))}">`,
     `<header class="v2-memory-head">`,
     `<h2>Memory 记忆文档 · <code>${escapeHtml(docKey)}</code></h2>`,
     `<span class="v2-rev-badge" data-current-revision="${escapeHtml(formatRev(revision))}">${escapeHtml(formatRev(revision))}</span>`,
@@ -258,6 +337,7 @@ export function renderMemoryView(state = {}) {
     `<progress max="${maxBytes}" value="${Math.min(usedBytes, maxBytes)}"></progress>`,
     `</div>`,
     `</header>`,
+    renderResourceSwitcher(activeResource, docKey, state.resources, state.documents),
     renderConflictBanner(state.conflict),
     `<section class="v2-memory-section" data-section="patch"><h3>局部 CAS Patch</h3>${renderPatchForm(docKey, revision, state.selectedOp)}</section>`,
     `<section class="v2-memory-section" data-section="diff"><h3>双栏版本 Diff</h3>${renderDiffTable(diff, compareBaseLabel, compareTargetLabel)}</section>`,

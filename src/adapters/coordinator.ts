@@ -60,14 +60,15 @@ export class CoordinatorBridge{
    const roleHeader=request.headers.get('x-coordinator-role');
    const role:CoordinatorRole=(roleHeader==='outcome_synthesizer'||input.role==='outcome_synthesizer')?'outcome_synthesizer':'coordinator';
    const mappedTool=ENDPOINT_TOOL_MAP[method]??method.slice(1);
-   if(role==='outcome_synthesizer'){guardToolCall('outcome_synthesizer',mappedTool);}
-   else if(!method.startsWith('/personal_')){guardToolCall('coordinator',mappedTool);}
-   if(work.state==='completed'&&method!=='/coordinator_status')return Response.json({error:'work_completed'},{status:409});
-   if(method==='/coordinator_status')result=this.coordinator.status(workId);
-   else if(method==='/coordinator_dispatch')result=await this.coordinator.dispatch(input);
-   else if(method==='/coordinator_review')result=await this.coordinator.review(input);
-   else if(method==='/coordinator_deliver')result=await this.coordinator.deliver(input);
-   else if(method.startsWith('/personal_'))result=executePersonalTool(this.db,method.slice(1),input,{owner:work.contract.decision_owner,proactiveStateDir:this.proactiveStateDir,invocationSeed:`coord:${workId}:${String(input.tool_call_id??randomUUID())}`});
+   guardToolCall(role,mappedTool);
+   if(work.state==='completed'&&method!=='/coordinator_status'&&method!=='/query_topic_status')return Response.json({error:'work_completed'},{status:409});
+   const personalCtx={owner:work.contract.decision_owner,proactiveStateDir:this.proactiveStateDir,invocationSeed:`coord:${workId}:${String(input.tool_call_id??randomUUID())}`};
+   if(method==='/coordinator_status'||method==='/query_topic_status')result=this.coordinator.status(workId);
+   else if(method==='/coordinator_dispatch'||method==='/dispatch_topic')result=typeof input.kind==='string'?await this.coordinator.dispatch(input):executePersonalTool(this.db,'personal_topic',{action:'start',...input},personalCtx);
+   else if(method==='/coordinator_review'||method==='/query_schedule_claims')result=typeof input.task_id==='string'&&typeof input.verdict==='string'?await this.coordinator.review(input):executePersonalTool(this.db,'personal_upcoming',{action:'list',...input},personalCtx);
+   else if(method==='/coordinator_deliver'||method==='/propose_memory_patch')result=typeof input.summary==='string'&&typeof input.action!=='string'?await this.coordinator.deliver(input):executePersonalTool(this.db,'personal_memory',{action:'append',...input},personalCtx);
+   else if(method==='/ask_owner_choice')result={ok:true,kind:'owner_choice_requested',work_id:workId,question:input.question??null,options:Array.isArray(input.options)?input.options:[]};
+   else if(method==='/request_security_gate')result={ok:true,kind:'security_gate_requested',work_id:workId,action_summary:input.action_summary??null,canonical_target:input.canonical_target??null};
    else return new Response('Not found',{status:404});return Response.json(result);
   }catch(error){
    if(error instanceof ToolPolicyViolationError)return Response.json({error:error.code,invariant:error.invariant,message:error.message},{status:403});

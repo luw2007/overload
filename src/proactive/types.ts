@@ -9,7 +9,11 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import {
+  resolveControlDbPath as resolveSharedControlDbPath,
+  resolveOverloadStateDir,
+} from "../shared/sqlite";
 import type { WorkAuthority, WorkOrigin } from "../control/types";
 
 export {
@@ -266,39 +270,51 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function validEnvValue(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed || trimmed === "undefined" || trimmed === "null") return undefined;
+  return trimmed;
+}
+
 export function defaultOverloadStateDir(): string {
-  return process.env.OVERLOAD_STATE_DIR?.trim() || join(homedir(), ".overload");
+  return resolveOverloadStateDir();
 }
 
 export function defaultProactiveStateDir(): string {
-  return process.env.OVERLOAD_PROACTIVE_DIR?.trim() || join(defaultOverloadStateDir(), "proactive");
+  const envProactive = validEnvValue(process.env.OVERLOAD_PROACTIVE_DIR);
+  if (envProactive) return resolve(envProactive);
+  return join(defaultOverloadStateDir(), "proactive");
 }
 
 /**
  * Resolves the single authoritative SQLite control database (`orchestrator-answers.db`)
- * shared across Web, Adapter daemon, and Proactive modules (INV-03).
+ * shared across Web, Adapter daemon, and Proactive modules (INV-03), converging on
+ * `src/shared/sqlite.ts`'s path and environment variable precedence rules.
  */
 export function resolveControlDbPath(stateDir?: string): string {
-  const trimmed = stateDir?.trim();
-  const overloadHome = defaultOverloadStateDir();
+  const overloadHome = resolveOverloadStateDir();
   const defaultNestedProactive = join(overloadHome, "proactive");
-  const envOverride =
-    process.env.OVERLOAD_CONTROL_PATH?.trim() ||
-    process.env.OVERLOAD_ANSWERS_PATH?.trim();
+  const explicitDir = validEnvValue(stateDir);
+  const normalized = explicitDir ? resolve(explicitDir) : undefined;
+  const hasProactiveDirEnv = Boolean(validEnvValue(process.env.OVERLOAD_PROACTIVE_DIR));
 
-  if (!trimmed) {
-    return envOverride || join(overloadHome, "orchestrator-answers.db");
+  if (!normalized || normalized === overloadHome || (!hasProactiveDirEnv && normalized === defaultNestedProactive)) {
+    const resolved = resolveSharedControlDbPath(undefined, {
+      stateDir: overloadHome,
+      caller: "proactive.resolveControlDbPath",
+    });
+    const hasEnvOverride = Boolean(
+      validEnvValue(process.env.OVERLOAD_CONTROL_PATH) ||
+      validEnvValue(process.env.OVERLOAD_ANSWERS_PATH) ||
+      validEnvValue(process.env.OVERLOAD_ORCHESTRATOR_PATH),
+    );
+    if (!hasEnvOverride && resolved === join(overloadHome, "control.db")) {
+      return join(overloadHome, "orchestrator-answers.db");
+    }
+    return resolved;
   }
 
-  if (!process.env.OVERLOAD_PROACTIVE_DIR?.trim() && trimmed === defaultNestedProactive) {
-    return envOverride || join(overloadHome, "orchestrator-answers.db");
-  }
-
-  if (trimmed === overloadHome && envOverride) {
-    return envOverride;
-  }
-
-  return join(trimmed, "orchestrator-answers.db");
+  return join(resolveOverloadStateDir(normalized), "orchestrator-answers.db");
 }
 
 export function defaultProactiveControlPath(stateDirOverride?: string): string {

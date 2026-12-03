@@ -28,8 +28,47 @@ interface EvalSuite {
   cases: EvalCase[];
 }
 
+function parseSimpleEvalYaml(text: string): EvalSuite {
+  const bunYaml = (Bun as unknown as { YAML?: { parse(input: string): unknown } }).YAML;
+  if (bunYaml && typeof bunYaml.parse === "function") {
+    return bunYaml.parse(text) as EvalSuite;
+  }
+  const parseScalar = (raw: string): unknown => {
+    const trimmed = raw.trim();
+    if (trimmed === "true") return true;
+    if (trimmed === "false") return false;
+    if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
+    if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+      return trimmed.slice(1, -1);
+    }
+    return trimmed;
+  };
+  const result: Record<string, unknown> = { cases: [] };
+  const cases = result.cases as EvalCase[];
+  let current: EvalCase | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    const caseStart = line.match(/^\s+-\s+([a-zA-Z0-9_]+):\s*(.*)$/);
+    if (caseStart) {
+      current = { id: "", decision: "", failure_mode: "", [caseStart[1]]: parseScalar(caseStart[2]) };
+      cases.push(current);
+      continue;
+    }
+    const kv = line.match(/^(\s*)([a-zA-Z0-9_]+):\s*(.*)$/);
+    if (kv) {
+      const [, indent, key, val] = kv;
+      if (indent.length > 0 && current) {
+        current[key] = parseScalar(val);
+      } else if (key !== "cases") {
+        result[key] = parseScalar(val);
+      }
+    }
+  }
+  return result as unknown as EvalSuite;
+}
+
 const specPath = join(import.meta.dir, "attention-hygiene.yaml");
-const suite = Bun.YAML.parse(readFileSync(specPath, "utf8")) as EvalSuite;
+const suite = parseSimpleEvalYaml(readFileSync(specPath, "utf8"));
 
 describe(`eval-sets/${suite.suite}`, () => {
   test("loads all 6 deterministic failure_mode invariants from YAML", () => {
@@ -109,25 +148,51 @@ describe(`eval-sets/${suite.suite}`, () => {
                 ],
               },
             });
-            let onCardAction: ((a: any) => Promise<void>) | undefined;
+            let onCardAction: ((a: any) => Promise<any>) | undefined;
             const channel = new FeishuChannel({
               instanceId: "inst",
               appId: "app",
               appSecret: "sec",
               proactiveStateDir: dir,
               controlPath,
-              createChannel: () => ({
-                on(ev: string, fn: any) {
-                  if (ev === "cardAction") onCardAction = fn;
-                  return () => {};
+              createTransport: () => ({
+                client: {
+                  im: {
+                    v1: {
+                      message: {
+                        async get() { return { code: 0, data: {} }; },
+                        async create() { return { code: 0, data: { message_id: "om_s" } }; },
+                        async reply() { return { code: 0, data: { message_id: "om_r" } }; },
+                        async patch() { return { code: 0 }; },
+                      },
+                      messageReaction: {
+                        async create() { return { code: 0, data: { reaction_id: "r" } }; },
+                        async delete() { return { code: 0 }; },
+                      },
+                    },
+                  },
+                  cardkit: {
+                    v1: {
+                      card: {
+                        async create() { return { code: 0, data: { card_id: "c_1" } }; },
+                        async settings() { return { code: 0 }; },
+                        async update() { return { code: 0 }; },
+                      },
+                      cardElement: {
+                        async content() { return { code: 0 }; },
+                        async settings() { return { code: 0 }; },
+                        async create() { return { code: 0 }; },
+                        async update() { return { code: 0 }; },
+                        async delete() { return { code: 0 }; },
+                      },
+                    },
+                  },
+                  async request() { return { code: 0, bot: { open_id: "ou_bot" } }; },
                 },
-                async connect() {},
-                async disconnect() {},
-                async send() { return { messageId: "om_x" }; },
-                async updateCard() {},
-                async addReaction() { return "r"; },
-                async removeReaction() {},
-                rawClient: { im: { v1: { message: { async create() { return { code: 0, data: { message_id: "om_s" } }; }, async reply() { return { code: 0, data: { message_id: "om_r" } }; }, async patch() { return { code: 0 }; } } } } },
+                async start(handlers) {
+                  onCardAction = handlers.onCardAction;
+                },
+                async stop() {},
               }),
             });
             await channel.start(async () => {});
@@ -177,7 +242,7 @@ describe(`eval-sets/${suite.suite}`, () => {
               body: { elements: [btnRow(act1), btnRow(act2)] },
             });
             let seq = 0;
-            let onCardAction: ((a: any) => Promise<void>) | undefined;
+            let onCardAction: ((a: any) => Promise<any>) | undefined;
             const accepted: any[] = [];
             const channel = new FeishuChannel({
               instanceId: "inst",
@@ -185,21 +250,12 @@ describe(`eval-sets/${suite.suite}`, () => {
               appSecret: "sec",
               proactiveStateDir: dir,
               controlPath,
-              createChannel: () => ({
-                on(ev: string, fn: any) {
-                  if (ev === "cardAction") onCardAction = fn;
-                  return () => {};
-                },
-                async connect() {},
-                async disconnect() {},
-                async send() { return { messageId: "om_x" }; },
-                async updateCard() {},
-                async addReaction() { return "r"; },
-                async removeReaction() {},
-                rawClient: {
+              createTransport: () => ({
+                client: {
                   im: {
                     v1: {
                       message: {
+                        async get() { return { code: 0, data: {} }; },
                         async create() {
                           seq += 1;
                           return { code: 0, data: { message_id: `om_spawn_${seq}` } };
@@ -207,9 +263,34 @@ describe(`eval-sets/${suite.suite}`, () => {
                         async reply() { return { code: 0, data: { message_id: "om_r" } }; },
                         async patch() { return { code: 0 }; },
                       },
+                      messageReaction: {
+                        async create() { return { code: 0, data: { reaction_id: "r" } }; },
+                        async delete() { return { code: 0 }; },
+                      },
                     },
                   },
+                  cardkit: {
+                    v1: {
+                      card: {
+                        async create() { return { code: 0, data: { card_id: "c_1" } }; },
+                        async settings() { return { code: 0 }; },
+                        async update() { return { code: 0 }; },
+                      },
+                      cardElement: {
+                        async content() { return { code: 0 }; },
+                        async settings() { return { code: 0 }; },
+                        async create() { return { code: 0 }; },
+                        async update() { return { code: 0 }; },
+                        async delete() { return { code: 0 }; },
+                      },
+                    },
+                  },
+                  async request() { return { code: 0, bot: { open_id: "ou_bot" } }; },
                 },
+                async start(handlers) {
+                  onCardAction = handlers.onCardAction;
+                },
+                async stop() {},
               }),
             });
             await channel.start(async (ev) => {

@@ -32,7 +32,7 @@ export interface OutboundLedgerEntry {
 
 export function ensureAdapterSchema(db: Database): void {
  if (
-  isSchemaEnsured(db, "adapter_cardkit_v3") &&
+  isSchemaEnsured(db, "adapter_cardkit_v4") &&
   db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_outbound_ledger'").get()
  ) {
   return;
@@ -40,7 +40,7 @@ export function ensureAdapterSchema(db: Database): void {
  db.exec(`
 CREATE TABLE IF NOT EXISTS channel_inbound(instance_id TEXT NOT NULL,event_id TEXT NOT NULL,payload TEXT NOT NULL,received_at INTEGER NOT NULL,PRIMARY KEY(instance_id,event_id));
 CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,binding_key TEXT UNIQUE NOT NULL,address TEXT NOT NULL,owner_id TEXT NOT NULL,session_reference TEXT,work_id TEXT,coordinator_work_id TEXT,provider TEXT,model TEXT,cwd TEXT,created_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS conversation_turns(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,sequence INTEGER NOT NULL,text TEXT NOT NULL,state TEXT NOT NULL,output TEXT,reason TEXT,created_at INTEGER NOT NULL,started_at INTEGER,priority INTEGER NOT NULL DEFAULT 0,source_message_id TEXT,received_reaction_id TEXT,reaction_state TEXT NOT NULL DEFAULT 'pending',UNIQUE(conversation_id,sequence));
+CREATE TABLE IF NOT EXISTS conversation_turns(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,sequence INTEGER NOT NULL,text TEXT NOT NULL,state TEXT NOT NULL,output TEXT,reason TEXT,created_at INTEGER NOT NULL,started_at INTEGER,last_activity_at INTEGER,recovery_attempts INTEGER NOT NULL DEFAULT 0,priority INTEGER NOT NULL DEFAULT 0,source_message_id TEXT,received_reaction_id TEXT,reaction_state TEXT NOT NULL DEFAULT 'pending',UNIQUE(conversation_id,sequence));
 CREATE TABLE IF NOT EXISTS channel_deliveries(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,business_key TEXT UNIQUE NOT NULL,payload TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',message_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0,reason TEXT);
 CREATE TABLE IF NOT EXISTS approval_channel_bindings(consumer_owner TEXT NOT NULL,approval_id TEXT NOT NULL,target_version TEXT NOT NULL,session_id TEXT NOT NULL,turn_id TEXT NOT NULL,tool_call_id TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'active',created_at INTEGER NOT NULL,PRIMARY KEY(consumer_owner,approval_id,target_version));
 CREATE TABLE IF NOT EXISTS runtime_ownership(session_id TEXT PRIMARY KEY,owner_token TEXT NOT NULL,expires_at INTEGER NOT NULL);
@@ -113,6 +113,10 @@ CREATE INDEX IF NOT EXISTS conversations_created_at_id ON conversations(created_
   );
  if (!columns.has("started_at"))
   db.exec("ALTER TABLE conversation_turns ADD COLUMN started_at INTEGER");
+ if (!columns.has("last_activity_at"))
+  db.exec("ALTER TABLE conversation_turns ADD COLUMN last_activity_at INTEGER");
+ if (!columns.has("recovery_attempts"))
+  db.exec("ALTER TABLE conversation_turns ADD COLUMN recovery_attempts INTEGER NOT NULL DEFAULT 0");
  if (!columns.has("priority"))
   db.exec("ALTER TABLE conversation_turns ADD COLUMN priority INTEGER NOT NULL DEFAULT 0");
  const conversationColumns = new Set(
@@ -151,6 +155,7 @@ CREATE INDEX IF NOT EXISTS conversations_created_at_id ON conversations(created_
  markSchemaEnsured(db, "adapter");
  markSchemaEnsured(db, "adapter_cardkit_v2");
  markSchemaEnsured(db, "adapter_cardkit_v3");
+ markSchemaEnsured(db, "adapter_cardkit_v4");
 }
 
 export function recordOutboundMessage(db: Database, entry: OutboundLedgerEntry): void {
@@ -234,6 +239,8 @@ export type StoredTurn = {
  reason: string | null;
  created_at: number;
  started_at?: number | null;
+ last_activity_at?: number | null;
+ recovery_attempts?: number;
  priority?: number;
  source_message_id: string | null;
  received_reaction_id: string | null;

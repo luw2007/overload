@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { inspectPluginHealth, loadPlugins } from "../plugins/registry";
+import { hasFeishuApiCredentials } from "./feishu-open-api";
 import { isRecord, type ProactiveConfig } from "./types";
 
 export type CapabilityKind = "cli" | "runtime" | "skill" | "mcp" | "environment" | "source" | "plugin";

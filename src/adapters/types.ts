@@ -8,7 +8,7 @@ export type ChannelOutbound=ChannelMessage;
 export type ProgressMessage={deliveryUuid:string;address:ChannelAddress;title:string;text:string;state?:string;outputText?:string;terminal?:boolean;cardId?:string;cardSequence?:number;allocateSequence?:()=>number;streamOnly?:boolean;titleChanged?:boolean;reviewUrl?:string};
 export type DeliveryReceipt={state:'sent';messageId:string;cardId?:string;cardSequence?:number}|{state:'retryable'|'failed'|'unknown';reason:string;retryAfterMs?:number};
 export interface ChannelAdapter{readonly kind:string;readonly instanceId:string;readonly capabilities:{update:boolean;actions:boolean;streamingProgress?:boolean};start(accept:(event:ChannelEvent)=>Promise<void>):Promise<void>;stop():Promise<void>;send(message:ChannelMessage):Promise<DeliveryReceipt>;addReaction?(messageId:string,emojiType:string):Promise<string>;removeReaction?(messageId:string,reactionId:string):Promise<void>;createProgress?(message:ProgressMessage):Promise<DeliveryReceipt>;updateProgress?(messageId:string,message:ProgressMessage):Promise<DeliveryReceipt>}
-export type SessionReference={runtimeKind:string;sessionId:string;ownerId:string;cwd:string;sessionFile?:string};
+export type SessionReference={runtimeKind:string;sessionId:string;ownerId:string;cwd:string;sessionFile?:string;pgid?:number;pid?:number};
 export type CoordinatorBinding={endpoint:string;token:string;workId:string};
 export type RuntimePolicy={configPath?:string;requiredApprovalGate?:boolean;approvalRoot?:string;permissionSecret?:string};
 export type StartRequest=RuntimePolicy & {sessionId:string;ownerId:string;cwd:string;provider?:string;model?:string;coordinator?:CoordinatorBinding;readOnly?:boolean};

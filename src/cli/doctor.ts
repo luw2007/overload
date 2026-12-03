@@ -5,7 +5,8 @@
 import { Client } from "@larksuiteoapi/node-sdk";
 import { Database } from "bun:sqlite";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { loadFeishuConfig, resolveFeishuConfigPath } from "../adapters/feishu-config";
 import { probeFeishuCardKitPermission, type FeishuRawClient } from "../adapters/feishu-helpers";
 import { resolveControlDbPath, resolveOverloadStateDir } from "../shared/sqlite";
 import { STALL_PROFILE_MS } from "../shared/types";
@@ -55,12 +56,10 @@ export function defaultDoctorDeps(): DoctorDeps {
     },
     now: () => Date.now(),
     probeFeishuCardKit: async () => {
-      const appFile = process.env.FEISHU_APP_FILE ?? join(overloadRoot, "feishu-app.json");
       try {
-        const raw = await Bun.file(appFile).text();
-        const parsed = JSON.parse(raw) as { app_id?: string; app_secret?: string };
-        if (!parsed.app_id || !parsed.app_secret) return null;
-        const client = new Client({ appId: parsed.app_id, appSecret: parsed.app_secret }) as unknown as FeishuRawClient;
+        const cfg = loadFeishuConfig({ stateDir: overloadRoot });
+        if (!cfg?.appId || !cfg?.appSecret) return null;
+        const client = new Client({ appId: cfg.appId, appSecret: cfg.appSecret }) as unknown as FeishuRawClient;
         const probe = await Promise.race([
           probeFeishuCardKitPermission(client),
           new Promise<{ ok: boolean; reason?: string }>((resolve) =>
@@ -128,11 +127,15 @@ async function checkKeepAlive(deps: DoctorDeps, label: string): Promise<CheckRes
 
 /** Checks app.overload.feishu LaunchAgent status and Feishu app config presence. */
 async function checkFeishuDaemon(deps: DoctorDeps): Promise<CheckResult[]> {
-  const appFile = process.env.FEISHU_APP_FILE ?? join(deps.overloadRoot, "feishu-app.json");
-  const [feishuJob, appFileInfo] = await Promise.all([
+  const unifiedConfigFile = resolveFeishuConfigPath({ stateDir: deps.overloadRoot });
+  const legacyAppFile = process.env.FEISHU_APP_FILE ?? join(deps.overloadRoot, "feishu-app.json");
+  const [feishuJob, unifiedConfigInfo, legacyAppFileInfo] = await Promise.all([
     launchctlPrint(deps, "feishu"),
-    deps.stat(appFile),
+    deps.stat(unifiedConfigFile),
+    unifiedConfigFile === legacyAppFile ? Promise.resolve(null) : deps.stat(legacyAppFile),
   ]);
+  const activeConfigPath = unifiedConfigInfo ? unifiedConfigFile : legacyAppFileInfo ? legacyAppFile : null;
+  const activeConfigInfo = unifiedConfigInfo ?? legacyAppFileInfo;
   const out: CheckResult[] = [];
   if (feishuJob.ok) {
     out.push(
@@ -140,11 +143,11 @@ async function checkFeishuDaemon(deps: DoctorDeps): Promise<CheckResult[]> {
         ? { status: "OK", label: "launchd:feishu", detail: "running" }
         : { status: "FAIL", label: "launchd:feishu", detail: `state=${feishuJob.state ?? "unknown"}` },
     );
-  } else if (appFileInfo) {
+  } else if (activeConfigInfo && activeConfigPath) {
     out.push({
       status: "FAIL",
       label: "launchd:feishu",
-      detail: `${feishuJob.error ?? "not loaded"} (feishu-app.json configured; run scripts/install-launchd.sh)`,
+      detail: `${feishuJob.error ?? "not loaded"} (${basename(activeConfigPath)} configured; run scripts/install-launchd.sh)`,
     });
   } else {
     out.push({
@@ -153,12 +156,12 @@ async function checkFeishuDaemon(deps: DoctorDeps): Promise<CheckResult[]> {
       detail: `${feishuJob.error ?? "not loaded"} (Feishu daemon not configured)`,
     });
   }
-  if (appFileInfo) {
-    const mode = appFileInfo.mode & 0o777;
+  if (activeConfigInfo && activeConfigPath) {
+    const mode = activeConfigInfo.mode & 0o777;
     out.push(
       mode === 0o600
-        ? { status: "OK", label: "feishu:config", detail: `${appFile} (0600)` }
-        : { status: "WARN", label: "feishu:config", detail: `${appFile} mode ${mode.toString(8)} (expected 0600)` },
+        ? { status: "OK", label: "feishu:config", detail: `${activeConfigPath} (0600)` }
+        : { status: "WARN", label: "feishu:config", detail: `${activeConfigPath} mode ${mode.toString(8)} (expected 0600)` },
     );
   }
   return out;

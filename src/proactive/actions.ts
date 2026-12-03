@@ -180,8 +180,14 @@ async function larkMessage(
       content: data.content,
       uuid: key,
     });
-    if (!sent.ok || !sent.data?.message_id) {
+    if (!sent.ok) {
+      if (sent.uncertain) {
+        return uncertain(`Feishu message dispatch outcome is uncertain: ${sent.error ?? "network timeout"}`);
+      }
       return failed(sent.error ?? "Feishu bot message dispatch failed");
+    }
+    if (!sent.data?.message_id) {
+      return uncertain("Feishu accepted message request but returned no message_id; outcome uncertain.");
     }
     const messageId = sent.data.message_id;
     recordOutboundMessage(store.database, {
@@ -220,7 +226,12 @@ async function larkTask(
       description: data.description,
       identity: data.identity as "bot" | "user",
     });
-    if (!sent.ok) return failed(sent.error ?? "Feishu task creation failed");
+    if (!sent.ok) {
+      if (sent.uncertain) {
+        return uncertain(`Feishu task dispatch outcome is uncertain: ${sent.error ?? "network timeout"}`);
+      }
+      return failed(sent.error ?? "Feishu task creation failed");
+    }
     const guid = sent.data?.task?.guid ?? sent.data?.guid;
     if (typeof guid !== "string" || !guid) {
       return uncertain("Feishu accepted task request but returned an unrecognizable receipt.");

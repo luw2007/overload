@@ -16,6 +16,7 @@ import {
   FORBIDDEN_COORDINATOR_TOOLS,
   buildCoordinatorToolProfile,
 } from "../personal-agent/coordinator-profile";
+import { resolveCurrentProcessGroupId } from "../personal-agent/session-recovery";
 import type { CommandReceipt, RuntimeEvent, SessionReference } from "./types";
 
 export {
@@ -119,8 +120,11 @@ type ClientState = { socket: Socket; framer: JsonlFramer; hello: boolean };
 type PendingCommand = { socket: Socket; commandId: string; turnId?: string; type: string };
 type JournalRow = { seq: number; event: RuntimeEvent };
 
-const makeReference = (config: PiBrokerConfig, sessionFile?: string): SessionReference => ({
-  runtimeKind: "pi", sessionId: config.sessionId, ownerId: config.ownerId, cwd: config.cwd, ...(sessionFile ? { sessionFile } : {}),
+const makeReference = (config: PiBrokerConfig, sessionFile?: string, pgid?: number | null, pid?: number | null): SessionReference => ({
+  runtimeKind: "pi", sessionId: config.sessionId, ownerId: config.ownerId, cwd: config.cwd,
+  ...(sessionFile ? { sessionFile } : {}),
+  ...(typeof pgid === "number" && Number.isInteger(pgid) && pgid > 1 ? { pgid } : {}),
+  ...(typeof pid === "number" && Number.isInteger(pid) && pid > 1 ? { pid } : {}),
 });
 
 export function buildPiBrokerInvocation(config: PiBrokerConfig): string[] {
@@ -453,7 +457,9 @@ class PiBroker {
 
   private sendHello(client: ClientState, ok: boolean): void {
     if (!ok || !this.sessionFile) { sendSocket(client.socket, { type: "hello", ok: false, reason: "session_file_unavailable" }); return; }
-    sendSocket(client.socket, { type: "hello", ok: true, reference: makeReference(this.config, this.sessionFile), seq: this.eventSeq.value, ...(this.activeTurn ? { activeTurnId: this.activeTurn.turnId } : {}) });
+    const pgid = resolveCurrentProcessGroupId() ?? process.pid;
+    const pid = this.childIdentity?.pid ?? process.pid;
+    sendSocket(client.socket, { type: "hello", ok: true, reference: makeReference(this.config, this.sessionFile, pgid, pid), seq: this.eventSeq.value, ...(this.activeTurn ? { activeTurnId: this.activeTurn.turnId } : {}) });
   }
 
   private flushHello(ok: boolean): void {
@@ -517,7 +523,7 @@ export class PiBrokerClient {
       const r = record.reference;
       const runtimeKind = stringValue(r.runtimeKind), sessionId = stringValue(r.sessionId), ownerId = stringValue(r.ownerId), cwd = stringValue(r.cwd);
       if (!runtimeKind || !sessionId || !ownerId || !cwd) { reject(new Error("runtime_reference_invalid")); this.socket.destroy(); return; }
-      this.referenceValue = { runtimeKind, sessionId, ownerId, cwd, ...(stringValue(r.sessionFile) ? { sessionFile: stringValue(r.sessionFile) } : {}) };
+      this.referenceValue = { runtimeKind, sessionId, ownerId, cwd, ...(stringValue(r.sessionFile) ? { sessionFile: stringValue(r.sessionFile) } : {}), ...(numberValue(r.pgid) ? { pgid: numberValue(r.pgid) } : {}), ...(numberValue(r.pid) ? { pid: numberValue(r.pid) } : {}) };
       resolve(this); return;
     }
     if (type === "event") {

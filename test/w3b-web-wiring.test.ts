@@ -297,7 +297,7 @@ describe("P0-3: /takeover/:handle WebSocket upgrade operator authentication", ()
     // 2) Valid operator cookie -> allowed
     const byCookie = authorizeTakeoverUpgradeRequest(
       new Request(`${ORIGIN}/takeover/deadbeef/websockify?resize=scale`, {
-        headers: { upgrade: "websocket", cookie: `${WEB_OPERATOR_COOKIE}=${OPERATOR_TOKEN}` },
+        headers: { upgrade: "websocket", origin: ORIGIN, cookie: `${WEB_OPERATOR_COOKIE}=${OPERATOR_TOKEN}` },
       }),
       db,
       authOptions,
@@ -311,7 +311,7 @@ describe("P0-3: /takeover/:handle WebSocket upgrade operator authentication", ()
 
     // 3) Single-use exchange ticket -> allowed once with ticket stripped, replay -> 401
     const issued = issueExchangeTicket(db, {
-      targetPath: "/governance",
+      targetPath: "/takeover/deadbeef",
       focusRef: "takeover:deadbeef",
       nowMs: now,
       hmacSecret: HMAC_SECRET,

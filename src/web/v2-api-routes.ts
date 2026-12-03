@@ -6,7 +6,7 @@ import {
   type RecallExternalMessageResult,
   type RecallMessageTransport,
 } from "../adapters/message-recaller";
-import { actOnAttention, getAttention, resolveAttention } from "../control/store";
+import { actOnAttention, getAttention } from "../control/store";
 import { writeHumanAnswer } from "../decision-bot/mailbox";
 import type { ConsumerOwner } from "../decision-bot/schema";
 import {
@@ -57,11 +57,26 @@ export interface V2EventBus extends V2EventStreamSource {
   subscriberCount(): number;
 }
 
+export interface FocusCardPatchEvent {
+  readonly itemId: string;
+  readonly revision: number;
+  readonly decision: "approve" | "deny" | "defer";
+  readonly state: "resolved" | "deferred";
+  readonly actor: string;
+  readonly conversationId?: string;
+  readonly messageId?: string | null;
+  readonly cardId?: string | null;
+  readonly cardSequence?: number;
+}
+
+export type OnFocusCardPatch = (event: FocusCardPatchEvent) => void | Promise<void>;
+
 export interface V2ApiRouteContext {
   readonly db: Database;
   readonly auth: OperatorAuthOptions;
   readonly stateDir?: string;
   readonly takeoverPool?: TakeoverProxyPool;
+  readonly onFocusCardPatch?: OnFocusCardPatch;
   readonly recallTransport?: RecallMessageTransport;
   readonly recallOwnerId?: string;
   readonly recallAuthorizedActors?: readonly string[];
@@ -152,6 +167,91 @@ function mapMemoryWriteResponse(
   }
 }
 
+function ensureFocusUpcomingDecisionsTable(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS focus_upcoming_decisions(
+      item_id TEXT PRIMARY KEY,
+      upcoming_key TEXT NOT NULL,
+      decision TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      decision_source TEXT NOT NULL DEFAULT 'web',
+      defer_until INTEGER,
+      decided_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+}
+
+function publishFocusEvent(ctx: V2ApiRouteContext, payload: Record<string, unknown>): void {
+  const bus = ctx.eventSource as V2EventBus | undefined;
+  if (bus && typeof bus.publish === "function") {
+    bus.publish({ category: "focus", event: "focus_decided", payload });
+  }
+}
+
+async function patchFeishuCardBinding(
+  ctx: V2ApiRouteContext,
+  event: {
+    readonly itemId: string;
+    readonly revision: number;
+    readonly decision: "approve" | "deny" | "defer";
+    readonly state: "resolved" | "deferred";
+    readonly actor: string;
+  },
+): Promise<{ bindingUpdated: boolean; cardPatched: boolean }> {
+  let binding: {
+    conversation_id: string;
+    message_id: string | null;
+    card_id: string | null;
+    card_sequence: number;
+  } | null = null;
+  let bindingUpdated = false;
+
+  if (tableExists(ctx.db, "channel_card_bindings")) {
+    try {
+      binding = ctx.db.query<
+        { conversation_id: string; message_id: string | null; card_id: string | null; card_sequence: number },
+        [string]
+      >(
+        "SELECT conversation_id, message_id, card_id, card_sequence FROM channel_card_bindings WHERE item_id=?",
+      ).get(event.itemId);
+      if (binding) {
+        const lastState =
+          event.decision === "defer" ? "Deferred" : event.decision === "approve" ? "Approved" : "Denied";
+        const nextSeq = Number(binding.card_sequence ?? 0) + 1;
+        ctx.db.query(
+          "UPDATE channel_card_bindings SET last_revision=?, last_state=?, card_sequence=? WHERE item_id=?",
+        ).run(event.revision, lastState, nextSeq, event.itemId);
+        binding = { ...binding, card_sequence: nextSeq };
+        bindingUpdated = true;
+      }
+    } catch {}
+  }
+
+  let cardPatched = false;
+  if (ctx.onFocusCardPatch) {
+    try {
+      await ctx.onFocusCardPatch({
+        itemId: event.itemId,
+        revision: event.revision,
+        decision: event.decision,
+        state: event.state,
+        actor: event.actor,
+        ...(binding
+          ? {
+              conversationId: binding.conversation_id,
+              messageId: binding.message_id,
+              cardId: binding.card_id,
+              cardSequence: binding.card_sequence,
+            }
+          : {}),
+      });
+      cardPatched = true;
+    } catch {}
+  }
+  return { bindingUpdated, cardPatched: cardPatched || bindingUpdated };
+}
+
 async function handleFocusDecision(req: Request, ctx: V2ApiRouteContext): Promise<Response> {
   const auth = requireOperatorMutationAuth(req, ctx.auth);
   if (!auth.ok) return auth.response;
@@ -164,52 +264,213 @@ async function handleFocusDecision(req: Request, ctx: V2ApiRouteContext): Promis
     return jsonRes({ ok: false, error: "invalid_focus_decision" }, 400);
   }
 
+  const normalized: "approve" | "deny" | "defer" =
+    decision === "approved" || decision === "approve"
+      ? "approve"
+      : decision === "denied" || decision === "deny"
+        ? "deny"
+        : "defer";
+  const now = Date.now();
+  const deferUntil =
+    typeof body.deferUntil === "number" && Number.isSafeInteger(body.deferUntil) && body.deferUntil > now
+      ? body.deferUntil
+      : now + 3_600_000;
+
+  // Branch 1: upcoming:* — persist decision durably in SQLite
   if (itemId.startsWith("upcoming:")) {
-    return jsonRes({ ok: true, itemId, decision });
+    const upcomingKey = itemId.slice("upcoming:".length).trim();
+    if (!upcomingKey) return jsonRes({ ok: false, error: "invalid_focus_decision" }, 400);
+    ensureFocusUpcomingDecisionsTable(ctx.db);
+    const persistedDecision = normalized === "defer" ? "deferred" : normalized;
+    ctx.db.query(
+      `INSERT INTO focus_upcoming_decisions(item_id, upcoming_key, decision, actor, decision_source, defer_until, decided_at, updated_at)
+       VALUES (?, ?, ?, ?, 'web', ?, ?, ?)
+       ON CONFLICT(item_id) DO UPDATE SET
+         decision = excluded.decision,
+         actor = excluded.actor,
+         decision_source = 'web',
+         defer_until = excluded.defer_until,
+         updated_at = excluded.updated_at`,
+    ).run(itemId, upcomingKey, persistedDecision, auth.session.actor, normalized === "defer" ? deferUntil : null, now, now);
+
+    if (tableExists(ctx.db, "proactive_events")) {
+      try {
+        ctx.db.query(
+          "INSERT INTO proactive_events(id, kind, message, entity_id, data, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ).run(
+          `evt-focus-${now}-${Math.random().toString(36).slice(2, 8)}`,
+          "focus.upcoming_decision",
+          `Upcoming item ${upcomingKey} marked ${persistedDecision} via web`,
+          itemId,
+          JSON.stringify({ itemId, upcomingKey, decision: persistedDecision, actor: auth.session.actor, decision_source: "web" }),
+          ctx.nowIso?.() ?? new Date(now).toISOString(),
+        );
+      } catch {}
+    }
+    publishFocusEvent(ctx, { itemId, decision: persistedDecision, decisionSource: "web" });
+    return jsonRes({
+      ok: true,
+      itemId,
+      decision: persistedDecision,
+      persisted: true,
+      decidedAt: now,
+      decisionSource: "web",
+    });
   }
 
+  // Branch 2: task:<id> — update proactive_tasks directly instead of 404 on control_attention
+  if (itemId.startsWith("task:")) {
+    const taskId = itemId.slice("task:".length).trim();
+    if (!taskId || !tableExists(ctx.db, "proactive_tasks")) {
+      return jsonRes({ ok: false, error: "not_found" }, 404);
+    }
+    const taskRow = ctx.db.query<{ id: string; status: string }, [string]>(
+      "SELECT id, status FROM proactive_tasks WHERE id=?",
+    ).get(taskId);
+    if (!taskRow) return jsonRes({ ok: false, error: "not_found" }, 404);
+
+    const nextStatus = normalized === "approve" ? "ready" : normalized === "deny" ? "cancelled" : "retry_wait";
+    const nextRunAt = normalized === "defer" ? new Date(deferUntil).toISOString() : null;
+    const nextError = normalized === "deny" ? "denied via web focus" : null;
+    const updatedAtIso = ctx.nowIso?.() ?? new Date(now).toISOString();
+
+    ctx.db.query(
+      "UPDATE proactive_tasks SET status=?, next_run_at=?, error=?, updated_at=? WHERE id=?",
+    ).run(nextStatus, nextRunAt, nextError, updatedAtIso, taskId);
+
+    if (tableExists(ctx.db, "proactive_events")) {
+      try {
+        ctx.db.query(
+          "INSERT INTO proactive_events(id, kind, message, entity_id, data, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ).run(
+          `evt-task-${now}-${Math.random().toString(36).slice(2, 8)}`,
+          "focus.task_decision",
+          `Task ${taskId} ${normalized} via web focus`,
+          taskId,
+          JSON.stringify({ taskId, decision: normalized, status: nextStatus, actor: auth.session.actor, decision_source: "web" }),
+          updatedAtIso,
+        );
+      } catch {}
+    }
+    publishFocusEvent(ctx, { itemId, taskId, decision: normalized === "defer" ? "deferred" : normalized, status: nextStatus, decisionSource: "web" });
+    return jsonRes({
+      ok: true,
+      itemId,
+      taskId,
+      decision: normalized === "defer" ? "deferred" : normalized,
+      status: nextStatus,
+      decisionSource: "web",
+    });
+  }
+
+  // Branch 3: control_attention item (approval gate or generic attention)
   try {
     const item = getAttention(ctx.db, itemId);
     if (!item) return jsonRes({ ok: false, error: "not_found" }, 404);
-    const normalized =
-      decision === "approved" || decision === "approve"
-        ? "approve"
-        : decision === "denied" || decision === "deny"
-          ? "deny"
-          : "defer";
+    if (
+      typeof body.expectedRevision === "number"
+      && Number.isSafeInteger(body.expectedRevision)
+      && body.expectedRevision !== item.revision
+    ) {
+      return jsonRes({ ok: false, error: "stale_attention", currentRevision: item.revision }, 409);
+    }
 
     if (normalized === "defer") {
-      const now = Date.now();
-      actOnAttention(ctx.db, itemId, item.revision, "defer", { defer_until: now + 3_600_000 }, auth.session.actor, now);
-      return jsonRes({ ok: true, itemId, decision: "deferred" });
+      const deferred = actOnAttention(ctx.db, itemId, item.revision, "defer", { defer_until: deferUntil }, auth.session.actor, now);
+      const nextEvidence = {
+        ...(deferred.evidence ?? {}),
+        decision_source: "web",
+        decision_channel: "web",
+        deferred_at: now,
+        defer_until: deferUntil,
+        decision_actor: auth.session.actor,
+      };
+      ctx.db.query("UPDATE control_attention SET evidence=? WHERE item_id=? AND revision=?").run(
+        JSON.stringify(nextEvidence),
+        itemId,
+        deferred.revision,
+      );
+      const { cardPatched } = await patchFeishuCardBinding(ctx, {
+        itemId,
+        revision: deferred.revision,
+        decision: "defer",
+        state: "deferred",
+        actor: auth.session.actor,
+      });
+      publishFocusEvent(ctx, { itemId, decision: "deferred", revision: deferred.revision, decisionSource: "web" });
+      return jsonRes({
+        ok: true,
+        itemId,
+        decision: "deferred",
+        state: "deferred",
+        revision: deferred.revision,
+        deferUntil,
+        decisionSource: "web",
+        cardPatched,
+      });
     }
 
     if (item.approval_id && item.consumer_owner) {
       const targetVersion = typeof item.evidence?.target_version === "string" ? item.evidence.target_version : undefined;
+      const webActor = auth.session.actor.startsWith("web:") ? auth.session.actor : `web:${auth.session.actor}`;
       const ans = writeHumanAnswer(
         ctx.db,
         item.consumer_owner,
         item.approval_id,
         normalized,
-        auth.session.actor,
-        Date.now(),
+        webActor,
+        now,
         targetVersion,
       );
       if (!ans.ok) return jsonRes({ ok: false, error: ans.reason }, 409);
-      return jsonRes({ ok: true, itemId, decision: normalized });
     }
 
-    resolveAttention(
-      ctx.db,
+    const nextRevision = item.revision + 1;
+    const nextEvidence = {
+      ...(item.evidence ?? {}),
+      selected_option: normalized,
+      decision_source: "web",
+      decision_channel: "web",
+      decision_actor: auth.session.actor,
+      decided_at: now,
+      decision_reason: typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "workbench focus triage",
+    };
+    const upd = ctx.db.query(
+      "UPDATE control_attention SET state='resolved', effect_state='succeeded', revision=?, defer_until=NULL, evidence=?, updated_at=? WHERE item_id=? AND revision=?",
+    ).run(nextRevision, JSON.stringify(nextEvidence), now, itemId, item.revision);
+    if (upd.changes !== 1) {
+      return jsonRes({ ok: false, error: "stale_attention" }, 409);
+    }
+    if (tableExists(ctx.db, "control_attention_events")) {
+      try {
+        ctx.db.query(
+          "INSERT INTO control_attention_events(item_id, revision, kind, detail, created_at) VALUES (?, ?, 'resolved', ?, ?)",
+        ).run(
+          itemId,
+          nextRevision,
+          JSON.stringify({ selected_option: normalized, actor: auth.session.actor, decision_source: "web" }),
+          now,
+        );
+      } catch {}
+    }
+
+    const { cardPatched } = await patchFeishuCardBinding(ctx, {
       itemId,
-      {
-        selected_option: normalized,
-        reason: "workbench focus triage",
-        attention_revision: item.revision,
-      },
-      auth.session.actor,
-    );
-    return jsonRes({ ok: true, itemId, decision: normalized });
+      revision: nextRevision,
+      decision: normalized,
+      state: "resolved",
+      actor: auth.session.actor,
+    });
+    publishFocusEvent(ctx, { itemId, decision: normalized, state: "resolved", revision: nextRevision, decisionSource: "web" });
+    return jsonRes({
+      ok: true,
+      itemId,
+      decision: normalized,
+      state: "resolved",
+      revision: nextRevision,
+      decisionSource: "web",
+      cardPatched,
+    });
   } catch (err) {
     return jsonRes({ ok: false, error: err instanceof Error ? err.message : "focus_decision_failed" }, 409);
   }
@@ -379,20 +640,25 @@ function handleFocusList(req: Request, ctx: V2ApiRouteContext): Response {
   const session = verifyOperatorSession(req, ctx.auth);
   if (!session.ok) return jsonRes({ ok: false, error: "unauthorized", reason: session.reason }, 401);
 
+  const now = Date.now();
   const items: Array<Record<string, unknown>> = [];
   if (tableExists(ctx.db, "control_attention")) {
     const rows = ctx.db.query<Record<string, unknown>, []>(
-      "SELECT item_id, conclusion, trigger, impact, urgency, state, created_at, approval_id, work_id FROM control_attention WHERE state IN ('open', 'pending', 'deferred') ORDER BY created_at DESC LIMIT 50",
+      "SELECT item_id, conclusion, trigger, impact, urgency, state, defer_until, revision, created_at, approval_id, work_id FROM control_attention WHERE state = 'open' ORDER BY created_at DESC LIMIT 50",
     ).all();
     for (const row of rows) {
       const rawUrgency = String(row.urgency || "").toLowerCase();
       const category = rawUrgency === "now" || rawUrgency === "urgent" ? "now" : "gate";
+      const deferUntil = row.defer_until !== null && row.defer_until !== undefined ? Number(row.defer_until) : null;
+      const isDeferred = deferUntil !== null && Number.isFinite(deferUntil) && deferUntil > now;
       items.push({
         id: String(row.item_id),
         category,
         title: String(row.conclusion || row.item_id),
         summary: String(row.trigger || row.impact || ""),
-        status: row.state === "deferred" ? "deferred" : "pending",
+        status: isDeferred ? "deferred" : "pending",
+        revision: Number(row.revision ?? 1),
+        ...(isDeferred ? { deferUntil } : {}),
         ...(row.work_id ? { topicId: String(row.work_id) } : {}),
         ...(row.created_at ? { waitingSince: new Date(Number(row.created_at)).toISOString() } : {}),
       });
@@ -400,9 +666,11 @@ function handleFocusList(req: Request, ctx: V2ApiRouteContext): Response {
   }
   if (tableExists(ctx.db, "proactive_tasks")) {
     const rows = ctx.db.query<Record<string, unknown>, []>(
-      "SELECT id, title, description, status, updated_at FROM proactive_tasks WHERE status IN ('waiting_human', 'blocked', 'paused') ORDER BY updated_at DESC LIMIT 30",
+      "SELECT id, title, description, status, next_run_at, updated_at FROM proactive_tasks WHERE status IN ('waiting_human', 'waiting_approval', 'blocked', 'paused', 'retry_wait') ORDER BY updated_at DESC LIMIT 30",
     ).all();
     for (const row of rows) {
+      const taskStatus = String(row.status || "");
+      const isDeferred = taskStatus === "retry_wait" || taskStatus === "paused";
       items.push({
         id: `task:${String(row.id)}`,
         category: "now",
@@ -410,7 +678,7 @@ function handleFocusList(req: Request, ctx: V2ApiRouteContext): Response {
         sessionId: String(row.id),
         title: String(row.title || row.id),
         summary: String(row.description || ""),
-        status: "pending",
+        status: isDeferred ? "deferred" : "pending",
         ...(row.updated_at ? { waitingSince: String(row.updated_at) } : {}),
       });
     }
@@ -435,14 +703,18 @@ function handleTopicsList(req: Request, url: URL, ctx: V2ApiRouteContext): Respo
   const timeline: Array<Record<string, unknown>> = [];
   if (activeTopicId && tableExists(ctx.db, "proactive_events")) {
     const detail = service.getTopicDetail(activeTopicId);
-    const taskIds = [detail?.topic.currentTaskId, ...(detail?.topic.previousTaskIds ?? [])].filter(
-      (id): id is string => Boolean(id),
+    const entityIds = Array.from(
+      new Set(
+        [activeTopicId, detail?.topic.currentTaskId, ...(detail?.topic.previousTaskIds ?? [])].filter(
+          (id): id is string => Boolean(id),
+        ),
+      ),
     );
-    if (taskIds.length > 0) {
-      const placeholders = taskIds.map(() => "?").join(",");
+    if (entityIds.length > 0) {
+      const placeholders = entityIds.map(() => "?").join(",");
       const events = ctx.db.query<Record<string, unknown>, SQLQueryBindings[]>(
-        `SELECT kind, message, task_id, created_at FROM proactive_events WHERE task_id IN (${placeholders}) ORDER BY id DESC LIMIT 30`,
-      ).all(...taskIds);
+        `SELECT kind, message, entity_id, created_at FROM proactive_events WHERE entity_id IN (${placeholders}) ORDER BY created_at DESC, id DESC LIMIT 30`,
+      ).all(...entityIds);
       for (const ev of events) {
         timeline.push({
           kind: String(ev.kind || "progress"),
@@ -667,7 +939,7 @@ function handleGovernanceState(req: Request, ctx: V2ApiRouteContext): Response {
   let pendingGateCount = 0;
   if (tableExists(ctx.db, "control_attention")) {
     const row = ctx.db.query<{ n: number }, []>(
-      "SELECT COUNT(*) AS n FROM control_attention WHERE state IN ('open', 'pending')",
+      "SELECT COUNT(*) AS n FROM control_attention WHERE state = 'open'",
     ).get();
     pendingGateCount = row?.n ?? 0;
   }

@@ -17,7 +17,6 @@ import { defaultRunnerExecutor, taskOrigin, artifactsDir } from "./runner";
 import { events } from "../control/store";
 import { runCli } from "./cli";
 import { SpoolWriter } from "./spool";
-import { getTarget } from "../decision-bot/mailbox";
 import { createWork, ensureControlSchema } from "../control/store";
 
 function setup() {

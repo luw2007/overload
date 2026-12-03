@@ -40,12 +40,24 @@ export function bootWorkbench({
     sseStatus: "connecting",
   });
   let focusState = createFocusState([]);
+  let focusMutationSeq = 0;
+  let focusStateVersion = 0;
   const inFlightFocusIds = new Set();
   const paneData = {
     topics: [],
     timeline: [],
     evidence: null,
-    memory: { docKey: "user", revision: 1, content: "", maxBytes: 16384, bytes: 0, revisions: [] },
+    memory: {
+      resource: "profile",
+      docKey: "profile/owner",
+      revision: 1,
+      content: "",
+      maxBytes: 4096,
+      bytes: 0,
+      revisions: [],
+      resources: null,
+      documents: [],
+    },
     governance: { receipts: [], breaker: {}, takeoverSessions: [], metrics: null },
   };
 
@@ -71,7 +83,7 @@ export function bootWorkbench({
           chips: chipBus.getChips(),
         });
       case "memory":
-        return renderMemoryView({ ...paneData.memory, docKey: shellState.activeTargetId || paneData.memory.docKey || "user" });
+        return renderMemoryView({ ...paneData.memory, docKey: shellState.activeTargetId || paneData.memory.docKey || "profile/owner" });
       case "governance":
         return renderGovernanceView(paneData.governance);
       case "focus":
@@ -104,9 +116,11 @@ export function bootWorkbench({
     if (typeof fetchImpl !== "function") return;
     try {
       if (tab === "focus") {
+        const refreshSeq = ++focusMutationSeq;
         const res = await api.getFocus();
-        if (Array.isArray(res?.items)) {
-          focusState = createFocusState(res.items);
+        if (refreshSeq === focusMutationSeq && Array.isArray(res?.items)) {
+          focusState = createFocusState(res.items, { pendingIds: Array.from(inFlightFocusIds) });
+          focusStateVersion += 1;
           render();
         }
       } else if (tab === "topics") {
@@ -121,10 +135,16 @@ export function bootWorkbench({
           render();
         }
       } else if (tab === "memory") {
-        const docKey = shellState.activeTargetId || paneData.memory.docKey || "user";
-        const res = await api.getMemoryDoc({ docKey });
+        const docKey = shellState.activeTargetId || paneData.memory.docKey || "profile/owner";
+        const query = paneData.memory.resource ? { resource: paneData.memory.resource, docKey } : { docKey };
+        const res = await api.getMemoryDoc(query);
         if (res && typeof res === "object") {
-          paneData.memory = { ...paneData.memory, ...res, conflict: null };
+          paneData.memory = {
+            ...paneData.memory,
+            ...res,
+            resources: res.resources ?? paneData.memory.resources,
+            conflict: null,
+          };
           render();
         }
       } else if (tab === "governance") {
@@ -158,7 +178,9 @@ export function bootWorkbench({
     const prevFocusState = focusState;
     const idx = focusState.items.findIndex((i) => i.id === id);
     if (idx < 0) return;
+    const prevItem = focusState.items[idx];
 
+    const reqSeq = ++focusMutationSeq;
     inFlightFocusIds.add(id);
     const positioned = createFocusState(focusState.items, {
       activeIndex: idx,
@@ -168,6 +190,8 @@ export function bootWorkbench({
       errorMessage: null,
     });
     const optimistic = handleFocusKey(positioned, key);
+    focusStateVersion += 1;
+    const versionAfterOptimistic = focusStateVersion;
     focusState = Object.freeze({
       ...optimistic,
       pendingIds: Object.freeze(Array.from(inFlightFocusIds)),
@@ -183,15 +207,31 @@ export function bootWorkbench({
         pendingIds: Object.freeze(Array.from(inFlightFocusIds)),
         errorMessage: null,
       });
-      await refreshPane("focus");
+      if (reqSeq === focusMutationSeq) {
+        await refreshPane("focus");
+      } else {
+        render();
+      }
     } catch (err) {
       inFlightFocusIds.delete(id);
       const errMsg = err instanceof Error && err.message ? err.message : "拍板提交失败，已回滚";
-      focusState = Object.freeze({
-        ...prevFocusState,
-        pendingIds: Object.freeze(Array.from(inFlightFocusIds)),
-        errorMessage: `拍板提交失败 (${action}): ${errMsg}`,
-      });
+      if (focusStateVersion === versionAfterOptimistic) {
+        focusState = Object.freeze({
+          ...prevFocusState,
+          pendingIds: Object.freeze(Array.from(inFlightFocusIds)),
+          errorMessage: `拍板提交失败 (${action}): ${errMsg}`,
+        });
+      } else {
+        // Concurrent mutation or server refresh advanced focusState: surgically restore only this item
+        const nextItems = focusState.items.map((item) => (item.id === id ? prevItem : item));
+        focusState = Object.freeze({
+          ...focusState,
+          items: Object.freeze(nextItems),
+          pendingIds: Object.freeze(Array.from(inFlightFocusIds)),
+          errorMessage: `拍板提交失败 (${action}): ${errMsg}`,
+        });
+      }
+      focusStateVersion += 1;
       render();
     }
   }
@@ -255,15 +295,43 @@ export function bootWorkbench({
       const form = ev.target;
       if (form?.dataset?.form === "memory-patch") {
         ev.preventDefault();
-        const docKey = form.dataset.docKey || paneData.memory.docKey || "user";
+        const docKey = form.dataset.docKey || paneData.memory.docKey || "profile/owner";
         const expectedRevision = form.elements?.expectedRevision?.value ?? paneData.memory.revision;
         const op = form.elements?.op?.value || "append_bullet";
-        const section = form.elements?.section?.value || "";
-        const text = form.elements?.text?.value || "";
+        const heading = String(form.elements?.heading?.value ?? form.elements?.section?.value ?? "").trim();
+        const rawContent = String(
+          form.elements?.content?.value
+          ?? form.elements?.bullet?.value
+          ?? form.elements?.newBullet?.value
+          ?? form.elements?.text?.value
+          ?? "",
+        );
+        const oldBullet = String(form.elements?.oldBullet?.value ?? "").trim();
+        let operation;
+        if (op === "replace_bullet") {
+          operation = {
+            op: "replace_bullet",
+            oldBullet,
+            newBullet: String(form.elements?.newBullet?.value ?? rawContent).trim(),
+            ...(heading ? { heading } : {}),
+          };
+        } else if (op === "upsert_section") {
+          operation = {
+            op: "upsert_section",
+            heading,
+            content: rawContent,
+          };
+        } else {
+          operation = {
+            op: "append_bullet",
+            heading,
+            bullet: String(form.elements?.bullet?.value ?? rawContent).trim(),
+          };
+        }
         api.patchMemory({
           docKey,
           expectedRevision: Number.isFinite(Number(expectedRevision)) ? Number(expectedRevision) : expectedRevision,
-          operation: { op, section, text },
+          operation,
         }).then(() => refreshPane("memory")).catch((err) => {
           if (err?.status === 409 && err?.payload) {
             paneData.memory = { ...paneData.memory, conflict: err.payload };
@@ -339,9 +407,22 @@ export function bootWorkbench({
           };
           render();
         }
+      } else if (action === "select-memory-resource" && target.dataset.resource) {
+        const resName = target.dataset.resource;
+        const nextDocKey = target.dataset.docKey || (resName === "profile" ? "profile/owner" : `${resName}/default`);
+        paneData.memory = { ...paneData.memory, resource: resName, docKey: nextDocKey, conflict: null };
+        updateShell({ activeTargetId: nextDocKey });
+        render();
+        void refreshPane("memory");
+      } else if (action === "select-memory-doc" && target.dataset.docKey) {
+        const nextDocKey = target.dataset.docKey;
+        paneData.memory = { ...paneData.memory, docKey: nextDocKey, conflict: null };
+        updateShell({ activeTargetId: nextDocKey });
+        render();
+        void refreshPane("memory");
       } else if (action === "rollback-revision" && target.dataset.targetRevision) {
         api.rollbackMemory({
-          docKey: paneData.memory.docKey || "user",
+          docKey: paneData.memory.docKey || "profile/owner",
           toRevision: target.dataset.targetRevision,
           expectedRevision: paneData.memory.revision,
         }).then(() => refreshPane("memory")).catch(() => {});
@@ -367,6 +448,7 @@ export function bootWorkbench({
         return;
       }
       if (shellState.activeTab !== "focus") return;
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       const tag = ev.target?.tagName?.toLowerCase?.();
       if (tag === "input" || tag === "textarea" || ev.target?.isContentEditable) return;
       const decisionKeyMap = { a: "approve", d: "deny", r: "defer" };

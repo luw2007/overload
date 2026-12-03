@@ -28,9 +28,8 @@ import { openStore } from "../src/control/store";
 import { SpoolWriter } from "../src/orchestrator/spool";
 import { collectAndSpool, resetCollectorDedup } from "../src/orchestrator/context-collector";
 import { Orchestrator } from "../src/orchestrator/orchestrator";
-import { contextRoute } from "../src/web/context-routes";
-
-const LEDGER_SCHEMA = readFileSync(join(import.meta.dir, "..", "src", "ingest", "schema.sql"), "utf8");
+import { assembleDecisionView } from "../src/control/context-assembler";
+import { createOverloadV2WebHandler } from "../src/web/server";
 
 function sha256(s: string): string {
   return createHash("sha256").update(s).digest("hex");
@@ -166,32 +165,66 @@ describe("场景 A：collector→spool→ingest→control→HTTP 全链路", () 
     }, 3);
     cdb.close();
 
-    // 6. 调用 contextRoute（注入 actor=alice）。
+    // 6. 验证 control 层决策视图装配 + on-demand 原文拉取 + V2 Web 路由契约。
     setEnv("OVERLOAD_ORCHESTRATOR_PATH", env.orchPath);
     const base = "http://127.0.0.1:4173";
-    const routeOpts = { controlPath: env.controlPath, orchestratorPath: env.orchPath, actor: "alice" };
+    const operatorToken = "integ-operator-token-0123456789abcdef";
 
-    // 7. decision-package → trigger_evidence 含该 fact。
     return (async () => {
-      const pkgUrl = new URL(`${base}/api/context/decision-package?item_id=item-a&work_id=${encodeURIComponent(work.work_id)}`);
-      const pkgRes = await contextRoute(new Request(pkgUrl), pkgUrl, routeOpts);
-      expect(pkgRes).not.toBeNull();
-      expect(pkgRes!.status).toBe(200);
-      const pkg = await pkgRes!.json() as Record<string, any>;
-      const ev = (pkg.trigger_evidence as Array<{ reference: string; object_id: string }>)
-        .find((e) => e.reference === ref);
-      expect(ev).toBeTruthy();
-      expect(ev!.object_id).toBe(ver!.object_id);
+      const verifyDb = openControl(env.controlPath);
+      try {
+        // 7. assembleDecisionView → trigger_evidence 含该 fact。
+        const pkg = assembleDecisionView(verifyDb, {
+          db: verifyDb,
+          consumer_type: "decision_card",
+          consumer_id: "item-a",
+          package_type: "decision_view",
+          work_id: work.work_id,
+          purpose: "decision_view",
+          actor: "alice",
+        });
+        expect(pkg.ok).toBe(true);
+        if (pkg.ok && pkg.package.package_type === "decision_view") {
+          const ev = pkg.package.trigger_evidence.find((e) => e.reference === ref);
+          expect(ev).toBeTruthy();
+          expect(ev!.object_id).toBe(ver!.object_id);
+        }
 
-      // 8. fetch-full → 返回原文 payload，content_hash 匹配。
-      const ffUrl = new URL(`${base}/api/context/fetch-full?object_id=${encodeURIComponent(ver!.object_id)}&revision=${ver!.revision}&work_id=${encodeURIComponent(work.work_id)}&visibility=full`);
-      const ff = await contextRoute(new Request(ffUrl), ffUrl, routeOpts);
-      expect(ff).not.toBeNull();
-      expect(ff!.status).toBe(200);
-      const body = await ff!.json() as Record<string, any>;
-      expect(body.payload).toBe(detail);
-      expect(body.content_hash).toBe(sha256(detail));
-      expect(body.visibility).toBe("full");
+        // 8. fetchOnDemand(full) → 返回原文 payload，content_hash 匹配。
+        const ff = fetchOnDemand({
+          reference: ref,
+          visibility: "full",
+          actor: "alice",
+          work_id: work.work_id,
+          purpose: "decision_view",
+          db: verifyDb,
+        });
+        expect("blocked" in ff).toBe(false);
+        if (!("blocked" in ff)) {
+          expect(ff.payload).toBe(detail);
+          expect(ff.content_hash).toBe(sha256(detail));
+          expect(ff.visibility).toBe("full");
+        }
+
+        // 9. V2 Web handler: GET /api/v2/focus 暴露该待拍板卡，已移除的 /api/context/decision-package 返回 404。
+        const handler = createOverloadV2WebHandler({ db: verifyDb, operatorToken, actor: "alice" });
+        const focusRes = await handler(
+          new Request(`${base}/api/v2/focus`, { headers: { authorization: `Bearer ${operatorToken}` } }),
+        );
+        expect(focusRes.status).toBe(200);
+        const focusBody = await focusRes.json() as { ok: boolean; items: Array<{ id: string; title: string }> };
+        expect(focusBody.ok).toBe(true);
+        expect(focusBody.items.some((i) => i.id === "item-a" && i.title === "accept the refactor?")).toBe(true);
+
+        const removedRes = await handler(
+          new Request(`${base}/api/context/decision-package?item_id=item-a&work_id=${encodeURIComponent(work.work_id)}`, {
+            headers: { authorization: `Bearer ${operatorToken}` },
+          }),
+        );
+        expect(removedRes.status).toBe(404);
+      } finally {
+        verifyDb.close();
+      }
     })();
   });
 });

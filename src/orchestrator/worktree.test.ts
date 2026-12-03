@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { addTask, openStore, transition } from "../control/store";
@@ -187,7 +187,7 @@ describe("ensureWorktree (real git, scratch repo)", () => {
     run(["init", "-q"]);
     run(["config", "user.email", "a@a.com"]);
     run(["config", "user.name", "a"]);
-    Bun.spawnSync(["bash", "-c", "echo x > f"], { cwd: repo });
+    writeFileSync(join(repo, "f"), "x\n");
     run(["add", "f"]);
     run(["commit", "-q", "-m", "init"]);
 
@@ -199,7 +199,7 @@ describe("ensureWorktree (real git, scratch repo)", () => {
     expect(second).toEqual({ dir: join(root, "real-task"), created: false });
 
     const listed = Bun.spawnSync(["git", "-C", repo, "worktree", "list", "--porcelain"]);
-    expect(listed.stdout.toString()).toContain(`worktree ${realpathSync(join(root, "real-task"))}`);
+    expect(Buffer.from(listed.stdout).toString("utf8")).toContain(`worktree ${realpathSync(join(root, "real-task"))}`);
   });
 
   test("reuses an existing branch across two different task ids (real repo)", async () => {
@@ -211,7 +211,7 @@ describe("ensureWorktree (real git, scratch repo)", () => {
     run(["init", "-q"]);
     run(["config", "user.email", "a@a.com"]);
     run(["config", "user.name", "a"]);
-    Bun.spawnSync(["bash", "-c", "echo x > f"], { cwd: repo });
+    writeFileSync(join(repo, "f"), "x\n");
     run(["add", "f"]);
     run(["commit", "-q", "-m", "init"]);
 
@@ -232,14 +232,14 @@ describe("ensureWorktree (real git, scratch repo)", () => {
     run(["init", "-q"]);
     run(["config", "user.email", "a@a.com"]);
     run(["config", "user.name", "a"]);
-    Bun.spawnSync(["bash", "-c", "echo x > f"], { cwd: repo });
+    writeFileSync(join(repo, "f"), "x\n");
     run(["add", "f"]);
     run(["commit", "-q", "-m", "init"]);
 
     const d = mkdtempSync(join(tmpdir(), "gc-store-"));
     dirs.push(d);
     const db = openStore(join(d, "db"));
-    const head = run(["rev-parse", "HEAD"]).stdout.toString().trim();
+    const head = Buffer.from(run(["rev-parse", "HEAD"]).stdout).toString("utf8").trim();
     const cleanTask = addTask(db, "clean", repo, head);
     const dirtyTask = addTask(db, "dirty", repo, head);
     await ensureWorktree(repo, cleanTask.task_id, "clean-branch", "HEAD", root);
@@ -255,7 +255,7 @@ describe("ensureWorktree (real git, scratch repo)", () => {
     db.close();
 
     const listed = Bun.spawnSync(["git", "-C", repo, "worktree", "list", "--porcelain"]);
-    expect(listed.stdout.toString()).not.toContain(join(root, cleanTask.task_id));
-    expect(listed.stdout.toString()).toContain(join(root, dirtyTask.task_id));
+    expect(Buffer.from(listed.stdout).toString("utf8")).not.toContain(join(root, cleanTask.task_id));
+    expect(Buffer.from(listed.stdout).toString("utf8")).toContain(join(root, dirtyTask.task_id));
   });
 });

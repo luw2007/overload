@@ -6,6 +6,13 @@ import { basename, join } from "node:path";
 import { immediateTx, isSchemaEnsured, markSchemaEnsured, openSqliteDb } from "../shared/sqlite";
 import { collectInvestSignals, collectLocalInbox } from "./collect-invest";
 import { collectUrgentMentionPatterns, findInvestDomain, loadDomains, matchDomainForSignal } from "./domains";
+import {
+  fetchFeishuCalendarAgenda,
+  fetchFeishuDriveFiles,
+  fetchFeishuMailMessages,
+  fetchFeishuOpenTasks,
+  fetchFeishuRecentMessages,
+} from "./feishu-open-api";
 import { MessageFilterStore, matchesMessageFilter, type MessageContext, type MessageFilter } from "./message-filters";
 import type { ProactiveStore } from "./store";
 import { SignalTriageRuleStore } from "./triage-rules";
@@ -158,6 +165,66 @@ function clip(s: unknown, max = 220): string {
   return String(s ?? "").replace(/\s+/g, " ").trim().slice(0, max);
 }
 
+function formatFeishuTimestamp(raw: unknown): string | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return new Date(raw < 1_000_000_000_000 ? raw * 1000 : raw).toISOString();
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (/^\d+$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num) && num > 0) {
+        return new Date(num < 1_000_000_000_000 ? num * 1000 : num).toISOString();
+      }
+    }
+    return trimmed;
+  }
+  return undefined;
+}
+
+export function formatFeishuCalendarTime(raw: unknown): string {
+  if (typeof raw === "string" || typeof raw === "number") {
+    return formatFeishuTimestamp(raw) ?? "";
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.datetime === "string" && rec.datetime.trim()) {
+      return rec.datetime.trim();
+    }
+    if (typeof rec.date === "string" && rec.date.trim()) {
+      return rec.date.trim();
+    }
+    if (rec.timestamp !== undefined && rec.timestamp !== null && rec.timestamp !== "") {
+      const iso = formatFeishuTimestamp(rec.timestamp);
+      if (iso) return iso;
+    }
+    return "";
+  }
+  return "";
+}
+
+export function parseCalendarSignals(events: Record<string, unknown>[]): { summary: SourceSummary; items: SignalItem[] } {
+  const items: SignalItem[] = events.slice(0, 15).map((ev, i) => {
+    const st = formatFeishuCalendarTime(ev.start_time);
+    const et = formatFeishuCalendarTime(ev.end_time);
+    const tz =
+      ev.start_time && typeof ev.start_time === "object" && !Array.isArray(ev.start_time)
+        ? clip((ev.start_time as Record<string, unknown>).time_zone ?? (ev.start_time as Record<string, unknown>).timezone ?? "", 40)
+        : "";
+    const rsvp = clip(ev.rsvp_status ?? ev.self_rsvp_status ?? "", 30);
+    return {
+      id: `cal:${clip(ev.event_id ?? ev.id ?? i, 80)}`,
+      source: "calendar",
+      title: clip(ev.summary ?? ev.title ?? "(无标题日程)", 120),
+      summary: `${clip(st, 32)} ~ ${clip(et, 32)}${tz ? ` (${tz})` : ""}${rsvp ? ` | RSVP: ${rsvp}` : ""}`,
+      occurredAt: clip(st, 40) || undefined,
+      urgent: rsvp === "needs_action",
+    };
+  });
+  return { summary: { source: "calendar", ok: true, count: items.length }, items };
+}
+
 async function collectCalendar(now: Date): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
   const start = new Date(now.getTime() - 2 * 3600_000);
   const end = new Date(now.getTime() + 28 * 3600_000);
@@ -167,21 +234,7 @@ async function collectCalendar(now: Date): Promise<{ summary: SourceSummary; ite
   });
   if (!res.ok) return { summary: { source: "calendar", ok: false, count: 0, error: clip(res.error ?? "calendar_unavailable", 160) }, items: [] };
   const data = (res.data ?? {}) as Record<string, unknown>;
-  const events = asArray(data?.events ?? data?.items);
-  const items: SignalItem[] = events.slice(0, 15).map((ev, i) => {
-    const st = (ev.start_time as Record<string, unknown> | undefined)?.datetime ?? ev.start_time ?? "";
-    const et = (ev.end_time as Record<string, unknown> | undefined)?.datetime ?? ev.end_time ?? "";
-    const rsvp = clip(ev.rsvp_status ?? ev.self_rsvp_status ?? "", 30);
-    return {
-      id: `cal:${clip(ev.event_id ?? ev.id ?? i, 80)}`,
-      source: "calendar",
-      title: clip(ev.summary ?? ev.title ?? "(无标题日程)", 120),
-      summary: `${clip(st, 32)} ~ ${clip(et, 32)}${rsvp ? ` | RSVP: ${rsvp}` : ""}`,
-      occurredAt: clip(st, 40) || undefined,
-      urgent: rsvp === "needs_action",
-    };
-  });
-  return { summary: { source: "calendar", ok: true, count: items.length }, items };
+  return parseCalendarSignals(asArray(data?.events ?? data?.items));
 }
 
 async function collectMessages(
@@ -228,21 +281,45 @@ export function parseMessageSignals(
     const chatType = clip(m.chat_type ?? nestedChat?.chat_type ?? nestedChat?.type ?? "", 30) || undefined;
     const message: MessageContext = { chatId, chatName, chatType, text };
     const chat = clip(chatName ?? chatId ?? "", 60);
-    const sender = clip((m.sender as Record<string, unknown> | undefined)?.name ?? m.sender_name ?? m.sender_id ?? "", 40);
-    if (!text || text.includes("此会话尚未获得 Overload 执行授权") || text.includes("验证码通知") || chat.includes("虚拟账号用户群") || matchesMessageFilter(message, filters)) { filteredOut++; continue; }
-    const mentionHit = urgentMentions.some(token => token && text.toLowerCase().includes(token.toLowerCase()));
+    const senderObj = m.sender && typeof m.sender === "object" ? (m.sender as Record<string, unknown>) : undefined;
+    const sender = clip(senderObj?.name ?? m.sender_name ?? m.sender_id ?? senderObj?.id ?? "", 40);
+    const idOnlyFallback = !text && typeof m.message_id === "string" && m.message_id.trim().length > 0 && Object.keys(m).length === 1;
+    const effectiveText = idOnlyFallback ? `消息 ${m.message_id}（详情暂不可用）` : text;
+    if (!effectiveText || effectiveText.includes("此会话尚未获得 Overload 执行授权") || effectiveText.includes("验证码通知") || chat.includes("虚拟账号用户群") || matchesMessageFilter(idOnlyFallback ? { ...message, text: effectiveText } : message, filters)) { filteredOut++; continue; }
+    const mentionHit = urgentMentions.some(token => token && effectiveText.toLowerCase().includes(token.toLowerCase()));
     items.push({
       id: `msg:${clip(m.message_id ?? m.id ?? items.length, 80)}`,
       source: "messages",
-      message,
+      message: idOnlyFallback ? { ...message, text: effectiveText } : message,
       title: `${chat || "飞书消息"}${sender ? ` (${sender})` : ""}`,
-      summary: text.slice(0, 220),
-      occurredAt: clip(m.create_time ?? m.created_at ?? "", 40) || undefined,
-      urgent: mentionHit || /P0|P1|告警|阻塞|urgent|ASAP/i.test(text),
+      summary: effectiveText.slice(0, 220),
+      occurredAt: formatFeishuTimestamp(m.create_time ?? m.created_at) ?? (clip(m.create_time ?? m.created_at ?? "", 40) || undefined),
+      urgent: mentionHit || /P0|P1|告警|阻塞|urgent|ASAP/i.test(effectiveText),
     });
     if (items.length >= 25) break;
   }
   return { summary: { source: "messages", ok: true, count: items.length, filteredOut }, items };
+}
+
+export function parseMailSignals(mails: Record<string, unknown>[]): { summary: SourceSummary; items: SignalItem[] } {
+  const items: SignalItem[] = mails.slice(0, 15).map((m, i) => {
+    const rawFrom = m.from ?? m.head_from ?? m.sender;
+    const fromText =
+      typeof rawFrom === "string"
+        ? rawFrom
+        : rawFrom && typeof rawFrom === "object"
+          ? String((rawFrom as Record<string, unknown>).name ?? (rawFrom as Record<string, unknown>).mail_address ?? "")
+          : "";
+    const snippetText = clip(m.snippet ?? m.summary ?? m.body_plain_text ?? "", 160);
+    return {
+      id: `mail:${clip(m.message_id ?? m.id ?? i, 80)}`,
+      source: "mail",
+      title: clip(m.subject ?? (m.message_id ? `邮件 ${m.message_id}` : "(无主题邮件)"), 120),
+      summary: fromText || snippetText ? `${clip(fromText, 60)} | ${snippetText}` : `邮件 ${clip(m.message_id ?? m.id ?? i, 80)}`,
+      occurredAt: formatFeishuTimestamp(m.date ?? m.internal_date) ?? (clip(m.date ?? "", 40) || undefined),
+    };
+  });
+  return { summary: { source: "mail", ok: true, count: items.length }, items };
 }
 
 async function collectMail(now: Date, windowHours: number): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
@@ -251,15 +328,7 @@ async function collectMail(now: Date, windowHours: number): Promise<{ summary: S
   const res = await fetchFeishuMailMessages({ pageSize: 20 });
   if (!res.ok) return { summary: { source: "mail", ok: false, count: 0, error: clip(res.error ?? "mail_unavailable", 160) }, items: [] };
   const data = (res.data ?? {}) as Record<string, unknown>;
-  const mails = asArray(data?.messages ?? data?.items);
-  const items: SignalItem[] = mails.slice(0, 15).map((m, i) => ({
-    id: `mail:${clip(m.message_id ?? m.id ?? i, 80)}`,
-    source: "mail",
-    title: clip(m.subject ?? "(无主题邮件)", 120),
-    summary: `${clip(m.from ?? m.sender ?? "", 60)} | ${clip(m.snippet ?? m.summary ?? "", 160)}`,
-    occurredAt: clip(m.date ?? "", 40) || undefined,
-  }));
-  return { summary: { source: "mail", ok: true, count: items.length }, items };
+  return parseMailSignals(asArray(data?.messages ?? data?.items));
 }
 
 async function collectTasks(): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
@@ -422,6 +491,38 @@ export function collectOverloadLedger(options: { dbPath?: string; now?: number }
   }
 }
 
+export function parseDocumentSignals(results: Record<string, unknown>[]): { summary: SourceSummary; items: SignalItem[] } {
+  const items: SignalItem[] = results.slice(0, 15).map((entry, idx) => {
+    const meta = (entry.result_meta && typeof entry.result_meta === "object" ? entry.result_meta : {}) as Record<string, unknown>;
+    const token = String(entry.token ?? meta.token ?? idx);
+    const title = clip(entry.name ?? entry.title_highlighted ?? entry.title ?? meta.title ?? "(未命名文档)", 90);
+    const docType = String(entry.type ?? meta.doc_types ?? entry.entity_type ?? "doc");
+    const owner = String(entry.owner_name ?? meta.owner_name ?? entry.owner_id ?? "");
+    const editor = String(entry.edit_user_name ?? meta.edit_user_name ?? "");
+    const updated =
+      (typeof meta.update_time_iso === "string" && meta.update_time_iso.trim() ? meta.update_time_iso.trim() : undefined) ??
+      formatFeishuTimestamp(entry.modified_time) ??
+      formatFeishuTimestamp(meta.update_time) ??
+      formatFeishuTimestamp(entry.created_time);
+    const rawUrl = typeof entry.url === "string" ? entry.url : typeof meta.url === "string" ? meta.url : undefined;
+    const url = rawUrl && /^https?:\/\//i.test(rawUrl) ? rawUrl : undefined;
+    const summary = [
+      `类型:${docType}`,
+      owner ? `Owner:${owner}` : "",
+      editor && editor !== owner ? `最近编辑:${editor}` : "",
+    ].filter(Boolean).join(" | ");
+    return {
+      id: `doc:${token}`,
+      source: "documents",
+      title: `文档更新: ${title}`,
+      summary: summary || "飞书云文档近期有编辑",
+      occurredAt: updated,
+      url,
+    };
+  });
+  return { summary: { source: "documents", ok: true, count: items.length }, items };
+}
+
 export async function collectDocuments(now: Date, windowHours = 48): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
   void now;
   void windowHours;
@@ -429,35 +530,7 @@ export async function collectDocuments(now: Date, windowHours = 48): Promise<{ s
   if (!res.ok) return { summary: { source: "documents", ok: false, count: 0, error: clip(res.error ?? "documents_unavailable", 140) }, items: [] };
   try {
     const data = (res.data ?? {}) as Record<string, unknown>;
-    const results = asArray(data?.results ?? data?.files);
-    const items: SignalItem[] = results.slice(0, 15).map((entry, idx) => {
-      const meta = (entry.result_meta && typeof entry.result_meta === "object" ? entry.result_meta : {}) as Record<string, unknown>;
-      const token = String(meta.token ?? idx);
-      const title = clip(entry.title_highlighted ?? meta.title ?? "(未命名文档)", 90);
-      const docType = String(meta.doc_types ?? entry.entity_type ?? "doc");
-      const owner = meta.owner_name ? String(meta.owner_name) : "";
-      const editor = meta.edit_user_name ? String(meta.edit_user_name) : "";
-      const updated = meta.update_time_iso
-        ? String(meta.update_time_iso)
-        : typeof meta.update_time === "number"
-          ? new Date(meta.update_time * 1000).toISOString()
-          : undefined;
-      const url = typeof meta.url === "string" && /^https?:\/\//i.test(meta.url) ? meta.url : undefined;
-      const summary = [
-        `类型:${docType}`,
-        owner ? `Owner:${owner}` : "",
-        editor && editor !== owner ? `最近编辑:${editor}` : "",
-      ].filter(Boolean).join(" | ");
-      return {
-        id: `doc:${token}`,
-        source: "documents",
-        title: `文档更新: ${title}`,
-        summary: summary || "飞书云文档近期有编辑",
-        occurredAt: updated,
-        url,
-      };
-    });
-    return { summary: { source: "documents", ok: true, count: items.length }, items };
+    return parseDocumentSignals(asArray(data?.results ?? data?.files));
   } catch (err) {
     return { summary: { source: "documents", ok: false, count: 0, error: clip(err, 120) }, items: [] };
   }

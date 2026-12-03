@@ -9,6 +9,7 @@ import {
 
 export const DEFAULT_OAUTH_REFRESH_INTERVAL_MS = 10 * 60_000;
 const DEFAULT_FEISHU_API_BASE = "https://open.feishu.cn";
+const DEFAULT_OAUTH_FETCH_TIMEOUT_MS = 15_000;
 
 export interface FeishuOAuthRefreshResponse {
   readonly userAccessToken: string;
@@ -102,6 +103,7 @@ async function defaultRefreshFeishuOAuthToken(params: {
       client_secret: params.appSecret,
       refresh_token: params.refreshToken,
     }),
+    signal: AbortSignal.timeout(DEFAULT_OAUTH_FETCH_TIMEOUT_MS),
   });
   const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
   const code = typeof body?.code === "number" ? body.code : 0;
@@ -320,6 +322,7 @@ export async function fetchFeishuHistoryMessagesWithUserOAuth(
     const resp = await fetchImpl(`${base}/open-apis/im/v1/messages?${query.toString()}`, {
       method: "GET",
       headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(DEFAULT_OAUTH_FETCH_TIMEOUT_MS),
     });
     const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
     const code = typeof body?.code === "number" ? body.code : 0;

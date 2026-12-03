@@ -278,16 +278,66 @@ export class FeishuChannel implements ChannelAdapter {
   private startOAuthAutoRefreshIfConfigured(): void {
     if (this.config.enableOAuthAutoRefresh === false) return;
     if (this.oauthRefresher) return;
+    const cfg = loadFeishuConfig(this.config.oauthConfigOptions);
     const shouldStart =
-      Boolean(this.config.oauthRefreshFn || this.config.oauthConfigOptions) ||
-      Boolean(loadFeishuConfig()?.oauth?.refreshToken);
+      Boolean(this.config.oauthRefreshFn) ||
+      Boolean(cfg?.oauth?.refreshToken);
     if (!shouldStart) return;
     this.oauthRefresher = startFeishuOAuthAutoRefresh({
       configOptions: this.config.oauthConfigOptions,
       intervalMs: this.config.oauthRefreshIntervalMs,
       fetchImpl: this.config.oauthFetchImpl,
       refreshFn: this.config.oauthRefreshFn,
+      runImmediately: true,
     });
+  }
+
+  private async sendPrivateCardToOperator(
+    operatorOpenId: string,
+    tenantId: string,
+    excludeChatId: string,
+    card: Record<string, unknown>,
+    fallbackText: string,
+  ): Promise<boolean> {
+    const cfg = loadFeishuConfig(this.config.oauthConfigOptions);
+    if (cfg?.ownerChatId && cfg.ownerChatId !== excludeChatId) {
+      await this.sendPlainCardOrFallback(
+        { instanceId: this.instanceId, tenantId, chatId: cfg.ownerChatId },
+        undefined,
+        card,
+        fallbackText,
+        undefined,
+      );
+      return true;
+    }
+    try {
+      const cardId = await createCardEntity(this.transport.client.cardkit.v1, card);
+      const res = await this.transport.client.im.v1.message.create({
+        params: { receive_id_type: "open_id" },
+        data: {
+          receive_id: operatorOpenId,
+          msg_type: "interactive",
+          content: cardReferenceContent(cardId),
+        },
+      });
+      assertOkResponse(res);
+      return true;
+    } catch (error) {
+      if (isCardKitPermissionError(error)) {
+        this.warnCardkitPermissionOnce(error);
+        const res = await this.transport.client.im.v1.message.create({
+          params: { receive_id_type: "open_id" },
+          data: {
+            receive_id: operatorOpenId,
+            msg_type: "interactive",
+            content: JSON.stringify(card),
+          },
+        });
+        assertOkResponse(res);
+        return true;
+      }
+      return false;
+    }
   }
 
   async fetchChatHistory(
@@ -347,6 +397,13 @@ export class FeishuChannel implements ChannelAdapter {
     const lookupOutbound =
       this.config.lookupOutbound ??
       ((id: string) => {
+        if (this.config.db) {
+          try {
+            return lookupOutboundMessage(this.config.db, id);
+          } catch {
+            return null;
+          }
+        }
         try {
           const cfg = loadProactiveConfig(this.config.proactiveStateDir, { controlPath: this.config.controlPath });
           const store = new ProactiveStore(cfg.stateDir, { controlPath: cfg.controlPath });
@@ -398,8 +455,11 @@ export class FeishuChannel implements ChannelAdapter {
         message,
         chatId,
         tenantId: identity.tenantId,
+        eventId: identity.eventId,
         sendCard: (addr, replyTo, card, fallback) =>
           this.sendPlainCardOrFallback(addr, replyTo, card, fallback, undefined),
+        sendPrivateCard: (operatorOpenId, card, fallback) =>
+          this.sendPrivateCardToOperator(operatorOpenId, identity.tenantId, chatId, card, fallback),
       }))
     ) {
       return;

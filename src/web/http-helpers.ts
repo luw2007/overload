@@ -9,7 +9,7 @@ import type { AttentionItem, StaleAttentionBody } from "../control/types";
 import type { LaunchLeases } from "../shared/launch-lease";
 import { openSqliteDb } from "../shared/sqlite";
 
-export const DEFAULT_WEB_PORT = 4870;
+export const DEFAULT_WEB_PORT = 4173;
 /** The list is a launchpad for drill-down, not an inventory: 1000 rows serve nobody. */
 export const SESSION_LIST_LIMIT = 100;
 let warnedInvalidConfig = false;
@@ -17,7 +17,7 @@ let warnedInvalidWebPort = false;
 
 export type WebConfig = { web_port: number };
 
-/** Port precedence is config.json > OVERLOAD_WEB_PORT > 4870. config.json wins because it is
+/** Port precedence is config.json > OVERLOAD_WEB_PORT > 4173. config.json wins because it is
  *  the only setting the extension also reads when it resolves the control-plane port, so it is
  *  the one that keeps both sides agreeing. The env var is a fallback for manual runs; the
  *  LaunchAgent never sees it, since the plists carry only OVERLOAD_ROOT and OVERLOAD_BUN. */
@@ -109,7 +109,7 @@ export function staleAttentionBody(item: AttentionItem, expectedRevision: number
     current_revision: item.revision,
     current_state: item.state,
     current_effect_state: item.effect_state,
-    decision_package_url: `/api/context/decision-package?item_id=${encodeURIComponent(item.item_id)}&work_id=${encodeURIComponent(item.work_id)}`,
+    decision_package_url: `/api/v2/focus?item_id=${encodeURIComponent(item.item_id)}&work_id=${encodeURIComponent(item.work_id)}`,
   };
 }
 
@@ -216,6 +216,3 @@ export function bindOrRelease<T>(bind: () => T, release: () => void): T {
   try { return bind(); } catch (error) { release(); throw error; }
 }
 
-export function dashboardRoute(path: string): boolean {
-  return /^\/(conversations|manager|decide|ledger|works|tasks|candidates|rules|agents|pulse|proactive|now|inbox|done|sessions|health|q1|archive|hung|zombie)(?:\/.*)?$/.test(path);
-}

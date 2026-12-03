@@ -44,8 +44,10 @@ export function recordRuntimeEventOp(
         .query("SELECT * FROM conversation_turns WHERE id=? AND conversation_id=?")
         .get(event.turnId, c.id) as StoredTurn | null;
       if (!turn) throw new Error("runtime_turn_mismatch");
+      const activityAt = clock();
       if (event.kind === "tool_started" || event.kind === "tool_finished") {
-        recordProgressActivity(db, event, clock());
+        db.run("UPDATE conversation_turns SET last_activity_at=? WHERE id=?", [activityAt, turn.id]);
+        recordProgressActivity(db, event, activityAt);
         return;
       }
       if (turn.state === "cancelling" && event.kind === "blocked") return;
@@ -143,13 +145,13 @@ export function recordRuntimeEventOp(
           "INSERT OR IGNORE INTO channel_card_bindings(item_id,conversation_id) VALUES(?,?)",
           [itemId, c.id],
         );
-        db.run("UPDATE conversation_turns SET state='blocked' WHERE id=?", [turn.id]);
+        db.run("UPDATE conversation_turns SET state='blocked',last_activity_at=? WHERE id=?", [activityAt, turn.id]);
         return;
       }
       if (event.kind === "output") {
         db.run(
-          "UPDATE conversation_turns SET output=COALESCE(output,'')||? WHERE id=?",
-          [event.text ?? "", turn.id],
+          "UPDATE conversation_turns SET output=COALESCE(output,'')||?,last_activity_at=? WHERE id=?",
+          [event.text ?? "", activityAt, turn.id],
         );
         const address = JSON.parse(c.address) as ChannelAddress;
         if (streamingProgressChannel?.(address.instanceId)) {

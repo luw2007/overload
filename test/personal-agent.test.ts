@@ -549,24 +549,25 @@ describe("Personal-Agent core architecture (openmuse + open-muse synthesis)", ()
     }
   });
 
-  test("9. Web /pulse SPA module (pulse.js & app.js) parses cleanly and renders all 7 tabs with real snapshot data", async () => {
+  test("9. Web V2 Workbench SPA modules parse cleanly and /api/proactive snapshot responds with personalAgent data", async () => {
     const env = makeTempEnv();
     try {
-      const pulseCode = readFileSync(join(import.meta.dir, "../src/web/static/pulse.js"), "utf8");
-      const appCode = readFileSync(join(import.meta.dir, "../src/web/static/app.js"), "utf8");
+      const staticModules = [
+        "../src/web/static/v2/api-client.js",
+        "../src/web/static/v2/boot.js",
+        "../src/web/static/v2/shell.js",
+        "../src/web/static/v2/views/focus.js",
+        "../src/web/static/v2/views/topics.js",
+        "../src/web/static/v2/views/memory.js",
+        "../src/web/static/v2/views/governance.js",
+      ];
 
-      // Ensure both browser scripts parse with zero syntax errors
+      // Ensure all V2 workbench browser modules parse with zero syntax errors
       const transpiler = new Bun.Transpiler({ loader: "js" });
-      expect(transpiler.transformSync(pulseCode).length).toBeGreaterThan(100);
-      expect(transpiler.transformSync(appCode).length).toBeGreaterThan(100);
-      expect(appCode).toContain('form[id^="pulse-"]');
-      expect(appCode).toContain('"memory", "topics", "goals", "upcoming", "outcomes"');
-
-      // Execute pulse.js in an isolated mock window/document scope and render every tab
-      const win: Record<string, any> = {};
-      const doc = { addEventListener() {} };
-      new Function("window", "document", pulseCode)(win, doc);
-      expect(win.OverloadPulse).toBeDefined();
+      for (const rel of staticModules) {
+        const code = readFileSync(join(import.meta.dir, rel), "utf8");
+        expect(transpiler.transformSync(code).length).toBeGreaterThan(100);
+      }
 
       const opts = { stateDir: env.dir, controlPath: env.controlPath, actor: "operator" };
       const snapRes = await proactiveRoute(
@@ -574,36 +575,20 @@ describe("Personal-Agent core architecture (openmuse + open-muse synthesis)", ()
         new URL("http://overload.local/api/proactive"),
         opts,
       );
-      const proactiveData = await snapRes!.json();
+      expect(snapRes?.status).toBe(200);
+      const proactiveData = (await snapRes!.json()) as any;
+      expect(proactiveData.personalAgent).toBeDefined();
+      expect(proactiveData.personalAgent.coreMemory).toBeDefined();
+      expect(Array.isArray(proactiveData.personalAgent.topics)).toBe(true);
+
       const cfgRes = await proactiveRoute(
         new Request("http://overload.local/api/proactive/config"),
         new URL("http://overload.local/api/proactive/config"),
         opts,
       );
+      expect(cfgRes?.status).toBe(200);
       const proactiveConfig = await cfgRes!.json();
-
-      const escapeHtml = (v: unknown) => String(v ?? "—").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
-      const expectedMarkers: Record<string, string> = {
-        overview: "主动任务队列",
-        memory: "CAS 版本受控记忆库",
-        topics: "专题委派与持续研究",
-        goals: "长期目标与主动跟进",
-        upcoming: "定时提醒与自主任务计划",
-        outcomes: "Topic Worker 结果回流台账",
-        settings: "Pulse 巡检周期与免打扰",
-      };
-
-      for (const [tab, marker] of Object.entries(expectedMarkers)) {
-        const html = win.OverloadPulse.render({
-          state: { proactive: proactiveData, proactiveConfig, pulseTab: tab, pulseBusy: null, pulseNotice: "" },
-          e: escapeHtml,
-          empty: (t: string) => `<div class="empty">${t}</div>`,
-          head: (t: string, s: string) => `<h1>${t}</h1><p>${s}</p>`,
-          json: (d: unknown) => `<pre>${JSON.stringify(d)}</pre>`,
-          formatTime: (v: unknown) => String(v ?? "—"),
-        });
-        expect(html).toContain(marker);
-      }
+      expect(proactiveConfig).toBeDefined();
     } finally {
       env.cleanup();
     }

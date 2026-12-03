@@ -12,6 +12,7 @@ const MAX_REVOKED_HISTORY = 1000;
 
 const STRIPPED_CLIENT_HEADERS = new Set([
   "authorization", "proxy-authorization", "x-vnc-password", "x-takeover-secret", "x-api-key",
+  "x-auth-ticket",
   "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "forwarded",
   "host", "cookie", "keep-alive", "transfer-encoding", "te", "trailer",
 ]);

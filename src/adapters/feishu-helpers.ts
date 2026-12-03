@@ -82,7 +82,7 @@ export type FeishuSdkAction = Pick<
 export type FeishuRawMessageApi = {
   get(payload: { path: { message_id: string } }): Promise<unknown>;
   create(payload: {
-    params: { receive_id_type: "chat_id" };
+    params: { receive_id_type: "chat_id" | "open_id" };
     data: { receive_id: string; msg_type: string; content: string; uuid?: string };
   }): Promise<unknown>;
   reply(payload: {

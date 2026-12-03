@@ -108,6 +108,7 @@ export function collectV2HealthMetrics(db: Database, nowIso?: string): V2HealthM
 
   // 3. Decision receipts & external effect metrics
   let totalReceipts = 0;
+  let closureSampleSize = 0;
   let feishuInlineCount = 0;
   let postApprovalSuccessCount = 0;
   let externalSentCount = 0;
@@ -115,23 +116,77 @@ export function collectV2HealthMetrics(db: Database, nowIso?: string): V2HealthM
   let unknownEffectCount = 0;
   let recalledCount = 0;
 
+  const isWebSourceTag = (raw: string): boolean => {
+    const normalized = raw.trim().toLowerCase();
+    return (
+      normalized === "web"
+      || normalized === "ui"
+      || normalized === "workbench"
+      || normalized.startsWith("web:")
+      || normalized.startsWith("workbench:")
+    );
+  };
+
+  const attentionSourceByApprovalId = new Map<string, string>();
+  const resolvedAttentionSources: Array<{ approvalId: string | null; source: string }> = [];
+  if (tableExists(db, "control_attention")) {
+    try {
+      const attRows = db
+        .query<{ approval_id: string | null; state: string | null; evidence: string | null }, []>(
+          "SELECT approval_id, state, evidence FROM control_attention WHERE evidence IS NOT NULL",
+        )
+        .all();
+      for (const att of attRows) {
+        if (!att.evidence) continue;
+        try {
+          const parsed = JSON.parse(att.evidence) as Record<string, unknown>;
+          const rawSource =
+            typeof parsed.decision_source === "string"
+              ? parsed.decision_source
+              : typeof parsed.decision_channel === "string"
+                ? parsed.decision_channel
+                : "";
+          if (!rawSource.trim()) continue;
+          const cleanSource = rawSource.trim().toLowerCase();
+          if (att.approval_id) {
+            attentionSourceByApprovalId.set(String(att.approval_id), cleanSource);
+          }
+          if (att.state === "resolved") {
+            resolvedAttentionSources.push({
+              approvalId: att.approval_id ? String(att.approval_id) : null,
+              source: cleanSource,
+            });
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
+  const countedApprovalIds = new Set<string>();
   if (tableExists(db, "decision_receipts")) {
     try {
       const rows = db
         .query<
           {
-            consumer_owner: string | null;
+            approval_id: string | null;
+            actor: string | null;
             external_message_id: string | null;
             outcome: string | null;
             recalled_at: string | null;
           },
           []
-        >("SELECT consumer_owner, external_message_id, outcome, recalled_at FROM decision_receipts")
+        >("SELECT approval_id, actor, external_message_id, outcome, recalled_at FROM decision_receipts")
         .all();
 
       totalReceipts = rows.length;
+      closureSampleSize = rows.length;
       for (const row of rows) {
-        const owner = String(row.consumer_owner || "").toLowerCase();
+        const approvalId = row.approval_id ? String(row.approval_id) : null;
+        if (approvalId) countedApprovalIds.add(approvalId);
+        const actor = String(row.actor || "");
+        const attSource = approvalId ? (attentionSourceByApprovalId.get(approvalId) ?? "") : "";
+        const decidedOnWeb = isWebSourceTag(actor) || (attSource ? isWebSourceTag(attSource) : false);
+
         const outcome = String(row.outcome || "sent").toLowerCase();
         const hasExtId = Boolean(row.external_message_id && String(row.external_message_id).trim());
         const isRecalled = Boolean(row.recalled_at);
@@ -140,7 +195,7 @@ export function collectV2HealthMetrics(db: Database, nowIso?: string): V2HealthM
 
         if (isRecalled) recalledCount += 1;
         if (isUnknown) unknownEffectCount += 1;
-        if (owner !== "web") feishuInlineCount += 1;
+        if (!decidedOnWeb) feishuInlineCount += 1;
         if (!isFailed && !isRecalled) postApprovalSuccessCount += 1;
 
         if (hasExtId || isUnknown) {
@@ -151,7 +206,16 @@ export function collectV2HealthMetrics(db: Database, nowIso?: string): V2HealthM
     } catch {}
   }
 
-  const feishuInlineRateVal = roundRatio(feishuInlineCount, totalReceipts);
+  // Include resolved control_attention decisions (e.g. Web focus triage) not yet reflected in decision_receipts
+  for (const entry of resolvedAttentionSources) {
+    if (entry.approvalId && countedApprovalIds.has(entry.approvalId)) continue;
+    closureSampleSize += 1;
+    if (!isWebSourceTag(entry.source)) {
+      feishuInlineCount += 1;
+    }
+  }
+
+  const feishuInlineRateVal = roundRatio(feishuInlineCount, closureSampleSize);
   const postApprovalRateVal = roundRatio(postApprovalSuccessCount, totalReceipts);
   const verifiableRateVal = roundRatio(verifiableReceiptCount, externalSentCount);
 
@@ -181,11 +245,11 @@ export function collectV2HealthMetrics(db: Database, nowIso?: string): V2HealthM
       feishuInlineClosureRate: {
         rate: feishuInlineRateVal,
         target: 0.85,
-        sampleSize: totalReceipts,
+        sampleSize: closureSampleSize,
         numerator: feishuInlineCount,
         detail:
-          totalReceipts > 0
-            ? `飞书端原位闭环 ${feishuInlineCount}/${totalReceipts} 次决策`
+          closureSampleSize > 0
+            ? `飞书端原位闭环 ${feishuInlineCount}/${closureSampleSize} 次决策`
             : "暂无决策闭环采样（目标 ~85%）",
       },
       postApprovalSuccessRate: {

@@ -105,7 +105,7 @@ function expectBlocked(result: RecoveryOutcome, code: string) {
   if (result.type === "blocked") expect(result.code).toBe(code);
 }
 
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { openStore, addTask } from "../control/store";
 import { SpoolWriter } from "./spool";
