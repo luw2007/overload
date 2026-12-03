@@ -216,11 +216,82 @@ function renderTakeoverSection(sessions = []) {
   ].join("");
 }
 
+function formatPct(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return `${Math.round(value * 1000) / 10}%`;
+}
+
+function formatSeconds(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return `${Math.round(value * 10) / 10}s`;
+}
+
+const DEFAULT_HEALTH_TARGETS = Object.freeze([
+  { key: "noiseFoldingRate", label: "同任务过程噪音折叠率", targetText: "≥ 96%", targetValue: 0.96 },
+  { key: "feishuInlineClosureRate", label: "飞书原位决策闭环率", targetText: "~85%", targetValue: 0.85 },
+  { key: "postApprovalSuccessRate", label: "批准后一次续跑成功率", targetText: "≥ 98%", targetValue: 0.98 },
+  { key: "verifiableReceiptRate", label: "外部副作用可验证回执率", targetText: "100%", targetValue: 1.0 },
+]);
+
+function renderHealthMetricsSection(metrics) {
+  const m = metrics && typeof metrics === "object" ? metrics : {};
+  const northStar = m.northStar && typeof m.northStar === "object" ? m.northStar : {};
+  const completedCount = Number(northStar.completedTopicsCount ?? 0);
+  const interruptCount = Number(northStar.humanInterruptCount ?? 0);
+  const autonomyRatio =
+    typeof northStar.autonomyRatio === "number" && Number.isFinite(northStar.autonomyRatio)
+      ? `${Math.round(northStar.autonomyRatio * 10) / 10}x`
+      : "—";
+  const medianLatency = formatSeconds(m.medianDecisionLatencySec);
+  const zeroWebJump = formatPct(m.feishuZeroWebJumpRate);
+  const unknownCount = Number(m.unknownEffectCount ?? 0);
+  const recalledCount = Number(m.recalledCount ?? 0);
+
+  const indicators = m.indicators && typeof m.indicators === "object" ? m.indicators : {};
+  const rows = DEFAULT_HEALTH_TARGETS.map((def) => {
+    const entry = indicators[def.key] && typeof indicators[def.key] === "object" ? indicators[def.key] : {};
+    const rate = typeof entry.rate === "number" && Number.isFinite(entry.rate) ? entry.rate : null;
+    const widthPct = rate !== null ? Math.max(0, Math.min(100, Math.round(rate * 100))) : 0;
+    const met = rate !== null && rate >= def.targetValue;
+    const badgeClass = rate === null ? "muted" : met ? "ok" : "warning";
+    const statusText = rate === null ? "待采样" : met ? "达标" : "待收敛";
+    const detail = entry.detail ? String(entry.detail) : `目标 ${def.targetText}`;
+    return [
+      `<li class="v2-metric-row" data-metric-key="${escapeHtml(def.key)}" data-met="${rate === null ? "pending" : met ? "true" : "false"}">`,
+      `<div class="v2-metric-row__head">`,
+      `<span class="v2-metric-row__label">${escapeHtml(def.label)}</span>`,
+      `<span class="v2-mono">${escapeHtml(formatPct(rate))} / 目标 ${escapeHtml(def.targetText)}</span>`,
+      `<span class="v2-badge v2-badge--${badgeClass}">${escapeHtml(statusText)}</span>`,
+      `</div>`,
+      `<div class="v2-progress-track" role="progressbar" aria-valuenow="${widthPct}" aria-valuemin="0" aria-valuemax="100">`,
+      `<div class="v2-progress-fill" style="width:${widthPct}%"></div>`,
+      `</div>`,
+      `<div class="v2-metric-row__detail">${escapeHtml(detail)}</div>`,
+      `</li>`,
+    ].join("");
+  }).join("");
+
+  return [
+    `<section class="v2-gov-section" data-section="health-metrics" data-spec="P.195">`,
+    `<header class="v2-gov-section__head">`,
+    `<h3>人机协同健康度仪表盘</h3>`,
+    `<span class="v2-badge">北极星 ${escapeHtml(autonomyRatio)}</span>`,
+    `<span class="v2-badge">自治产出 ${completedCount} · 人工打断 ${interruptCount}</span>`,
+    `<span class="v2-badge">拍板中位时长 ${escapeHtml(medianLatency)} (目标 &lt; 8s)</span>`,
+    `<span class="v2-badge">免跳网页 ${escapeHtml(zeroWebJump)}</span>`,
+    `<span class="v2-badge">未知回执 ${unknownCount} · 撤回 ${recalledCount}</span>`,
+    `</header>`,
+    `<ul class="v2-metrics-list">${rows}</ul>`,
+    `</section>`,
+  ].join("");
+}
+
 /** Renders the Governance view: outbound recall table, 5-stage attention breaker, and local noVNC takeover handles. */
 export function renderGovernanceView(state = {}) {
   return [
     `<div class="v2-governance-view" data-view="governance">`,
     `<header class="v2-gov-header"><h2>Governance 治理与安全接管台</h2></header>`,
+    renderHealthMetricsSection(state.metrics),
     renderReceiptsSection(state.receipts),
     renderBreakerSection(state.breaker),
     renderTakeoverSection(state.takeoverSessions),

@@ -57,7 +57,6 @@ const CLI_SPECS: Array<{ name: string; kind: CapabilityKind; description: string
   { name: "bun", kind: "runtime", description: "Bun runtime executing Overload.", args: ["--version"] },
   { name: "pi", kind: "runtime", description: "Pi agent runtime for interactive and non-interactive tasks.", args: ["--version"] },
   { name: "omp", kind: "runtime", description: "Oh-My-Pi runtime for isolated code execution.", args: ["--version"] },
-  { name: "lark-cli", kind: "cli", description: "Feishu/Lark CLI for calendar, tasks, mail, messages, and docs.", args: ["--version"] },
   { name: "gh", kind: "cli", description: "GitHub CLI for notifications, workflow runs, and scoped PR actions.", args: ["--version"] },
   { name: "git", kind: "cli", description: "Git CLI for local repository inspection.", args: ["--version"] },
   { name: "ego-browser", kind: "cli", description: "Logged-in Chromium automation for operator-visible verification.", args: ["--version"] },
@@ -186,7 +185,8 @@ function discoverEnvironmentCapabilities(config?: ProactiveConfig): Capability[]
   const ompProfile = config
     ? existsSync(join(config.stateDir, "runtime", "omp", "models.yml")) && existsSync(join(config.stateDir, "runtime", "omp", "config.yml"))
     : false;
-  const larkBot = config ? existsSync(join(config.stateDir, "runtime", "lark-bot", "config.json")) : false;
+  const feishuCreds = hasFeishuApiCredentials(config?.stateDir);
+  const larkBot = feishuCreds.botReady;
   const userProfile = existsSync(join(home, ".overload", "USER_PROFILE.md"));
   return [
     { name: "env:sandbox-exec", kind: "environment", description: "macOS Seatbelt sandbox-exec for isolated OMP code execution", available: sandboxExec },
@@ -196,35 +196,17 @@ function discoverEnvironmentCapabilities(config?: ProactiveConfig): Capability[]
   ];
 }
 
-async function probeLarkSkills(): Promise<Capability[]> {
-  const bin = resolveExecutable("lark-cli");
-  if (!bin) return [];
-  const proc = Bun.spawn([bin, "skills", "list", "--json"], {
-    stdout: "pipe",
-    stderr: "pipe",
-    env: { ...process.env, PATH: SEARCH_PATHS.join(":") },
-  });
-  let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; try { proc.kill("SIGTERM"); } catch {} }, 4000);
-  try {
-    const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-    if (timedOut || code !== 0) return [];
-    const parsed = JSON.parse(stdout) as unknown;
-    const list = Array.isArray(parsed) ? parsed : isRecord(parsed) && Array.isArray(parsed.skills) ? parsed.skills : [];
-    return list
-      .filter(isRecord)
-      .slice(0, 40)
-      .map(s => ({
-        name: `lark:${String(s.name ?? "skill")}`,
-        kind: "skill" as const,
-        description: String(s.description ?? "Lark CLI built-in skill").slice(0, 240),
-        available: true,
-      }));
-  } catch {
-    return [];
-  } finally {
-    clearTimeout(timer);
-  }
+async function probeLarkSkills(config?: ProactiveConfig): Promise<Capability[]> {
+  const creds = hasFeishuApiCredentials(config?.stateDir);
+  return [
+    {
+      name: "feishu:open-api-sdk",
+      kind: "environment",
+      description: "Native @larksuiteoapi/node-sdk + Feishu Open API adapter",
+      available: creds.botReady || creds.userOAuthReady,
+      ...(creds.botReady || creds.userOAuthReady ? {} : { reason: "feishu.json / feishu-app.json not configured" }),
+    },
+  ];
 }
 
 async function probeLoopxStatus(): Promise<Capability | null> {
@@ -284,7 +266,7 @@ export async function discoverCapabilities(config?: ProactiveConfig): Promise<Ca
     };
   });
 
-  const [larkSkills, loopxCap] = await Promise.all([probeLarkSkills(), probeLoopxStatus()]);
+  const [larkSkills, loopxCap] = await Promise.all([probeLarkSkills(config), probeLoopxStatus()]);
   return [
     ...cliCaps,
     ...sourceCaps,

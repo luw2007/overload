@@ -18,6 +18,7 @@ import { SpoolWriter } from "../orchestrator/spool";
 import { PluginSidecarManager, pluginRoute } from "../plugins";
 import { openSqliteDb, registerPersistentDb, resolveControlDbPath, unregisterPersistentDb } from "../shared/sqlite";
 import { conditionWaitsEnabled } from "../waits/gate";
+import { redeemExchangeTicket } from "./auth-tickets";
 import {
   buildStaticPageHeaders,
   DEFAULT_EXCHANGE_ENDPOINT,
@@ -174,6 +175,53 @@ function buildRouteAuthCheck(authOptions: OperatorAuthOptions): RouteAuthCheck {
     }
     const mutation = requireOperatorMutationAuth(req, authOptions);
     return mutation.ok ? true : mutation.response;
+  };
+}
+
+export type TakeoverUpgradeAuthResult =
+  | { readonly ok: true; readonly method: "session" | "ticket"; readonly sanitizedSearch: string }
+  | { readonly ok: false; readonly response: Response };
+
+/**
+ * Enforces INV-08 operator authentication before upgrading `/takeover/:handle` to WebSocket.
+ * Accepts either a valid operator session (HttpOnly cookie / Bearer token) or a single-use
+ * exchange ticket (`?ticket=` or `x-auth-ticket`), stripping the ticket before upstream forwarding.
+ */
+export function authorizeTakeoverUpgradeRequest(
+  request: Request,
+  db: Database,
+  authOptions: OperatorAuthOptions,
+  ticketOptions: { readonly hmacSecret?: string; readonly nowMs?: number } = {},
+): TakeoverUpgradeAuthResult {
+  const url = new URL(request.url);
+  const session = verifyOperatorSession(request, authOptions);
+  if (session.ok) {
+    return { ok: true, method: "session", sanitizedSearch: url.search };
+  }
+
+  const rawTicket = url.searchParams.get("ticket")?.trim() || request.headers.get("x-auth-ticket")?.trim() || "";
+  if (rawTicket) {
+    const redeemed = redeemExchangeTicket(
+      db,
+      rawTicket,
+      ticketOptions.nowMs ?? Date.now(),
+      ticketOptions.hmacSecret ? { hmacSecret: ticketOptions.hmacSecret } : undefined,
+    );
+    if (redeemed.ok) {
+      const cleaned = new URLSearchParams(url.searchParams);
+      cleaned.delete("ticket");
+      const qs = cleaned.toString();
+      return { ok: true, method: "ticket", sanitizedSearch: qs ? `?${qs}` : "" };
+    }
+    return {
+      ok: false,
+      response: jsonResponse({ ok: false, error: "unauthorized", reason: redeemed.reason }, 401),
+    };
+  }
+
+  return {
+    ok: false,
+    response: jsonResponse({ ok: false, error: "unauthorized", reason: session.reason }, 401),
   };
 }
 
@@ -460,6 +508,14 @@ export function startWebServer(options: StartWebServerOptions = {}) {
     }
   };
 
+  const wsAuthOptions: OperatorAuthOptions = {
+    operatorToken,
+    actor: actor ?? "owner",
+    cookieName: options.cookieName ?? WEB_OPERATOR_COOKIE,
+    allowedOrigins: options.allowedOrigins,
+    strictOriginForCookie: true,
+  };
+
   const server = bindOrRelease(() => Bun.serve<TakeoverWsData>({
     hostname: "127.0.0.1",
     port,
@@ -469,8 +525,17 @@ export function startWebServer(options: StartWebServerOptions = {}) {
         const url = new URL(request.url);
         const match = url.pathname.match(TAKEOVER_PATH_RE);
         if (match) {
+          const authCheck = authorizeTakeoverUpgradeRequest(request, db, wsAuthOptions, {
+            hmacSecret: options.hmacSecret,
+            nowMs: options.nowMs?.(),
+          });
+          if (!authCheck.ok) return authCheck.response;
           const handle = decodeURIComponent(match[1]);
-          const forward = takeoverPool.buildUpstreamForwardRequest(handle, `${match[2] ?? "/"}${url.search}`, request.headers);
+          const forward = takeoverPool.buildUpstreamForwardRequest(
+            handle,
+            `${match[2] ?? "/"}${authCheck.sanitizedSearch}`,
+            request.headers,
+          );
           if (!forward.ok) return jsonResponse({ error: forward.error }, forward.status);
           const wsUrl = forward.url.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
           const protoHeader = request.headers.get("sec-websocket-protocol");

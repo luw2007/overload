@@ -195,3 +195,60 @@ describe("runDoctor", () => {
     });
   });
 });
+
+describe("P1-3: app.overload.feishu daemon checks & custom stateDir resolution", () => {
+  test("reports launchd:feishu OK when running and FAIL when feishu-app.json exists but daemon is not loaded", async () => {
+    const running = await runDoctor(baseDeps({
+      exec: launchctlOf({
+        ingest: { state: "running" },
+        web: { state: "running" },
+        feishu: { state: "running" },
+        maintenance: { state: "not running", lastExit: 0 },
+        pull: { state: "not running", lastExit: 0 },
+      }),
+      extraFiles: {
+        [join(OVERLOAD_ROOT, "feishu-app.json")]: { mtimeMs: NOW, mode: 0o100600 },
+      },
+    }));
+    expect(running.exitCode).toBe(0);
+    expect(running.checks.find((c) => c.label === "launchd:feishu")).toEqual({
+      status: "OK",
+      label: "launchd:feishu",
+      detail: "running",
+    });
+    expect(running.checks.find((c) => c.label === "feishu:config")?.status).toBe("OK");
+
+    const missingDaemon = await runDoctor(baseDeps({
+      extraFiles: {
+        [join(OVERLOAD_ROOT, "feishu-app.json")]: { mtimeMs: NOW, mode: 0o100600 },
+      },
+    }));
+    expect(missingDaemon.exitCode).toBe(1);
+    expect(missingDaemon.checks.find((c) => c.label === "launchd:feishu")?.status).toBe("FAIL");
+  });
+
+  test("resolveControlDbPath respects custom stateDir and OVERLOAD_STATE_DIR", async () => {
+    const { resolveControlDbPath, resolveOverloadStateDir } = await import("../shared/sqlite");
+    const customDir = mkdtempSync(join(tmpdir(), "overload-custom-state-"));
+    roots.push(customDir);
+    const prevState = process.env.OVERLOAD_STATE_DIR;
+    const prevCtrl = process.env.OVERLOAD_CONTROL_PATH;
+    const prevAns = process.env.OVERLOAD_ANSWERS_PATH;
+    const prevOrch = process.env.OVERLOAD_ORCHESTRATOR_PATH;
+    try {
+      delete process.env.OVERLOAD_CONTROL_PATH;
+      delete process.env.OVERLOAD_ANSWERS_PATH;
+      delete process.env.OVERLOAD_ORCHESTRATOR_PATH;
+      process.env.OVERLOAD_STATE_DIR = customDir;
+      expect(resolveOverloadStateDir()).toBe(customDir);
+      expect(resolveControlDbPath()).toBe(join(customDir, "orchestrator-answers.db"));
+      delete process.env.OVERLOAD_STATE_DIR;
+      expect(resolveControlDbPath(undefined, { stateDir: customDir })).toBe(join(customDir, "orchestrator-answers.db"));
+    } finally {
+      if (prevState !== undefined) process.env.OVERLOAD_STATE_DIR = prevState; else delete process.env.OVERLOAD_STATE_DIR;
+      if (prevCtrl !== undefined) process.env.OVERLOAD_CONTROL_PATH = prevCtrl;
+      if (prevAns !== undefined) process.env.OVERLOAD_ANSWERS_PATH = prevAns;
+      if (prevOrch !== undefined) process.env.OVERLOAD_ORCHESTRATOR_PATH = prevOrch;
+    }
+  });
+});

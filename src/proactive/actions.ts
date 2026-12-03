@@ -5,6 +5,7 @@ import { link, mkdir, open, readFile, realpath, unlink } from "node:fs/promises"
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { recordOutboundMessage } from "../adapters/store";
+import { createFeishuTask, sendFeishuBotMessage } from "./feishu-open-api";
 import { computeScopeFingerprint, getTarget } from "../decision-bot/mailbox";
 import { executePluginAction } from "../plugins/runtime";
 import { executeGithubPullRequest, readGithubPolicy, validateGithubAction, type ActionExecutionResult } from "./github-action";
@@ -15,9 +16,6 @@ import { isRecord, type Approval, type ProactiveConfig } from "./types";
 type CommandResult = { stdout: string; stderr: string; code: number | null };
 
 const GH = "/opt/homebrew/bin/gh";
-const LARK = existsSync(join(homedir(), ".local", "bin", "lark-cli"))
-  ? join(homedir(), ".local", "bin", "lark-cli")
-  : "lark-cli";
 
 function failed(error: string): ActionExecutionResult {
   return { status: "failed", result: { error } };
@@ -173,33 +171,30 @@ async function larkMessage(
   ) {
     return failed("lark_message requires exactly receiveId, receiveIdType (chat_id|open_id), content, and identity=bot");
   }
-  if (!existsSync(LARK)) return failed(`Lark CLI unavailable at ${LARK}`);
-  const botConfigDir = join(config.stateDir, "runtime", "lark-bot");
-  if (!existsSync(join(botConfigDir, "config.json"))) {
-    return failed("Isolated Lark bot configuration missing; no fallback to personal CLI credentials.");
-  }
-  const env = { LARKSUITE_CLI_CONFIG_DIR: botConfigDir };
   const key = approval.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 50);
-  const recipient = data.receiveIdType === "chat_id" ? ["--chat-id", data.receiveId] : ["--user-id", data.receiveId];
   try {
-    const sent = await runCommand(LARK, ["im", "+messages-send", ...recipient, "--text", data.content, "--idempotency-key", key, "--as", "bot", "--json"], "", env);
-    if (sent.code !== 0) return uncertain(`Lark message dispatch outcome is unknown: ${sent.stderr.slice(0, 1500)}`);
-    const receipt = JSON.parse(sent.stdout) as unknown;
-    const messageData = isRecord(receipt) ? (isRecord(receipt.data) ? receipt.data : receipt) : undefined;
-    if (!messageData || typeof messageData.message_id !== "string") {
-      return uncertain("Lark accepted request but returned an unrecognizable receipt.");
+    const sent = await sendFeishuBotMessage({
+      stateDir: config.stateDir,
+      receiveId: data.receiveId,
+      receiveIdType: data.receiveIdType as "chat_id" | "open_id",
+      content: data.content,
+      uuid: key,
+    });
+    if (!sent.ok || !sent.data?.message_id) {
+      return failed(sent.error ?? "Feishu bot message dispatch failed");
     }
+    const messageId = sent.data.message_id;
     recordOutboundMessage(store.database, {
-      messageId: messageData.message_id,
+      messageId,
       chatId: data.receiveId,
       workId: approval.taskId,
       cardKind: "action_message",
       identityMode: "bot",
     });
-    store.addEvent("lark_message", "Lark message dispatched with receipt.", approval.id, { messageId: messageData.message_id });
-    return { status: "succeeded", result: { messageId: messageData.message_id } };
+    store.addEvent("lark_message", "Feishu message dispatched via native SDK with receipt.", approval.id, { messageId });
+    return { status: "succeeded", result: { messageId } };
   } catch (error) {
-    return uncertain(error instanceof Error ? `Lark message dispatch outcome is unknown: ${error.message}` : "Lark message dispatch outcome is unknown");
+    return uncertain(error instanceof Error ? `Feishu message dispatch outcome is unknown: ${error.message}` : "Feishu message dispatch outcome is unknown");
   }
 }
 
@@ -218,25 +213,22 @@ async function larkTask(
   ) {
     return failed("lark_task requires exactly summary, description, and identity (user|bot)");
   }
-  if (!existsSync(LARK)) return failed(`Lark CLI unavailable at ${LARK}`);
-  const botConfigDir = join(config.stateDir, "runtime", "lark-bot");
-  if (data.identity === "bot" && !existsSync(join(botConfigDir, "config.json"))) {
-    return failed("Isolated Lark bot configuration missing; no fallback to personal CLI credentials.");
-  }
-  const env: Record<string, string> = data.identity === "bot" ? { LARKSUITE_CLI_CONFIG_DIR: botConfigDir } : {};
-  const key = approval.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 50);
   try {
-    const sent = await runCommand(LARK, ["task", "+create", "--summary", data.summary, "--description", data.description, "--idempotency-key", key, "--as", String(data.identity), "--json"], "", env);
-    if (sent.code !== 0) return uncertain(`Lark task dispatch outcome is unknown: ${sent.stderr.slice(0, 1500)}`);
-    const receipt = JSON.parse(sent.stdout) as unknown;
-    const taskData = isRecord(receipt) && isRecord(receipt.data) ? (isRecord(receipt.data.task) ? receipt.data.task : receipt.data) : undefined;
-    if (!taskData || typeof taskData.guid !== "string") {
-      return uncertain("Lark accepted task request but returned an unrecognizable receipt.");
+    const sent = await createFeishuTask({
+      stateDir: config.stateDir,
+      summary: data.summary,
+      description: data.description,
+      identity: data.identity as "bot" | "user",
+    });
+    if (!sent.ok) return failed(sent.error ?? "Feishu task creation failed");
+    const guid = sent.data?.task?.guid ?? sent.data?.guid;
+    if (typeof guid !== "string" || !guid) {
+      return uncertain("Feishu accepted task request but returned an unrecognizable receipt.");
     }
-    store.addEvent("lark_task", "Lark task created with receipt.", approval.id, { guid: taskData.guid });
-    return { status: "succeeded", result: { guid: taskData.guid } };
+    store.addEvent("lark_task", "Feishu task created via native Open API with receipt.", approval.id, { guid });
+    return { status: "succeeded", result: { guid } };
   } catch (error) {
-    return uncertain(error instanceof Error ? `Lark task dispatch outcome is unknown: ${error.message}` : "Lark task dispatch outcome is unknown");
+    return uncertain(error instanceof Error ? `Feishu task dispatch outcome is unknown: ${error.message}` : "Feishu task dispatch outcome is unknown");
   }
 }
 

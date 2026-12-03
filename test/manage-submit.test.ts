@@ -28,7 +28,7 @@ function setup(git = false) {
  ensureControlSchema(db);
  db.exec("PRAGMA foreign_keys=ON");
  db
-  .query("INSERT INTO control_works VALUES (?,?,?,?,?,?,?,?,?)")
+  .query("INSERT INTO control_works(work_id,title,source,source_id,state,revision,contract,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)")
   .run("w", "work", "test", "w", "active", 1, null, 1, 1);
  db
   .query(

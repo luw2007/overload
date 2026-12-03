@@ -235,3 +235,51 @@ test("broker journals tool activity 1:1 with Pi tool records, safely, and replay
     rmSync(root, { recursive: true, force: true });
   }
 }, 20000);
+
+test("P1-2: coordinator invocation enforces 6-tool shell-free INV-01 allowlist by default", () => {
+  const root = "/tmp/runtime";
+  const argv = buildPiBrokerInvocation({
+    runtimeRoot: root,
+    metadataPath: join(root, "metadata", "coord.json"),
+    socketPath: join(root, "sockets", "coord.sock"),
+    sessionId: "coord",
+    ownerId: "o",
+    ownerToken: "t",
+    cwd: "/tmp",
+    command: "pi",
+    stderrLimit: 1024,
+    coordinator: { endpoint: "http://127.0.0.1:9999", token: "tok", workId: "w1" },
+  });
+  const toolsIdx = argv.indexOf("--tools");
+  expect(toolsIdx).toBeGreaterThan(0);
+  const tools = argv[toolsIdx + 1]!.split(",");
+  expect(tools).toHaveLength(6);
+  expect(tools).toEqual([
+    "dispatch_topic",
+    "query_topic_status",
+    "propose_memory_patch",
+    "ask_owner_choice",
+    "request_security_gate",
+    "query_schedule_claims",
+  ]);
+  for (const forbidden of ["bash", "shell", "exec", "write", "edit"]) {
+    expect(tools).not.toContain(forbidden);
+  }
+
+  // Controlled test override still strips forbidden shell/write tools
+  const overrideArgv = buildPiBrokerInvocation({
+    runtimeRoot: root,
+    metadataPath: join(root, "metadata", "coord2.json"),
+    socketPath: join(root, "sockets", "coord2.sock"),
+    sessionId: "coord2",
+    ownerId: "o",
+    ownerToken: "t",
+    cwd: "/tmp",
+    command: "pi",
+    stderrLimit: 1024,
+    coordinator: { endpoint: "http://127.0.0.1:9999", token: "tok", workId: "w1" },
+    testAllowedTools: ["dispatch_topic", "bash", "write", "query_topic_status"],
+  });
+  const overrideTools = overrideArgv[overrideArgv.indexOf("--tools") + 1]!.split(",");
+  expect(overrideTools).toEqual(["dispatch_topic", "query_topic_status"]);
+});

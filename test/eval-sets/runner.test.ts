@@ -109,47 +109,25 @@ describe(`eval-sets/${suite.suite}`, () => {
                 ],
               },
             });
-            let onCardAction: ((a: any) => Promise<any>) | undefined;
+            let onCardAction: ((a: any) => Promise<void>) | undefined;
             const channel = new FeishuChannel({
               instanceId: "inst",
               appId: "app",
               appSecret: "sec",
               proactiveStateDir: dir,
               controlPath,
-              createTransport: () => ({
-                async start(handlers: any) {
-                  onCardAction = handlers.onCardAction;
+              createChannel: () => ({
+                on(ev: string, fn: any) {
+                  if (ev === "cardAction") onCardAction = fn;
+                  return () => {};
                 },
-                async stop() {},
-                client: {
-                  im: {
-                    v1: {
-                      message: {
-                        async get() { return { code: 0, data: { items: [] } }; },
-                        async create() { return { code: 0, data: { message_id: "om_s" } }; },
-                        async reply() { return { code: 0, data: { message_id: "om_r" } }; },
-                        async patch() { return { code: 0 }; },
-                      },
-                      messageReaction: {
-                        async create() { return { code: 0, data: { reaction_id: "r" } }; },
-                        async delete() { return { code: 0 }; },
-                      },
-                    },
-                  },
-                  cardkit: {
-                    v1: {
-                      card: {
-                        async create() { return { code: 0, data: { card_id: "card_1" } }; },
-                        async update() { return { code: 0, data: {} }; },
-                        async settings() { return { code: 0, data: {} }; },
-                      },
-                      cardElement: {
-                        async content() { return { code: 0, data: {} }; },
-                      },
-                    },
-                  },
-                  async request() { return { code: 0 }; },
-                },
+                async connect() {},
+                async disconnect() {},
+                async send() { return { messageId: "om_x" }; },
+                async updateCard() {},
+                async addReaction() { return "r"; },
+                async removeReaction() {},
+                rawClient: { im: { v1: { message: { async create() { return { code: 0, data: { message_id: "om_s" } }; }, async reply() { return { code: 0, data: { message_id: "om_r" } }; }, async patch() { return { code: 0 }; } } } } },
               }),
             });
             await channel.start(async () => {});
@@ -199,7 +177,7 @@ describe(`eval-sets/${suite.suite}`, () => {
               body: { elements: [btnRow(act1), btnRow(act2)] },
             });
             let seq = 0;
-            let onCardAction: ((a: any) => Promise<any>) | undefined;
+            let onCardAction: ((a: any) => Promise<void>) | undefined;
             const accepted: any[] = [];
             const channel = new FeishuChannel({
               instanceId: "inst",
@@ -207,16 +185,21 @@ describe(`eval-sets/${suite.suite}`, () => {
               appSecret: "sec",
               proactiveStateDir: dir,
               controlPath,
-              createTransport: () => ({
-                async start(handlers: any) {
-                  onCardAction = handlers.onCardAction;
+              createChannel: () => ({
+                on(ev: string, fn: any) {
+                  if (ev === "cardAction") onCardAction = fn;
+                  return () => {};
                 },
-                async stop() {},
-                client: {
+                async connect() {},
+                async disconnect() {},
+                async send() { return { messageId: "om_x" }; },
+                async updateCard() {},
+                async addReaction() { return "r"; },
+                async removeReaction() {},
+                rawClient: {
                   im: {
                     v1: {
                       message: {
-                        async get() { return { code: 0, data: { items: [] } }; },
                         async create() {
                           seq += 1;
                           return { code: 0, data: { message_id: `om_spawn_${seq}` } };
@@ -224,25 +207,8 @@ describe(`eval-sets/${suite.suite}`, () => {
                         async reply() { return { code: 0, data: { message_id: "om_r" } }; },
                         async patch() { return { code: 0 }; },
                       },
-                      messageReaction: {
-                        async create() { return { code: 0, data: { reaction_id: "r" } }; },
-                        async delete() { return { code: 0 }; },
-                      },
                     },
                   },
-                  cardkit: {
-                    v1: {
-                      card: {
-                        async create() { return { code: 0, data: { card_id: `card_spawn_${seq + 1}` } }; },
-                        async update() { return { code: 0, data: {} }; },
-                        async settings() { return { code: 0, data: {} }; },
-                      },
-                      cardElement: {
-                        async content() { return { code: 0, data: {} }; },
-                      },
-                    },
-                  },
-                  async request() { return { code: 0 }; },
                 },
               }),
             });
@@ -278,6 +244,7 @@ describe(`eval-sets/${suite.suite}`, () => {
             Bun.spawnSync(["git", "-C", repo, "config", "user.email", "eval@example.com"]);
             Bun.spawnSync(["git", "-C", repo, "config", "user.name", "Eval"]);
             Bun.spawnSync(["git", "-C", repo, "config", "commit.gpgsign", "false"]);
+            Bun.spawnSync(["git", "-C", repo, "config", "core.hooksPath", "/dev/null"]);
             writeFileSync(join(repo, "file.txt"), "before\n");
             Bun.spawnSync(["git", "-C", repo, "add", "."]);
             Bun.spawnSync(["git", "-C", repo, "commit", "--no-gpg-sign", "-m", "init"]);

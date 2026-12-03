@@ -1,4 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { FeishuChannel } from "../src/adapters/feishu";
+import { loadFeishuConfig } from "../src/adapters/feishu-config";
+import { parseMechanicalCommand } from "../src/adapters/feishu-router";
+import { FakeFeishuTransport } from "../src/adapters/feishu-test-helpers";
+import { FEISHU_CARD_HARD_LIMIT_BYTES, utf8JsonBytes } from "../src/adapters/cards-v2";
+import { PersonalTopicService } from "../src/personal-agent/topics";
+import { ProactiveStore } from "../src/proactive/store";
+import { redeemExchangeTicket } from "../src/web/auth-tickets";
+import type { ChannelEvent, ChannelMessage } from "../src/adapters/types";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -450,6 +459,461 @@ describe("Wave 3B: feishu.ts createFeishuTransportPortFromClient & routeFeishuIn
       expect(amb.kind).toBe("ambient_observe");
       if (amb.kind === "ambient_observe") expect(amb.ambientWake).toBe(false);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("200p Remediation Closure: P0-4 / P1-1 / P2-1 / P2-2 / P2-3", () => {
+  test("P0-4: FeishuChannel.send sends structured outbound.card and CardKit 2.0 JSON text as interactive with <=28KB budget", async () => {
+    const fake = new FakeFeishuTransport();
+    const channel = new FeishuChannel({
+      appId: "cli_p04",
+      appSecret: "sec_p04",
+      instanceId: "inst_p04",
+      enableOAuthAutoRefresh: false,
+      createTransport: () => fake,
+    });
+    const addr = { instanceId: "inst_p04", tenantId: "t_1", chatId: "oc_p04" };
+    const hugeCard: FeishuCardV2 = {
+      schema: "2.0",
+      config: { update_multi: true, width_mode: "fill" },
+      header: { title: { tag: "plain_text", content: "超大回流卡片" }, template: "blue" },
+      body: {
+        direction: "vertical",
+        elements: [{ tag: "markdown", content: "测试内容 ".repeat(6000) }],
+      },
+    };
+    expect(utf8JsonBytes(hugeCard)).toBeGreaterThan(FEISHU_CARD_HARD_LIMIT_BYTES);
+
+    // 1) Explicit outbound.card
+    const msgWithCard = {
+      deliveryId: "d_p04_1",
+      address: addr,
+      text: "可读降级摘要",
+      card: hugeCard as unknown as Record<string, unknown>,
+    } as ChannelMessage & { card?: Record<string, unknown> };
+    const r1 = await channel.send(msgWithCard);
+    expect(r1.state).toBe("sent");
+    expect(fake.createdCards.length).toBe(1);
+    const createdCard1 = fake.createdCards[0]!.card;
+    expect(createdCard1.schema).toBe("2.0");
+    expect(utf8JsonBytes(createdCard1)).toBeLessThanOrEqual(FEISHU_CARD_HARD_LIMIT_BYTES);
+    expect((fake.sent[0]!.input as Record<string, unknown>).card).toBeDefined();
+
+    // 2) Serialized CardKit 2.0 JSON string in outbound.text
+    const r2 = await channel.send({
+      deliveryId: "d_p04_2",
+      address: addr,
+      text: JSON.stringify(sampleCard()),
+    });
+    expect(r2.state).toBe("sent");
+    expect(fake.createdCards.length).toBe(2);
+    const createdCard2 = fake.createdCards[1]!.card;
+    expect(createdCard2.schema).toBe("2.0");
+    expect((fake.sent[1]!.input as Record<string, unknown>).card).toBeDefined();
+  });
+
+  test("P1-1: spawnTopicThreadTx, V2 gate/mutation cards, and security_gate_decision + revoke_external_message + mutation_receipt_action callbacks", async () => {
+    const dir = makeTempStateDir();
+    const prevAuth = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+    const prevCfg = process.env.OVERLOAD_FEISHU_CONFIG_FILE;
+    try {
+      const cfgPath = join(dir, "feishu.json");
+      saveFeishuConfig(
+        {
+          appId: "cli_p11",
+          appSecret: "sec_p11",
+          ownerOpenId: "ou_owner_p11",
+          ownerChatId: "oc_p11",
+          instanceId: "inst_p11",
+          tenantKey: "t_p11",
+        },
+        { configPath: cfgPath },
+      );
+      delete process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+      process.env.OVERLOAD_FEISHU_CONFIG_FILE = cfgPath;
+
+      const store = new ProactiveStore(dir);
+      const topics = new PersonalTopicService(store);
+      const startedTopic = topics.startTopic({ title: "P1-1 线程事务测试", task: "验证 M0/M1 绑定", invocationId: "inv_p11_1" });
+      if (startedTopic.status !== "started" && startedTopic.status !== "reused") throw new Error("startTopic failed");
+      const topic = { id: startedTopic.topicId };
+      const fake = new FakeFeishuTransport();
+      let seqMsg = 0;
+      fake.send = async (to, input, options = {}) => { fake.sent.push({ to, input, options }); return { messageId: `om_fake_${++seqMsg}` }; };
+      const origReply = fake.client.im.v1.message.reply;
+      fake.client.im.v1.message.reply = async (payload) => { const r = await origReply(payload); return { ...r, data: { ...r.data, thread_id: "omt_spawn_1" } }; };
+      const events: ChannelEvent[] = [];
+      let undoTokenSeen = "";
+      const recalledIds: string[] = [];
+
+      const channel = new FeishuChannel({
+        appId: "cli_p11",
+        appSecret: "sec_p11",
+        instanceId: "inst_p11",
+        proactiveStateDir: dir,
+        db: store.database,
+        enableOAuthAutoRefresh: false,
+        createTransport: () => fake,
+        executeUndo: (token) => {
+          undoTokenSeen = token;
+          return { ok: true, summary: `已回滚变更 ${token}` };
+        },
+        recallTransport: async (extId) => {
+          recalledIds.push(extId);
+          return { ok: true, statusCode: 200 };
+        },
+      });
+      await channel.start(async (ev) => {
+        events.push(ev);
+      });
+
+      // 1) spawnTopicThread -> spawnTopicThreadTx
+      const spawned = await channel.spawnTopicThread(
+        { instanceId: "inst_p11", tenantId: "t_p11", chatId: "oc_p11" },
+        { label: "M0/M1 话题", promptText: "执行测试", uuid: "u_spawn_1", topicId: topic.id, db: store.database },
+      );
+      expect(spawned.rootMessageId.startsWith("om_")).toBe(true);
+      const refreshedTopic = topics.getTopicDetail(topic.id)!.topic;
+      expect(refreshedTopic.feishuRootOmId).toBe(spawned.rootMessageId);
+
+      // 2) sendSecurityGateCard & sendMutationReceiptCard
+      const gateReceipt = await channel.sendSecurityGateCard(
+        { instanceId: "inst_p11", tenantId: "t_p11", chatId: "oc_p11" },
+        {
+          cardId: "card_gate_1",
+          itemId: "item_gate_1",
+          approvalId: "appr_gate_1",
+          targetVersion: 2,
+          title: "删除生产配置",
+          humanConclusion: "请求执行高危删除",
+          canonicalTarget: "/etc/prod.conf",
+          expiresAt: Date.now() + 60_000,
+          evidenceDetails: ["diff: -10 lines"],
+        },
+      );
+      expect(gateReceipt.state).toBe("sent");
+      const mutReceipt = await channel.sendMutationReceiptCard(
+        { instanceId: "inst_p11", tenantId: "t_p11", chatId: "oc_p11" },
+        {
+          cardId: "card_mut_1",
+          mutationId: "mut_1",
+          resourceLabel: "MEMORY.md",
+          fromRevision: 3,
+          toRevision: 4,
+          summary: "追加偏好规则",
+        },
+      );
+      expect(mutReceipt.state).toBe("sent");
+
+      // 3) V2 security_gate_decision callback
+      const gateToast = await fake.emit("cardAction", {
+        messageId: "om_gate_msg",
+        chatId: "oc_p11",
+        operator: { openId: "ou_owner_p11" },
+        action: {
+          value: {
+            kind: "security_gate_decision",
+            cardId: "card_gate_1",
+            itemId: "item_gate_1",
+            approvalId: "appr_gate_1",
+            targetVersion: 2,
+            answer: "approve",
+            grantScope: "once",
+          },
+        },
+        raw: { header: { event_id: "ev_gate_1", tenant_key: "t_p11" } },
+      });
+      expect(gateToast?.toast?.type).toBe("success");
+      expect(events.some((e) => e.kind === "decision" && e.itemId === "item_gate_1")).toBe(true);
+
+      // 4) V2 revoke_external_message callback -> message-recaller.ts
+      const task = store.createTask({ title: "外发任务", description: "测试外发撤回" });
+      const appr = store.createApproval(task.id, { kind: "deliver_local", payload: { to: "oc_p11" } });
+      store.recordExternalMessageReceipt({
+        approvalId: appr.id,
+        externalMessageId: "om_ext_recall_1",
+        targetChatId: "oc_p11",
+        sentAt: new Date().toISOString(),
+      });
+      const recallToast = await fake.emit("cardAction", {
+        messageId: "om_gate_msg",
+        chatId: "oc_p11",
+        operator: { openId: "ou_owner_p11" },
+        action: {
+          value: {
+            kind: "revoke_external_message",
+            approvalId: appr.id,
+            externalMessageId: "om_ext_recall_1",
+          },
+        },
+        raw: { header: { event_id: "ev_recall_1", tenant_key: "t_p11" } },
+      });
+      expect(recallToast?.toast?.type).toBe("success");
+      expect(recalledIds).toEqual(["om_ext_recall_1"]);
+
+      // Second recall click is idempotently deduplicated
+      const recallToast2 = await fake.emit("cardAction", {
+        messageId: "om_gate_msg",
+        chatId: "oc_p11",
+        operator: { openId: "ou_owner_p11" },
+        action: {
+          value: {
+            kind: "revoke_external_message",
+            approvalId: appr.id,
+            externalMessageId: "om_ext_recall_1",
+          },
+        },
+        raw: { header: { event_id: "ev_recall_2", tenant_key: "t_p11" } },
+      });
+      expect(recallToast2?.toast?.type).toBe("info");
+      expect(recalledIds.length).toBe(1);
+
+      // 5) mutation_receipt_action callback -> buildMutationReceiptCardV2(reverted: true)
+      const undoToast = await fake.emit("cardAction", {
+        messageId: "om_mut_msg",
+        chatId: "oc_p11",
+        operator: { openId: "ou_owner_p11" },
+        action: {
+          value: {
+            kind: "mutation_receipt_action",
+            mutationId: "mut_1",
+            resourceLabel: "MEMORY.md",
+            fromRevision: 3,
+            toRevision: 4,
+          },
+        },
+        raw: { header: { event_id: "ev_undo_1", tenant_key: "t_p11" } },
+      });
+      expect(undoToast?.toast?.type).toBe("success");
+      expect(undoTokenSeen).toBe("mut_1");
+      const lastPatch = fake.patches[fake.patches.length - 1]!;
+      expect(JSON.stringify(lastPatch.card)).toContain("变更已撤销");
+
+      await channel.stop();
+      store.close();
+    } finally {
+      if (prevAuth === undefined) delete process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+      else process.env.OVERLOAD_CHANNEL_AUTH_FILE = prevAuth;
+      if (prevCfg === undefined) delete process.env.OVERLOAD_FEISHU_CONFIG_FILE;
+      else process.env.OVERLOAD_FEISHU_CONFIG_FILE = prevCfg;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("P2-1: User OAuth 10m background auto-refresh persists token, cleans timer on stop(), and fetches history messages", async () => {
+    const dir = makeTempStateDir();
+    try {
+      const cfgPath = join(dir, "feishu.json");
+      saveFeishuConfig(
+        {
+          appId: "cli_oauth",
+          appSecret: "sec_oauth",
+          ownerOpenId: "ou_owner",
+          oauth: {
+            userAccessToken: "u_old_token",
+            refreshToken: "r_old_token",
+            expiresAt: Date.now() + 60_000, // expiring within 10m buffer
+          },
+        },
+        { configPath: cfgPath },
+      );
+
+      let refreshCalls = 0;
+      const fake = new FakeFeishuTransport();
+      const channel = new FeishuChannel({
+        appId: "cli_oauth",
+        appSecret: "sec_oauth",
+        instanceId: "inst_oauth",
+        createTransport: () => fake,
+        oauthConfigOptions: { configPath: cfgPath },
+        oauthRefreshIntervalMs: 30,
+        oauthRefreshFn: async ({ refreshToken, nowMs }) => {
+          refreshCalls++;
+          return {
+            userAccessToken: `u_refreshed_${refreshCalls}`,
+            refreshToken: `${refreshToken}_next`,
+            expiresAt: nowMs + 7200_000,
+          };
+        },
+        oauthFetchImpl: (async (_url: string, init?: RequestInit) => {
+          const authHeader = (init?.headers as Record<string, string>)?.Authorization ?? "";
+          expect(authHeader).toMatch(/^Bearer u_refreshed_/);
+          return new Response(
+            JSON.stringify({
+              code: 0,
+              data: {
+                items: [
+                  {
+                    message_id: "om_hist_1",
+                    chat_id: "oc_hist",
+                    msg_type: "text",
+                    create_time: "1733200000000",
+                    sender: { id: "ou_sender_1", sender_type: "user" },
+                    body: { content: JSON.stringify({ text: "历史上下文消息" }) },
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }) as unknown as typeof fetch,
+      });
+
+      await channel.start(async () => {});
+      await new Promise((r) => setTimeout(r, 80));
+      await channel.stop();
+
+      const callsAfterStop = refreshCalls;
+      expect(callsAfterStop).toBeGreaterThanOrEqual(1);
+      const persisted = loadFeishuConfig({ configPath: cfgPath });
+      expect(persisted?.oauth?.userAccessToken).toMatch(/^u_refreshed_/);
+
+      // Verify timer stopped cleanly (no further refreshes after stop)
+      await new Promise((r) => setTimeout(r, 80));
+      expect(refreshCalls).toBe(callsAfterStop);
+
+      // Verify User OAuth history plane fetch
+      const history = await channel.fetchChatHistory("oc_hist", { pageSize: 10 });
+      expect(history.ok).toBe(true);
+      if (history.ok) {
+        expect(history.messages.length).toBe(1);
+        expect(history.messages[0]!.messageId).toBe("om_hist_1");
+        expect(history.messages[0]!.text).toBe("历史上下文消息");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("P2-2 & P2-3: Business group silent ambient/VIP persistence (0 group replies) + /manager HMAC deep link & triage_now", async () => {
+    const dir = makeTempStateDir();
+    const prevAuth = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+    const prevCfg = process.env.OVERLOAD_FEISHU_CONFIG_FILE;
+    try {
+      const cfgPath = join(dir, "feishu.json");
+      saveFeishuConfig(
+        {
+          appId: "cli_p2",
+          appSecret: "sec_p2",
+          ownerOpenId: "ou_owner_p2",
+          ownerChatId: "oc_dm_p2",
+          instanceId: "inst_p2",
+          tenantKey: "t_p2",
+          followOpenIds: ["ou_vip_p2"],
+        },
+        { configPath: cfgPath },
+      );
+      delete process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+      process.env.OVERLOAD_FEISHU_CONFIG_FILE = cfgPath;
+
+      const store = new ProactiveStore(dir);
+      const fake = new FakeFeishuTransport();
+      const channel = new FeishuChannel({
+        appId: "cli_p2",
+        appSecret: "sec_p2",
+        instanceId: "inst_p2",
+        proactiveStateDir: dir,
+        db: store.database,
+        webBaseUrl: "http://127.0.0.1:4870",
+        followOpenIds: ["ou_vip_p2"],
+        enableOAuthAutoRefresh: false,
+        createTransport: () => fake,
+      });
+      await channel.start(async () => {});
+
+      // P2-2a: Ambient non-mention message in group -> persisted silently, 0 replies
+      await fake.emit("message", {
+        messageId: "om_amb_1",
+        chatId: "oc_biz_group",
+        chatType: "group",
+        senderId: "ou_colleague",
+        content: "今天发布窗口定在晚上 8 点",
+        createTime: Date.now(),
+        mentionedBot: false,
+        raw: { header: { event_id: "ev_amb_1", tenant_key: "t_p2" } },
+      });
+
+      // P2-2b: VIP non-mention message in group -> persisted with isVip + feishu_vip_signal event, 0 replies
+      await fake.emit("message", {
+        messageId: "om_vip_1",
+        chatId: "oc_biz_group",
+        chatType: "group",
+        senderId: "ou_vip_p2",
+        content: "请优先对齐 Q4 架构评审结论",
+        createTime: Date.now(),
+        mentionedBot: false,
+        raw: { header: { event_id: "ev_vip_1", tenant_key: "t_p2" } },
+      });
+
+      expect(fake.sent.length).toBe(0); // Strict zero group spam!
+      const obs = store.listObservations(20);
+      expect(obs.some((o) => o.externalId === "om_amb_1")).toBe(true);
+      const vipObs = obs.find((o) => o.externalId === "om_vip_1");
+      expect(vipObs).toBeDefined();
+      expect((vipObs?.metadata as Record<string, unknown>)?.isVip).toBe(true);
+      expect(store.getSetting("feishu:ambient_cursor:oc_biz_group")).toBeTruthy();
+      expect(store.listEvents(20).some((e) => e.kind === "feishu_vip_signal")).toBe(true);
+
+      // P2-3a: Router parses /manager & /triage_now
+      expect(parseMechanicalCommand("/manager")?.command).toBe("manager");
+      expect(parseMechanicalCommand("/triage_now")?.command).toBe("triage_now");
+      expect(parseMechanicalCommand("/triage")?.command).toBe("triage_now");
+
+      // P2-3b: Owner /manager -> JSON 2.0 summary card with HMAC exchange ticket deep link
+      await fake.emit("message", {
+        messageId: "om_mgr_1",
+        chatId: "oc_dm_p2",
+        chatType: "p2p",
+        senderId: "ou_owner_p2",
+        content: "/manager",
+        createTime: Date.now(),
+        mentionedBot: false,
+        raw: { header: { event_id: "ev_mgr_1", tenant_key: "t_p2" } },
+      });
+      expect(fake.createdCards.length).toBe(1);
+      const mgrCardRaw = JSON.stringify(fake.createdCards[0]!.card);
+      expect(mgrCardRaw).toContain("/auth/exchange?ticket=");
+      expect(mgrCardRaw).toContain("triage_now");
+      const ticketMatch = /\/auth\/exchange\?ticket=([^"\s&]+)/.exec(mgrCardRaw);
+      expect(ticketMatch).not.toBeNull();
+      const redeemed = redeemExchangeTicket(store.database, decodeURIComponent(ticketMatch![1]!));
+      expect(redeemed.ok).toBe(true);
+
+      // P2-3c: Owner /triage_now command -> immediate triage convergence & receipt card
+      await fake.emit("message", {
+        messageId: "om_triage_1",
+        chatId: "oc_dm_p2",
+        chatType: "p2p",
+        senderId: "ou_owner_p2",
+        content: "/triage_now",
+        createTime: Date.now(),
+        mentionedBot: false,
+        raw: { header: { event_id: "ev_triage_1", tenant_key: "t_p2" } },
+      });
+      expect(fake.createdCards.length).toBe(2);
+      expect(JSON.stringify(fake.createdCards[1]!.card)).toContain("即时分诊收敛回执");
+      expect(store.listEvents(20).some((e) => e.kind === "triage_now_executed")).toBe(true);
+
+      // P2-3d: triage_now card button action -> returns success toast & sends receipt card
+      const triageToast = await fake.emit("cardAction", {
+        messageId: "om_mgr_card",
+        chatId: "oc_dm_p2",
+        operator: { openId: "ou_owner_p2" },
+        action: { value: { kind: "triage_now", action: "triage_now", chatId: "oc_dm_p2" } },
+        raw: { header: { event_id: "ev_triage_btn_1", tenant_key: "t_p2" } },
+      });
+      expect(triageToast?.toast?.type).toBe("success");
+      expect(fake.createdCards.length).toBe(3);
+
+      await channel.stop();
+      store.close();
+    } finally {
+      if (prevAuth === undefined) delete process.env.OVERLOAD_CHANNEL_AUTH_FILE;
+      else process.env.OVERLOAD_CHANNEL_AUTH_FILE = prevAuth;
+      if (prevCfg === undefined) delete process.env.OVERLOAD_FEISHU_CONFIG_FILE;
+      else process.env.OVERLOAD_FEISHU_CONFIG_FILE = prevCfg;
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { PersonalMemoryStore } from "../src/personal-agent/memory";
 import { issueExchangeTicket } from "../src/web/auth-tickets";
-import { createOverloadV2WebHandler, WEB_OPERATOR_COOKIE } from "../src/web/server";
+import { authorizeTakeoverUpgradeRequest, createOverloadV2WebHandler, startWebServer, WEB_OPERATOR_COOKIE } from "../src/web/server";
 import { TakeoverProxyPool } from "../src/web/takeover-proxy";
 import {
   renderGovernanceView,
@@ -269,5 +269,119 @@ describe("Wave 3B Thin Wiring: createOverloadV2WebHandler E2E Pipeline", () => {
     });
     expect(html).toContain('data-session-id="handle_xyz_01"');
     expect(html).toContain('href="http://127.0.0.1:4173/takeover/handle_xyz_01"');
+  });
+});
+
+
+describe("P0-3: /takeover/:handle WebSocket upgrade operator authentication", () => {
+  test("rejects unauthenticated or replayed WS upgrades with 401 and accepts valid session cookie or single-use ticket", async () => {
+    const db = new Database(":memory:");
+    let now = 1_764_662_500_000;
+    const authOptions = {
+      operatorToken: OPERATOR_TOKEN,
+      actor: "owner",
+      cookieName: WEB_OPERATOR_COOKIE,
+      strictOriginForCookie: true,
+    };
+
+    // 1) Unauthenticated upgrade -> 401
+    const unauth = authorizeTakeoverUpgradeRequest(
+      new Request(`${ORIGIN}/takeover/deadbeef/websockify`, { headers: { upgrade: "websocket" } }),
+      db,
+      authOptions,
+      { hmacSecret: HMAC_SECRET, nowMs: now },
+    );
+    expect(unauth.ok).toBe(false);
+    if (!unauth.ok) expect(unauth.response.status).toBe(401);
+
+    // 2) Valid operator cookie -> allowed
+    const byCookie = authorizeTakeoverUpgradeRequest(
+      new Request(`${ORIGIN}/takeover/deadbeef/websockify?resize=scale`, {
+        headers: { upgrade: "websocket", cookie: `${WEB_OPERATOR_COOKIE}=${OPERATOR_TOKEN}` },
+      }),
+      db,
+      authOptions,
+      { hmacSecret: HMAC_SECRET, nowMs: now },
+    );
+    expect(byCookie.ok).toBe(true);
+    if (byCookie.ok) {
+      expect(byCookie.method).toBe("session");
+      expect(byCookie.sanitizedSearch).toBe("?resize=scale");
+    }
+
+    // 3) Single-use exchange ticket -> allowed once with ticket stripped, replay -> 401
+    const issued = issueExchangeTicket(db, {
+      targetPath: "/governance",
+      focusRef: "takeover:deadbeef",
+      nowMs: now,
+      hmacSecret: HMAC_SECRET,
+    });
+    const ticketUrl = `${ORIGIN}/takeover/deadbeef/websockify?ticket=${encodeURIComponent(issued.ticket)}&resize=remote`;
+    const byTicket = authorizeTakeoverUpgradeRequest(
+      new Request(ticketUrl, { headers: { upgrade: "websocket" } }),
+      db,
+      authOptions,
+      { hmacSecret: HMAC_SECRET, nowMs: now + 1000 },
+    );
+    expect(byTicket.ok).toBe(true);
+    if (byTicket.ok) {
+      expect(byTicket.method).toBe("ticket");
+      expect(byTicket.sanitizedSearch).toBe("?resize=remote");
+    }
+
+    const replayTicket = authorizeTakeoverUpgradeRequest(
+      new Request(ticketUrl, { headers: { upgrade: "websocket" } }),
+      db,
+      authOptions,
+      { hmacSecret: HMAC_SECRET, nowMs: now + 2000 },
+    );
+    expect(replayTicket.ok).toBe(false);
+    if (!replayTicket.ok) expect(replayTicket.response.status).toBe(401);
+
+    // 4) Live startWebServer rejects unauthenticated WebSocket upgrade with 401 before calling srv.upgrade
+    const pool = new TakeoverProxyPool();
+    const session = pool.createSession({
+      topicId: "topic-ws-auth",
+      upstreamUrl: "http://127.0.0.1:5901",
+      upstreamSecret: "vnc-secret-ws",
+    });
+    const srv = startWebServer({
+      db,
+      port: 0,
+      operatorToken: OPERATOR_TOKEN,
+      hmacSecret: HMAC_SECRET,
+      takeoverPool: pool,
+    });
+    try {
+      const http = await import("node:http");
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = http.request({
+          host: "127.0.0.1",
+          port: srv.port,
+          path: `/takeover/${session.sessionHandle}/websockify`,
+          method: "GET",
+          headers: {
+            Upgrade: "websocket",
+            Connection: "Upgrade",
+            "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Version": "13",
+          },
+        });
+        req.on("response", (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        });
+        req.on("upgrade", (_res, socket) => {
+          socket.destroy();
+          resolve(101);
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      expect(status).toBe(401);
+    } finally {
+      srv.stop(true);
+      db.close();
+    }
   });
 });

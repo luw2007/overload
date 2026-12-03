@@ -41,9 +41,13 @@ test("MAN-28: prepareHandoffWorkspace captures root/head/status/patch and writes
   dirs.push(repo);
 
   git(repo, ["init", "-q"]);
+  git(repo, ["config", "core.hooksPath", "/dev/null"]);
+  git(repo, ["config", "commit.gpgsign", "false"]);
+  git(repo, ["config", "user.name", "t"]);
+  git(repo, ["config", "user.email", "t@e"]);
   await writeFile(join(repo, "a.txt"), "one\n");
-  git(repo, ["-c", "user.name=t", "-c", "user.email=t@e", "add", "a.txt"]);
-  git(repo, ["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "init"]);
+  git(repo, ["add", "a.txt"]);
+  git(repo, ["commit", "-qm", "init"]);
   const head = git(repo, ["rev-parse", "HEAD"]);
 
   // Tracked, unstaged modification -> non-empty working-tree diff vs HEAD.
@@ -83,9 +87,13 @@ test("MAN-28: prepareHandoffWorkspace rejects a dirty tree with untracked files"
   dirs.push(repo);
 
   git(repo, ["init", "-q"]);
+  git(repo, ["config", "core.hooksPath", "/dev/null"]);
+  git(repo, ["config", "commit.gpgsign", "false"]);
+  git(repo, ["config", "user.name", "t"]);
+  git(repo, ["config", "user.email", "t@e"]);
   await writeFile(join(repo, "a.txt"), "one\n");
-  git(repo, ["-c", "user.name=t", "-c", "user.email=t@e", "add", "a.txt"]);
-  git(repo, ["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "init"]);
+  git(repo, ["add", "a.txt"]);
+  git(repo, ["commit", "-qm", "init"]);
 
   // Untracked file that is never added.
   await writeFile(join(repo, "untracked.txt"), "nope\n");

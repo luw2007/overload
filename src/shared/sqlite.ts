@@ -81,9 +81,17 @@ function validEnvPath(value: string | undefined): string | undefined {
   return trimmed;
 }
 
+export function resolveOverloadStateDir(customStateDir?: string | null): string {
+  const explicit = customStateDir ? validEnvPath(customStateDir) : undefined;
+  if (explicit) return resolve(explicit);
+  const envDir = validEnvPath(process.env.OVERLOAD_STATE_DIR);
+  if (envDir) return resolve(envDir);
+  return join(homedir(), ".overload");
+}
+
 export function resolveControlDbPath(
   explicitPath?: string | null,
-  options?: { preferOrchestratorEnv?: boolean; caller?: string },
+  options?: { preferOrchestratorEnv?: boolean; caller?: string; stateDir?: string },
 ): string {
   const caller = options?.caller ?? "openControl";
   if (explicitPath === null || explicitPath === "" || explicitPath === "undefined" || explicitPath === "null") {
@@ -103,7 +111,7 @@ export function resolveControlDbPath(
   if (answersEnv) return answersEnv;
   const orchFallback = validEnvPath(process.env.OVERLOAD_ORCHESTRATOR_PATH);
   if (orchFallback) return orchFallback;
-  const overloadDir = join(homedir(), ".overload");
+  const overloadDir = resolveOverloadStateDir(options?.stateDir);
   const legacyAnswers = join(overloadDir, "orchestrator-answers.db");
   const canonicalControl = join(overloadDir, "control.db");
   if (existsSync(canonicalControl) && !existsSync(legacyAnswers)) return canonicalControl;

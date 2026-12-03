@@ -7,6 +7,7 @@ import { Database } from "bun:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { probeFeishuCardKitPermission, type FeishuRawClient } from "../adapters/feishu-helpers";
+import { resolveControlDbPath, resolveOverloadStateDir } from "../shared/sqlite";
 import { STALL_PROFILE_MS } from "../shared/types";
 import { defaultExecutor, type Executor } from "../shared/jump";
 import { inspectPluginHealth, loadPlugins } from "../plugins/registry";
@@ -29,13 +30,15 @@ export type DoctorDeps = {
 };
 
 export function defaultDoctorDeps(): DoctorDeps {
-  const overloadRoot = process.env.OVERLOAD_LEDGER_PATH
-    ? join(process.env.OVERLOAD_LEDGER_PATH, "..")
-    : join(homedir(), ".overload");
+  const overloadRoot = process.env.OVERLOAD_STATE_DIR?.trim()
+    ? resolveOverloadStateDir(process.env.OVERLOAD_STATE_DIR)
+    : process.env.OVERLOAD_LEDGER_PATH
+      ? join(process.env.OVERLOAD_LEDGER_PATH, "..")
+      : resolveOverloadStateDir();
   return {
     ledgerPath: process.env.OVERLOAD_LEDGER_PATH ?? join(overloadRoot, "ledger.db"),
     overloadRoot,
-    controlPath: process.env.OVERLOAD_ANSWERS_PATH ?? join(overloadRoot, "orchestrator-answers.db"),
+    controlPath: resolveControlDbPath(undefined, { stateDir: overloadRoot }),
     extensionTargets: [
       { label: "pi", path: join(homedir(), ".pi", "agent", "extensions", "overload.ts") },
       { label: "omp", path: join(homedir(), ".omp", "agent", "extensions", "overload.ts") },
@@ -121,6 +124,44 @@ async function checkKeepAlive(deps: DoctorDeps, label: string): Promise<CheckRes
   if (!info.ok) return { status: "FAIL", label: `launchd:${label}`, detail: info.error ?? "not loaded" };
   if (info.state === "running") return { status: "OK", label: `launchd:${label}`, detail: "running" };
   return { status: "FAIL", label: `launchd:${label}`, detail: `state=${info.state ?? "unknown"}` };
+}
+
+/** Checks app.overload.feishu LaunchAgent status and Feishu app config presence. */
+async function checkFeishuDaemon(deps: DoctorDeps): Promise<CheckResult[]> {
+  const appFile = process.env.FEISHU_APP_FILE ?? join(deps.overloadRoot, "feishu-app.json");
+  const [feishuJob, appFileInfo] = await Promise.all([
+    launchctlPrint(deps, "feishu"),
+    deps.stat(appFile),
+  ]);
+  const out: CheckResult[] = [];
+  if (feishuJob.ok) {
+    out.push(
+      feishuJob.state === "running"
+        ? { status: "OK", label: "launchd:feishu", detail: "running" }
+        : { status: "FAIL", label: "launchd:feishu", detail: `state=${feishuJob.state ?? "unknown"}` },
+    );
+  } else if (appFileInfo) {
+    out.push({
+      status: "FAIL",
+      label: "launchd:feishu",
+      detail: `${feishuJob.error ?? "not loaded"} (feishu-app.json configured; run scripts/install-launchd.sh)`,
+    });
+  } else {
+    out.push({
+      status: "WARN",
+      label: "launchd:feishu",
+      detail: `${feishuJob.error ?? "not loaded"} (Feishu daemon not configured)`,
+    });
+  }
+  if (appFileInfo) {
+    const mode = appFileInfo.mode & 0o777;
+    out.push(
+      mode === 0o600
+        ? { status: "OK", label: "feishu:config", detail: `${appFile} (0600)` }
+        : { status: "WARN", label: "feishu:config", detail: `${appFile} mode ${mode.toString(8)} (expected 0600)` },
+    );
+  }
+  return out;
 }
 
 /** maintenance/pull/pulse are StartInterval jobs: "not running" between ticks is
@@ -272,6 +313,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<{ checks: CheckResult
   const checks: CheckResult[] = [ledgerResult];
   for (const target of deps.extensionTargets) checks.push(await checkExtension(deps, target));
   for (const label of KEEPALIVE_LABELS) checks.push(await checkKeepAlive(deps, label));
+  checks.push(...await checkFeishuDaemon(deps));
   checks.push(await checkInterval(deps, "maintenance", "FAIL"));
   checks.push(await checkInterval(deps, "pull", "WARN"));
   checks.push(await checkHeartbeat(deps, "ingest", join(deps.overloadRoot, "ingest.heartbeat"), INGEST_HEARTBEAT_MAX_AGE_MS, "FAIL"));

@@ -11,6 +11,11 @@ import {
   type ProcessIdentity,
   type ProcessLiveness,
 } from "./pi-broker-lock";
+import {
+  COORDINATOR_TOOL_ALLOWLIST,
+  FORBIDDEN_COORDINATOR_TOOLS,
+  buildCoordinatorToolProfile,
+} from "../personal-agent/coordinator-profile";
 import type { CommandReceipt, RuntimeEvent, SessionReference } from "./types";
 
 export {
@@ -105,6 +110,8 @@ export type PiBrokerConfig = {
   approvalRoot?:string;
   permissionSecret?:string;
   profilePath?:string;
+  /** Controlled test-only override for coordinator tool list; production defaults to the 6-tool INV-01 allowlist. */
+  testAllowedTools?: readonly string[];
 };
 
 export type BrokerMetadata = PiBrokerConfig & { pid: number; brokerIdentity?:ProcessIdentity;childIdentity?:ProcessIdentity;state: "starting" | "running" | "stopped"; stderrTail?: string; exitCode?: number; updatedAt: number };
@@ -121,7 +128,14 @@ export function buildPiBrokerInvocation(config: PiBrokerConfig): string[] {
   if (config.provider) argv.push("--provider", config.provider);
   if (config.model) argv.push("--model", config.model);
   if (config.sessionFile) argv.push("--session", config.sessionFile);
-  if (config.coordinator || config.readOnly) argv.push("--tools", config.coordinator ? "read,grep,find,ls,coordinator_dispatch,coordinator_status,coordinator_review,coordinator_deliver,personal_memory,personal_topic,personal_goal,personal_upcoming,personal_outcome,personal_pulse" : "read,grep,find,ls");
+  if (config.coordinator) {
+    const allowed = config.testAllowedTools?.length
+      ? config.testAllowedTools.filter((t) => !(FORBIDDEN_COORDINATOR_TOOLS as readonly string[]).includes(t.trim().toLowerCase()))
+      : buildCoordinatorToolProfile(COORDINATOR_TOOL_ALLOWLIST).tools;
+    argv.push("--tools", allowed.join(","));
+  } else if (config.readOnly) {
+    argv.push("--tools", "read,grep,find,ls");
+  }
   if (config.coordinator) argv.push("-e", join(import.meta.dir, "../extension/coordinator.ts"));
   if (config.profilePath && existsSync(config.profilePath)) argv.push("--append-system-prompt", config.profilePath);
   return argv;

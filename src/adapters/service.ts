@@ -46,8 +46,10 @@ import type { AttentionItem } from "../control/types";
 import type { StaleRecoveryPlan } from "../personal-agent/session-recovery";
 import {
  cancelSessionProcessGroupOp,
+ executeStaleRecoveriesOp,
  planStaleRecoveriesOp,
  reconcileOutcomeReturnPathsOp,
+ type StaleRecoveryExecutionResult,
 } from "./service-lifecycle-bridge";
 import {
   markProgressDegraded,
@@ -130,7 +132,7 @@ export class AdapterService {
   ).all(now) as Array<{ conversation_id: string; expected_session_id: string | null }>;
   for (const row of lostRows)
    this.finalizeLostRuntime(row.conversation_id, row.expected_session_id, "owner_lost_before_receipt", true);
-  this.planStaleRecoveries(now);
+  await this.reconcileStaleRecoveries(now);
   this.db.run(
    "UPDATE channel_deliveries SET state='unknown',reason='delivery_receipt_lost' WHERE state='sending'",
   );
@@ -880,6 +882,7 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
    Date.now() + 30000,
    this.token,
   ]);
+  await this.reconcileStaleRecoveries(this.clock());
   const conversations = this.db.query("SELECT id FROM conversations").all() as {
    id: string;
   }[];
@@ -949,6 +952,9 @@ private grantCommand(event: Extract<ChannelEvent, { kind: "message" }>, owner: s
  }
  planStaleRecoveries(nowMs = this.clock(), staleAfterMs = 60_000): StaleRecoveryPlan {
   return planStaleRecoveriesOp(this.db, nowMs, staleAfterMs);
+ }
+ async reconcileStaleRecoveries(nowMs = this.clock(), staleAfterMs = 60_000): Promise<StaleRecoveryExecutionResult> {
+  return executeStaleRecoveriesOp({ db: this.db, nowMs, staleAfterMs, handles: this.handles });
  }
  private async reconcileOutcomeReturnPaths(): Promise<void> {
   if (this.stopping) return;

@@ -94,7 +94,6 @@ function sourceItemsFingerprint(items: SignalItem[]): string {
 
 const LOCAL_BIN_DIR = join(homedir(), ".local", "bin");
 const BUN_BIN_DIR = join(homedir(), ".bun", "bin");
-const LARK_CLI = existsSync(join(LOCAL_BIN_DIR, "lark-cli")) ? join(LOCAL_BIN_DIR, "lark-cli") : "lark-cli";
 const GH_CLI = existsSync("/opt/homebrew/bin/gh") ? "/opt/homebrew/bin/gh" : "gh";
 const GIT_CLI = "/usr/bin/git";
 const HIGH_SIGNAL_GH_REASONS = new Set(["mention", "review_requested", "assign", "author", "team_mention"]);
@@ -162,11 +161,13 @@ function clip(s: unknown, max = 220): string {
 async function collectCalendar(now: Date): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
   const start = new Date(now.getTime() - 2 * 3600_000);
   const end = new Date(now.getTime() + 28 * 3600_000);
-  const res = await execCmd([LARK_CLI, "calendar", "+agenda", "--start", rfc3339Local(start), "--end", rfc3339Local(end), "--as", "user", "--format", "json"]);
-  if (!res.ok) return { summary: { source: "calendar", ok: false, count: 0, error: clip(res.stderr || res.stdout, 160) }, items: [] };
-  const parsed = parseJson(res.stdout) as Record<string, unknown>;
-  const data = (parsed?.data ?? parsed) as Record<string, unknown>;
-  const events = asArray(data?.events ?? data?.items ?? parsed);
+  const res = await fetchFeishuCalendarAgenda({
+    startSec: Math.floor(start.getTime() / 1000),
+    endSec: Math.floor(end.getTime() / 1000),
+  });
+  if (!res.ok) return { summary: { source: "calendar", ok: false, count: 0, error: clip(res.error ?? "calendar_unavailable", 160) }, items: [] };
+  const data = (res.data ?? {}) as Record<string, unknown>;
+  const events = asArray(data?.events ?? data?.items);
   const items: SignalItem[] = events.slice(0, 15).map((ev, i) => {
     const st = (ev.start_time as Record<string, unknown> | undefined)?.datetime ?? ev.start_time ?? "";
     const et = (ev.end_time as Record<string, unknown> | undefined)?.datetime ?? ev.end_time ?? "";
@@ -197,16 +198,13 @@ async function collectMessages(
       ? Math.max(defaultStartMs, parsedCursor - 60_000)
       : defaultStartMs;
   const start = new Date(startMs);
-  const res = await execCmd([
-    LARK_CLI, "im", "+messages-search",
-    "--start", rfc3339Local(start),
-    "--end", rfc3339Local(now),
-    "--as", "user", "--format", "json",
-  ], 35_000);
-  if (!res.ok) return { summary: { source: "messages", ok: false, count: 0, error: clip(res.stderr || res.stdout, 160) }, items: [] };
-  const parsed = parseJson(res.stdout) as Record<string, unknown>;
-  const data = (parsed?.data ?? parsed) as Record<string, unknown>;
-  return parseMessageSignals(asArray(data?.messages ?? data?.items ?? parsed), filters, urgentMentions);
+  const res = await fetchFeishuRecentMessages({
+    startSec: Math.floor(start.getTime() / 1000),
+    endSec: Math.floor(now.getTime() / 1000),
+  });
+  if (!res.ok) return { summary: { source: "messages", ok: false, count: 0, error: clip(res.error ?? "messages_unavailable", 160) }, items: [] };
+  const data = (res.data ?? {}) as Record<string, unknown>;
+  return parseMessageSignals(asArray(data?.messages ?? data?.items), filters, urgentMentions);
 }
 
 export function parseMessageSignals(
@@ -248,13 +246,12 @@ export function parseMessageSignals(
 }
 
 async function collectMail(now: Date, windowHours: number): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
-  const start = new Date(now.getTime() - windowHours * 3600_000);
-  const filter = JSON.stringify({ time_range: { start_time: rfc3339Local(start), end_time: rfc3339Local(now) } });
-  const res = await execCmd([LARK_CLI, "mail", "+triage", "--as", "user", "--format", "json", "--filter", filter], 35_000);
-  if (!res.ok) return { summary: { source: "mail", ok: false, count: 0, error: clip(res.stderr || res.stdout, 160) }, items: [] };
-  const parsed = parseJson(res.stdout) as Record<string, unknown>;
-  const data = (parsed?.data ?? parsed) as Record<string, unknown>;
-  const mails = asArray(data?.messages ?? data?.items ?? parsed);
+  void now;
+  void windowHours;
+  const res = await fetchFeishuMailMessages({ pageSize: 20 });
+  if (!res.ok) return { summary: { source: "mail", ok: false, count: 0, error: clip(res.error ?? "mail_unavailable", 160) }, items: [] };
+  const data = (res.data ?? {}) as Record<string, unknown>;
+  const mails = asArray(data?.messages ?? data?.items);
   const items: SignalItem[] = mails.slice(0, 15).map((m, i) => ({
     id: `mail:${clip(m.message_id ?? m.id ?? i, 80)}`,
     source: "mail",
@@ -266,14 +263,10 @@ async function collectMail(now: Date, windowHours: number): Promise<{ summary: S
 }
 
 async function collectTasks(): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
-  let res = await execCmd([LARK_CLI, "task", "+get-my-tasks", "--complete=false", "--page-limit", "20", "--as", "user", "--format", "json"], 25_000);
-  if (!res.ok) {
-    res = await execCmd([LARK_CLI, "task", "+get-related-tasks", "--include-complete=false", "--page-limit", "20", "--as", "user", "--format", "json"], 25_000);
-  }
-  if (!res.ok) return { summary: { source: "tasks", ok: false, count: 0, error: clip(res.stderr || res.stdout, 160) }, items: [] };
-  const parsed = parseJson(res.stdout) as Record<string, unknown>;
-  const data = (parsed?.data ?? parsed) as Record<string, unknown>;
-  const tasks = asArray(data?.tasks ?? data?.items ?? parsed);
+  const res = await fetchFeishuOpenTasks({ pageSize: 20 });
+  if (!res.ok) return { summary: { source: "tasks", ok: false, count: 0, error: clip(res.error ?? "tasks_unavailable", 160) }, items: [] };
+  const data = (res.data ?? {}) as Record<string, unknown>;
+  const tasks = asArray(data?.tasks ?? data?.items);
   const items: SignalItem[] = tasks.slice(0, 15).map((t, i) => ({
     id: `task:${clip(t.guid ?? t.id ?? i, 80)}`,
     source: "tasks",
@@ -430,21 +423,13 @@ export function collectOverloadLedger(options: { dbPath?: string; now?: number }
 }
 
 export async function collectDocuments(now: Date, windowHours = 48): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
-  const since = new Date(now.getTime() - Math.max(windowHours, 24) * 3600_000);
-  const res = await execCmd([
-    LARK_CLI, "drive", "+search",
-    "--query", "",
-    "--edited-since", rfc3339Local(since),
-    "--page-size", "20",
-    "--sort", "edit_time_asc",
-    "--as", "user",
-    "--format", "json",
-  ], 35_000);
-  if (!res.ok) return { summary: { source: "documents", ok: false, count: 0, error: clip(res.stderr || res.stdout, 140) }, items: [] };
+  void now;
+  void windowHours;
+  const res = await fetchFeishuDriveFiles({ pageSize: 20 });
+  if (!res.ok) return { summary: { source: "documents", ok: false, count: 0, error: clip(res.error ?? "documents_unavailable", 140) }, items: [] };
   try {
-    const parsed = parseJson(res.stdout) as Record<string, unknown>;
-    const data = (parsed?.data ?? parsed) as Record<string, unknown>;
-    const results = asArray(data?.results);
+    const data = (res.data ?? {}) as Record<string, unknown>;
+    const results = asArray(data?.results ?? data?.files);
     const items: SignalItem[] = results.slice(0, 15).map((entry, idx) => {
       const meta = (entry.result_meta && typeof entry.result_meta === "object" ? entry.result_meta : {}) as Record<string, unknown>;
       const token = String(meta.token ?? idx);

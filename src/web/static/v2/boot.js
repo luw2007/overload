@@ -40,12 +40,13 @@ export function bootWorkbench({
     sseStatus: "connecting",
   });
   let focusState = createFocusState([]);
+  const inFlightFocusIds = new Set();
   const paneData = {
     topics: [],
     timeline: [],
     evidence: null,
     memory: { docKey: "user", revision: 1, content: "", maxBytes: 16384, bytes: 0, revisions: [] },
-    governance: { receipts: [], breaker: {}, takeoverSessions: [] },
+    governance: { receipts: [], breaker: {}, takeoverSessions: [], metrics: null },
   };
 
   function updateShell(patch = {}) {
@@ -133,6 +134,7 @@ export function bootWorkbench({
             receipts: Array.isArray(res.receipts) ? res.receipts : [],
             breaker: res.breaker ?? {},
             takeoverSessions: Array.isArray(res.takeoverSessions) ? res.takeoverSessions : [],
+            metrics: res.metrics ?? null,
           };
           render();
         }
@@ -144,6 +146,54 @@ export function bootWorkbench({
     updateShell({ activeTab: tab, activeTargetId: targetId, paletteOpen: false, paletteQuery: "" });
     render();
     void refreshPane(tab);
+  }
+
+  async function submitFocusDecision(itemId, action) {
+    const id = String(itemId || "").trim();
+    if (!id || inFlightFocusIds.has(id)) return;
+    const keyMap = { approve: "a", deny: "d", defer: "r" };
+    const key = keyMap[action];
+    if (!key) return;
+
+    const prevFocusState = focusState;
+    const idx = focusState.items.findIndex((i) => i.id === id);
+    if (idx < 0) return;
+
+    inFlightFocusIds.add(id);
+    const positioned = createFocusState(focusState.items, {
+      activeIndex: idx,
+      preserveOrder: true,
+      openedItemId: focusState.openedItemId,
+      pendingIds: Array.from(inFlightFocusIds),
+      errorMessage: null,
+    });
+    const optimistic = handleFocusKey(positioned, key);
+    focusState = Object.freeze({
+      ...optimistic,
+      pendingIds: Object.freeze(Array.from(inFlightFocusIds)),
+      errorMessage: null,
+    });
+    render();
+
+    try {
+      await api.decideFocusItem({ itemId: id, decision: action });
+      inFlightFocusIds.delete(id);
+      focusState = Object.freeze({
+        ...focusState,
+        pendingIds: Object.freeze(Array.from(inFlightFocusIds)),
+        errorMessage: null,
+      });
+      await refreshPane("focus");
+    } catch (err) {
+      inFlightFocusIds.delete(id);
+      const errMsg = err instanceof Error && err.message ? err.message : "拍板提交失败，已回滚";
+      focusState = Object.freeze({
+        ...prevFocusState,
+        pendingIds: Object.freeze(Array.from(inFlightFocusIds)),
+        errorMessage: `拍板提交失败 (${action}): ${errMsg}`,
+      });
+      render();
+    }
   }
 
   chipBus.subscribe(() => {
@@ -264,12 +314,21 @@ export function bootWorkbench({
         const chips = chipBus.getChips();
         const prompt = chips.length > 0 ? chips.map((c) => c.mention).join("\n") : undefined;
         api.continueTopic(target.dataset.topicId, { prompt }).then(() => refreshPane("topics")).catch(() => {});
-      } else if (action === "approve" || action === "deny" || action === "defer" || action === "open") {
-        const keyMap = { approve: "a", deny: "d", defer: "r", open: "Enter" };
+      } else if (action === "open") {
         const idx = focusState.items.findIndex((i) => i.id === target.dataset.itemId);
-        if (idx >= 0) focusState = createFocusState(focusState.items, { activeIndex: idx, preserveOrder: true });
-        focusState = handleFocusKey(focusState, keyMap[action]);
+        if (idx >= 0) {
+          focusState = createFocusState(focusState.items, {
+            activeIndex: idx,
+            preserveOrder: true,
+            openedItemId: focusState.openedItemId,
+            pendingIds: Array.from(inFlightFocusIds),
+            errorMessage: focusState.errorMessage,
+          });
+        }
+        focusState = handleFocusKey(focusState, "Enter");
         render();
+      } else if (action === "approve" || action === "deny" || action === "defer") {
+        void submitFocusDecision(target.dataset.itemId, action);
       } else if (action === "diff-revision" && target.dataset.revision) {
         const rev = (paneData.memory.revisions || []).find((r) => String(r.revision) === String(target.dataset.revision));
         if (rev) {
@@ -310,6 +369,13 @@ export function bootWorkbench({
       if (shellState.activeTab !== "focus") return;
       const tag = ev.target?.tagName?.toLowerCase?.();
       if (tag === "input" || tag === "textarea" || ev.target?.isContentEditable) return;
+      const decisionKeyMap = { a: "approve", d: "deny", r: "defer" };
+      const mappedDecision = decisionKeyMap[ev.key];
+      if (mappedDecision) {
+        const activeItem = focusState.items[focusState.activeIndex];
+        if (activeItem) void submitFocusDecision(activeItem.id, mappedDecision);
+        return;
+      }
       const next = handleFocusKey(focusState, ev.key);
       if (next !== focusState) {
         focusState = next;

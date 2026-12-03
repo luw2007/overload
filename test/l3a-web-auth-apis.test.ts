@@ -563,3 +563,112 @@ describe("Layer 3A: Modular v2 API Routes (Tombstone, Memory CAS/Rollback, Recal
     expect(bus.subscriberCount()).toBe(0);
   });
 });
+
+
+describe("P0-2 & P2-4: Legal 6-resource Memory Read & P.195 Health Metrics API", () => {
+  test("9. GET /api/v2/memory/doc rejects illegal resource='core' (400), serves legal resources, and aggregates all 6 resources by default", async () => {
+    const db = new Database(":memory:");
+    const store = new PersonalMemoryStore(db);
+    store.ensureCoreDocuments();
+    store.create("topics", "topic-alpha", {
+      title: "Topic Alpha",
+      text: "# Topic Alpha\n- Ready\n",
+      summary: "alpha",
+    });
+
+    const ctx: V2ApiRouteContext = {
+      db,
+      auth: makeAuthOptions(),
+    };
+    const authHeaders = { authorization: `Bearer ${OPERATOR_TOKEN}` };
+
+    // Illegal legacy resource="core" MUST be rejected with 400
+    const badRes = await handleV2ApiRoute(
+      new Request(`${ORIGIN}/api/v2/memory/doc?resource=core`, { headers: authHeaders }),
+      ctx,
+    );
+    expect(badRes?.status).toBe(400);
+    const badBody = (await badRes!.json()) as { ok: boolean; error: string; allowedResources: string[] };
+    expect(badBody.ok).toBe(false);
+    expect(badBody.error).toBe("invalid_memory_resource");
+    expect(badBody.allowedResources).toEqual(["profile", "soul", "memory", "goals", "upcoming", "topics"]);
+
+    // Single legal resource query (?resource=topics&docKey=topic-alpha)
+    const topicRes = await handleV2ApiRoute(
+      new Request(`${ORIGIN}/api/v2/memory/doc?resource=topics&docKey=topic-alpha`, { headers: authHeaders }),
+      ctx,
+    );
+    expect(topicRes?.status).toBe(200);
+    const topicBody = (await topicRes!.json()) as { ok: boolean; resource: string; docKey: string; content: string; documents: unknown[] };
+    expect(topicBody.ok).toBe(true);
+    expect(topicBody.resource).toBe("topics");
+    expect(topicBody.docKey).toBe("topics/topic-alpha");
+    expect(topicBody.content).toContain("Topic Alpha");
+    expect(topicBody.documents.length).toBeGreaterThanOrEqual(1);
+
+    // Default aggregate query (no resource param) returns all 6 legal resource buckets + compatible doc fields
+    const aggRes = await handleV2ApiRoute(
+      new Request(`${ORIGIN}/api/v2/memory/doc`, { headers: authHeaders }),
+      ctx,
+    );
+    expect(aggRes?.status).toBe(200);
+    const aggBody = (await aggRes!.json()) as {
+      ok: boolean;
+      resource: string;
+      docKey: string;
+      resources: Record<string, unknown[]>;
+      documents: unknown[];
+    };
+    expect(aggBody.ok).toBe(true);
+    expect(aggBody.resource).toBe("profile");
+    expect(aggBody.docKey).toBe("profile/owner");
+    expect(Object.keys(aggBody.resources).sort()).toEqual(["goals", "memory", "profile", "soul", "topics", "upcoming"]);
+    expect(aggBody.documents.length).toBeGreaterThanOrEqual(6);
+    db.close();
+  });
+
+  test("10. GET /api/v2/metrics & GET /api/v2/governance expose P.195 telemetry without Q1-Q5 leakage", async () => {
+    const db = new Database(":memory:");
+    seedExternalReceipt(db, "om_p195_ok_1");
+    const ctx: V2ApiRouteContext = {
+      db,
+      auth: makeAuthOptions(),
+      nowIso: () => "2026-12-03T01:00:00.000Z",
+    };
+
+    const unauth = await handleV2ApiRoute(new Request(`${ORIGIN}/api/v2/metrics`), ctx);
+    expect(unauth?.status).toBe(401);
+
+    const authHeaders = { authorization: `Bearer ${OPERATOR_TOKEN}` };
+    const metricsRes = await handleV2ApiRoute(
+      new Request(`${ORIGIN}/api/v2/metrics`, { headers: authHeaders }),
+      ctx,
+    );
+    expect(metricsRes?.status).toBe(200);
+    const metricsText = await metricsRes!.text();
+    expect(metricsText).not.toMatch(/\bQ[1-5]\b/);
+    const metricsBody = JSON.parse(metricsText) as {
+      ok: boolean;
+      spec: string;
+      northStar: { completedTopicsCount: number; humanInterruptCount: number; autonomyRatio: number };
+      indicators: Record<string, { rate: number | null; target: number }>;
+    };
+    expect(metricsBody.ok).toBe(true);
+    expect(metricsBody.spec).toBe("P.195");
+    expect(metricsBody.indicators.noiseFoldingRate.target).toBe(0.96);
+    expect(metricsBody.indicators.feishuInlineClosureRate.target).toBe(0.85);
+    expect(metricsBody.indicators.postApprovalSuccessRate.target).toBe(0.98);
+    expect(metricsBody.indicators.verifiableReceiptRate.target).toBe(1);
+    expect(metricsBody.indicators.verifiableReceiptRate.rate).toBe(1);
+
+    const govRes = await handleV2ApiRoute(
+      new Request(`${ORIGIN}/api/v2/governance`, { headers: authHeaders }),
+      ctx,
+    );
+    expect(govRes?.status).toBe(200);
+    const govBody = (await govRes!.json()) as { ok: boolean; metrics: { spec: string } };
+    expect(govBody.ok).toBe(true);
+    expect(govBody.metrics.spec).toBe("P.195");
+    db.close();
+  });
+});

@@ -741,3 +741,18 @@ export function isFeishuOwnerAuthorized(
   }
   return Boolean(config.ownerOpenId && check.userId === config.ownerOpenId);
 }
+
+export {
+  DEFAULT_OAUTH_REFRESH_INTERVAL_MS,
+  fetchFeishuHistoryMessagesWithUserOAuth,
+  refreshFeishuUserAccessToken,
+  startFeishuOAuthAutoRefresh,
+  type FeishuHistoryMessage,
+  type FeishuOAuthAutoRefreshOptions,
+  type FeishuOAuthAutoRefresher,
+  type FeishuOAuthRefreshFn,
+  type FeishuOAuthRefreshResponse,
+  type FeishuOAuthRefreshResult,
+  type FetchFeishuHistoryOptions,
+  type RefreshFeishuOAuthOptions,
+} from "./feishu-oauth";

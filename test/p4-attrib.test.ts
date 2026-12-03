@@ -15,6 +15,8 @@ describe.skipIf(!available)("P4 attribution grades", () => {
       execFileSync("git", ["init", "-q", root]);
       execFileSync("git", ["-C", root, "config", "user.email", "test@example.invalid"]);
       execFileSync("git", ["-C", root, "config", "user.name", "P4 Test"]);
+      execFileSync("git", ["-C", root, "config", "core.hooksPath", "/dev/null"]);
+      execFileSync("git", ["-C", root, "config", "commit.gpgsign", "false"]);
       writeFileSync(join(root, "a"), "a");
       execFileSync("git", ["-C", root, "add", "."]);
       execFileSync("git", ["-C", root, "commit", "-qm", "trailer\n\nOverload-Session: sid#writer"]);

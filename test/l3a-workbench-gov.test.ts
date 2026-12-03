@@ -256,3 +256,35 @@ describe("v2/views/governance: recall table, breaker status & zero-credential no
     expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
   });
 });
+
+
+describe("P2-4: Governance P.195 Health Telemetry Dashboard rendering", () => {
+  test("renders P.195 north-star ratio, 4 core health targets, escapes XSS, and leaks zero Q1-Q5", () => {
+    const html = renderGovernanceView({
+      receipts: [],
+      breaker: {},
+      takeoverSessions: [],
+      metrics: {
+        spec: "P.195",
+        northStar: { completedTopicsCount: 36, humanInterruptCount: 6, autonomyRatio: 6 },
+        medianDecisionLatencySec: 4.2,
+        feishuZeroWebJumpRate: 0.96,
+        unknownEffectCount: 0,
+        recalledCount: 1,
+        indicators: {
+          noiseFoldingRate: { rate: 0.97, target: 0.96, detail: "已折叠 97/100 <script>x</script>" },
+          feishuInlineClosureRate: { rate: 0.88, target: 0.85, detail: "飞书原位 22/25" },
+          postApprovalSuccessRate: { rate: 0.99, target: 0.98, detail: "续跑成功 99/100" },
+          verifiableReceiptRate: { rate: 1.0, target: 1.0, detail: "回执核验 25/25" },
+        },
+      },
+    });
+    expect(html).toContain('data-section="health-metrics" data-spec="P.195"');
+    expect(html).toContain("北极星 6x");
+    expect(html).toContain("4.2s");
+    expect(html).toContain('data-metric-key="noiseFoldingRate" data-met="true"');
+    expect(html).toContain('data-metric-key="verifiableReceiptRate" data-met="true"');
+    expect(html).not.toContain("<script>x</script>");
+    expect(html).not.toMatch(/\bQ[1-5]\b/);
+  });
+});

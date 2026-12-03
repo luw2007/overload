@@ -40,8 +40,26 @@ import {
 } from "./feishu-helpers";
 import { FORM_SUBMIT_ANSWER, decodeFormAnswer, extractFormValue } from "./feishu-forms";
 import {
+  buildMutationReceiptCardV2,
+  buildSecurityGateCardV2,
+  type MutationReceiptCardV2Input,
+  type SecurityGateCardV2Input,
+} from "./cards-v2";
+import { loadFeishuConfig } from "./feishu-config";
+import {
+  fetchFeishuHistoryMessagesWithUserOAuth,
+  startFeishuOAuthAutoRefresh,
+  type FeishuHistoryMessage,
+  type FeishuOAuthAutoRefresher,
+} from "./feishu-oauth";
+import {
+  dispatchFeishuV2CardAction,
+  handleFeishuV2MechanicalCommand,
+  recordFeishuAmbientOrVipSignal,
+  resolveStructuredOutboundCard,
+} from "./feishu-v2-ops";
+import {
   handleProactiveCardAction,
-  isFeishuChannelOwnerAuthorized,
   resolveFeishuChannelOwnerIds,
 } from "./feishu-proactive-action";
 import {
@@ -107,6 +125,7 @@ export class FeishuChannel implements ChannelAdapter {
   private readonly proactiveCardQueues = new Map<string, Promise<unknown>>();
   private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly chatModeCache = new ChatModeCache();
+  private oauthRefresher: FeishuOAuthAutoRefresher | null = null;
 
   constructor(readonly config: FeishuChannelConfig) {
     this.instanceId = config.instanceId;
@@ -123,6 +142,7 @@ export class FeishuChannel implements ChannelAdapter {
         onCardAction: (action) => this.handleAction(action),
       });
       this.started = true;
+      this.startOAuthAutoRefreshIfConfigured();
     } catch (error) {
       this.accept = null;
       throw error;
@@ -255,7 +275,39 @@ export class FeishuChannel implements ChannelAdapter {
     }
   }
 
+  private startOAuthAutoRefreshIfConfigured(): void {
+    if (this.config.enableOAuthAutoRefresh === false) return;
+    if (this.oauthRefresher) return;
+    const shouldStart =
+      Boolean(this.config.oauthRefreshFn || this.config.oauthConfigOptions) ||
+      Boolean(loadFeishuConfig()?.oauth?.refreshToken);
+    if (!shouldStart) return;
+    this.oauthRefresher = startFeishuOAuthAutoRefresh({
+      configOptions: this.config.oauthConfigOptions,
+      intervalMs: this.config.oauthRefreshIntervalMs,
+      fetchImpl: this.config.oauthFetchImpl,
+      refreshFn: this.config.oauthRefreshFn,
+    });
+  }
+
+  async fetchChatHistory(
+    chatId: string,
+    opts?: { pageSize?: number; startTimeSec?: number; endTimeSec?: number },
+  ): Promise<{ ok: true; messages: FeishuHistoryMessage[] } | { ok: false; reason: string }> {
+    return fetchFeishuHistoryMessagesWithUserOAuth({
+      chatId,
+      pageSize: opts?.pageSize,
+      startTimeSec: opts?.startTimeSec,
+      endTimeSec: opts?.endTimeSec,
+      configOptions: this.config.oauthConfigOptions,
+      fetchImpl: this.config.oauthFetchImpl,
+      refreshFn: this.config.oauthRefreshFn,
+    });
+  }
+
   async stop(): Promise<void> {
+    this.oauthRefresher?.stop();
+    this.oauthRefresher = null;
     await this.flushBackgroundTasks();
     this.accept = null;
     if (this.started) {
@@ -323,7 +375,33 @@ export class FeishuChannel implements ChannelAdapter {
       ambientWake: this.config.ambientWake,
       ledgerLookup: (id) => adaptOutboundLedgerRow(lookupOutbound(id)),
     });
-    if (decision.kind === "ignore" || decision.kind === "ambient_observe" || decision.kind === "vip_follow_signal") {
+    if (decision.kind === "ignore") {
+      return;
+    }
+    if (decision.kind === "ambient_observe" || decision.kind === "vip_follow_signal") {
+      recordFeishuAmbientOrVipSignal({
+        config: this.config,
+        message,
+        chatId,
+        chatMode,
+        kind: decision.kind,
+        text: decision.text,
+      });
+      return;
+    }
+    if (
+      decision.kind === "mechanical_command" &&
+      (await handleFeishuV2MechanicalCommand({
+        instanceId: this.instanceId,
+        config: this.config,
+        command: decision.command,
+        message,
+        chatId,
+        tenantId: identity.tenantId,
+        sendCard: (addr, replyTo, card, fallback) =>
+          this.sendPlainCardOrFallback(addr, replyTo, card, fallback, undefined),
+      }))
+    ) {
       return;
     }
     if (decision.kind === "reject_unauthorized") {
@@ -426,32 +504,18 @@ export class FeishuChannel implements ChannelAdapter {
       });
       return toastResponse("success", `已选择：${chosen.slice(0, 32)}`);
     }
-    if (value.kind === "undo_action") {
-      const token = requiredString(value.undoToken, "undo_token");
-      const allowed = isFeishuChannelOwnerAuthorized({
-        appId: this.config.appId,
-        instanceId: this.instanceId,
-        tenantId: identity.tenantId,
-        userId: requiredString(action.operator.openId, "operator"),
-        chatId: requiredString(action.chatId, "chat"),
-      });
-      if (!allowed) return toastResponse("warning", "仅会话 Owner 可以撤销此操作。");
-      const result = this.config.executeUndo ? this.config.executeUndo(token) : { ok: false, summary: "撤销能力未配置。" };
-      if (result.ok) {
-        await this.transport.client.im.v1.message.patch({
-          path: { message_id: action.messageId },
-          data: {
-            content: JSON.stringify({
-              schema: "2.0",
-              config: { wide_screen_mode: true, update_multi: true },
-              header: { title: { tag: "plain_text", content: "已撤销" }, template: "grey" },
-              body: { elements: [{ tag: "markdown", content: result.summary }] },
-            }),
-          },
-        }).catch(() => {});
-      }
-      return toastResponse(result.ok ? "success" : "warning", result.summary);
-    }
+    const v2ActionResult = await dispatchFeishuV2CardAction({
+      instanceId: this.instanceId,
+      config: this.config,
+      client: this.transport.client,
+      accept: this.accept,
+      sendCard: (addr, replyTo, card, fallback) =>
+        this.sendPlainCardOrFallback(addr, replyTo, card, fallback, undefined),
+      action,
+      value,
+      identity,
+    });
+    if (v2ActionResult) return v2ActionResult;
     const itemId = requiredString(value.itemId, "item_id");
     const revision = value.revision;
     if (typeof revision !== "number" || !Number.isSafeInteger(revision))
@@ -533,8 +597,32 @@ export class FeishuChannel implements ChannelAdapter {
     const client = this.transport.client;
     try {
       assertValidFeishuReplyTo(message.replyTo);
+      const structuredCard = message.decision ? null : resolveStructuredOutboundCard(message);
       if (message.replaceMessageId) {
         try {
+          if (structuredCard) {
+            const cardJson = structuredCard.card as unknown as Record<string, unknown>;
+            if (message.replaceCardId) {
+              let localSeq = message.replaceCardSequence ?? 0;
+              const nextSeq = message.allocateSequence ?? (() => ++localSeq);
+              const { seq } = await this.withSequenceRetry(nextSeq, (s) =>
+                updateCardEntity(
+                  client.cardkit.v1,
+                  message.replaceCardId!,
+                  cardJson,
+                  s,
+                  derivedUuid(message.deliveryUuid, `-s${s}`),
+                ),
+              );
+              return { state: "sent", messageId: message.replaceMessageId, cardId: message.replaceCardId, cardSequence: seq };
+            }
+            const patchRes = await client.im.v1.message.patch({
+              path: { message_id: message.replaceMessageId },
+              data: { content: JSON.stringify(cardJson) },
+            });
+            assertOkResponse(patchRes);
+            return { state: "sent", messageId: message.replaceMessageId };
+          }
           if (message.decision) {
             const cardJson = buildDecisionCard(message);
             if (message.replaceCardId) {
@@ -619,6 +707,21 @@ export class FeishuChannel implements ChannelAdapter {
           );
           return { state: "sent", messageId };
         }
+      }
+
+      if (structuredCard) {
+        const sent = await this.sendPlainCardOrFallback(
+          message.address,
+          replyTo,
+          structuredCard.card as unknown as Record<string, unknown>,
+          structuredCard.fallbackText,
+          uuid,
+        );
+        return {
+          state: "sent",
+          messageId: sent.messageId,
+          ...(sent.cardId ? { cardId: sent.cardId, cardSequence: 0 } : {}),
+        };
       }
 
       let first: string | undefined;
@@ -737,9 +840,10 @@ export class FeishuChannel implements ChannelAdapter {
     },
   ): Promise<{ rootMessageId: string; threadId?: string }> {
     const client = this.transport.client;
-    if (opts.db && opts.topicId) {
+    const resolvedDb = opts.db ?? this.config.db;
+    if (resolvedDb && opts.topicId) {
       const txResult = await spawnTopicThreadTx({
-        db: opts.db,
+        db: resolvedDb,
         transport: createFeishuTransportPortFromClient(client as unknown as FeishuRawClientLike),
         chatId: address.chatId,
         topicId: opts.topicId,
@@ -811,7 +915,47 @@ export class FeishuChannel implements ChannelAdapter {
     return { rootMessageId };
   }
 
-  async updateProgress(messageId: string, message: ProgressMessage): Promise<DeliveryReceipt> {
+  async sendSecurityGateCard(
+    address: ChannelAddress,
+    input: SecurityGateCardV2Input,
+    opts?: { replyTo?: string; uuid?: string },
+  ): Promise<DeliveryReceipt> {
+    try {
+      const card = buildSecurityGateCardV2(input);
+      const sent = await this.sendPlainCardOrFallback(
+        address,
+        opts?.replyTo ?? replyAnchor(address),
+        card as unknown as Record<string, unknown>,
+        `安全门禁审批：${input.title}`,
+        opts?.uuid,
+      );
+      return { state: "sent", messageId: sent.messageId, ...(sent.cardId ? { cardId: sent.cardId, cardSequence: 0 } : {}) };
+    } catch (error) {
+      return receipt(error);
+    }
+  }
+
+  async sendMutationReceiptCard(
+    address: ChannelAddress,
+    input: MutationReceiptCardV2Input,
+    opts?: { replyTo?: string; uuid?: string },
+  ): Promise<DeliveryReceipt> {
+    try {
+      const card = buildMutationReceiptCardV2(input);
+      const sent = await this.sendPlainCardOrFallback(
+        address,
+        opts?.replyTo ?? replyAnchor(address),
+        card as unknown as Record<string, unknown>,
+        `变更回执：${input.resourceLabel} — ${input.summary}`,
+        opts?.uuid,
+      );
+      return { state: "sent", messageId: sent.messageId, ...(sent.cardId ? { cardId: sent.cardId, cardSequence: 0 } : {}) };
+    } catch (error) {
+      return receipt(error);
+    }
+  }
+
+    async updateProgress(messageId: string, message: ProgressMessage): Promise<DeliveryReceipt> {
     const client = this.transport.client;
     try {
       if (message.cardId) {

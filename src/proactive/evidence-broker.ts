@@ -84,7 +84,7 @@ export function parseLarkUrl(raw: unknown): LarkUrlInfo {
 export function assertLarkDocumentUrl(raw: unknown): LarkUrlInfo & { kind: "docx" | "wiki" } {
   const info = parseLarkUrl(raw);
   if (info.kind !== "docx" && info.kind !== "wiki") {
-    throw new Error(`Lark ${info.kind} URLs are not readable by lark-cli docs +fetch (docx/wiki only)`);
+    throw new Error(`Lark ${info.kind} URLs are not readable by Feishu Open API docx/wiki reader (docx/wiki only)`);
   }
   return info as LarkUrlInfo & { kind: "docx" | "wiki" };
 }
@@ -111,10 +111,6 @@ function reqString(value: unknown, name: string, max: number): string {
     throw new Error(`Invalid ${name}`);
   }
   return value.trim();
-}
-
-function larkBin(): string {
-  return process.env.OVERLOAD_LARK_BIN || join(homedir(), ".local", "bin", "lark-cli");
 }
 
 async function boundedText(stream: ReadableStream<Uint8Array>, max: number): Promise<string> {
@@ -528,17 +524,26 @@ export async function runReadTool(
         break;
       }
       case "read_lark_document": {
-        const url = assertLarkDocumentUrl(reqString(request.input.url, "url", 3000)).url;
-        const raw = await runCli([larkBin(), "docs", "+fetch", "--doc", url, "--scope", "full", "--doc-format", "markdown", "--as", "user", "--format", "json"], signal);
+        const info = assertLarkDocumentUrl(reqString(request.input.url, "url", 3000));
+        const raw = await fetchFeishuDocumentContent({
+          stateDir: config.stateDir,
+          kind: info.kind,
+          token: info.token,
+          signal,
+        });
         const value: unknown = JSON.parse(raw);
         if (isRecord(value) && value.ok === false) throw new Error("Document access failed");
-        result = { url, content: value, trust: "untrusted_source" };
+        result = { url: info.url, content: value, trust: "untrusted_source" };
         break;
       }
       case "read_lark_task": {
         const guid = reqString(request.input.guid, "guid", 200);
         if (!TASK_GUID_RE.test(guid)) throw new Error("Invalid task guid");
-        const raw = await runCli([larkBin(), "task", "tasks", "get", "--task-guid", guid, "--as", "user", "--format", "json"], signal);
+        const raw = await fetchFeishuTaskDetail({
+          stateDir: config.stateDir,
+          taskGuid: guid,
+          signal,
+        });
         const value: unknown = JSON.parse(raw);
         if (isRecord(value) && value.ok === false) throw new Error("Lark task access failed");
         result = { guid, data: isRecord(value) ? value.data : value, trust: "untrusted-external" };

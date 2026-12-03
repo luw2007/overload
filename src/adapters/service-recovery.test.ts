@@ -284,3 +284,173 @@ for (const version of [undefined, "", " "]) {
   } finally { await f.close(); }
  });
 }
+
+test("P0-4: reconcileOutcomeReturnPathsOp sends structured CardKit 2.0 card + readable text and HMAC ticketed deep links", async () => {
+  const { reconcileOutcomeReturnPathsOp, summarizeOutcomeCardText } = await import("./service-lifecycle-bridge");
+  const { ProactiveStore } = await import("../proactive/store");
+  const { PersonalTopicService } = await import("../personal-agent/topics");
+  const { redeemExchangeTicket } = await import("../web/auth-tickets");
+
+  const root = mkdtempSync(join(tmpdir(), "p04-bridge-"));
+  const db = openMailbox(join(root, "control.db"));
+  const sent: ChannelMessage[] = [];
+  const channel: ChannelAdapter = {
+    kind: "test",
+    instanceId: "feishu-main",
+    capabilities: { update: true, actions: true },
+    async start() {},
+    async stop() {},
+    async send(message) {
+      sent.push(message);
+      return { state: "sent", messageId: `om_out_${sent.length}` };
+    },
+  };
+  try {
+    const svc = new AdapterService(db, {
+      runtime: {
+        kind: "test",
+        capabilities: { restore: false, answer: false, steer: false },
+        async start() { throw new Error("unused"); },
+        async connect() { throw new Error("unused"); },
+      },
+      channels: [channel],
+      cwd: root,
+      authorize: () => "operator",
+      proactiveStateDir: root,
+      webBaseUrl: "http://127.0.0.1:4870",
+    });
+    expect(svc).toBeDefined();
+
+    const store = new ProactiveStore(root, { db });
+    const topics = new PersonalTopicService(store);
+    const started = topics.startTopic({
+      title: "Q4 Migration",
+      task: "Analyze migration risks",
+      invocationId: "inv_p04_1",
+      feishuRootOmId: "om_root_p04",
+      feishuOmtId: "omt_root_p04",
+    });
+    expect(started.status).toBe("started");
+    const topicId = started.topicId;
+    const taskId = started.status === "started" ? started.taskId : "";
+    const addr = { instanceId: "feishu-main", tenantId: "t1", chatId: "oc_chat_p04", rootMessageId: "om_root_p04" };
+    db.run(
+      "INSERT INTO conversations(id,binding_key,address,owner_id,created_at) VALUES(?,?,?,?,?)",
+      ["conv_p04", "bind_p04", JSON.stringify(addr), "operator", 1_700_000_000_000],
+    );
+    store.updateTask(taskId, {
+      status: "done",
+      artifact: {
+        summary: "All 3 checks passed cleanly.",
+        details: "All 3 checks passed cleanly.",
+        recommendations: [],
+        createdAt: "2026-12-03T01:00:00.000Z",
+      },
+    });
+
+    await reconcileOutcomeReturnPathsOp({
+      db,
+      proactiveStateDir: root,
+      channels: [channel],
+      webBaseUrl: "http://127.0.0.1:4870",
+      nowMs: 1_700_000_005_000,
+    });
+
+    expect(sent.length).toBeGreaterThanOrEqual(1);
+    const outbound = sent[0]!;
+    expect(outbound.card).toBeDefined();
+    expect((outbound.card as { schema?: string }).schema).toBe("2.0");
+    expect(outbound.text.startsWith("{")).toBe(false);
+    expect(outbound.text).toBe(summarizeOutcomeCardText(outbound.card));
+
+    const serializedCard = JSON.stringify(outbound.card);
+    const ticketMatch = /\/auth\/exchange\?ticket=([^"&\s]+)/.exec(serializedCard);
+    expect(ticketMatch).not.toBeNull();
+    const rawTicket = decodeURIComponent(ticketMatch![1]!);
+    const redeemed = redeemExchangeTicket(db, rawTicket, 1_700_000_010_000);
+    expect(redeemed.ok).toBe(true);
+    if (redeemed.ok) {
+      expect(redeemed.targetPath).toBe(`/?topic=${encodeURIComponent(topicId)}`);
+    }
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("P0-5: reconcileStaleRecoveries executes Pole A auto_requeue and Pole B hold_in_now idempotently", async () => {
+  const root = mkdtempSync(join(tmpdir(), "p05-stale-"));
+  const db = openMailbox(join(root, "control.db"));
+  const sent: ChannelMessage[] = [];
+  const channel: ChannelAdapter = {
+    kind: "test",
+    instanceId: "feishu-main",
+    capabilities: { update: true, actions: true },
+    async start() {},
+    async stop() {},
+    async send(message) {
+      sent.push(message);
+      return { state: "sent", messageId: `om_stale_${sent.length}` };
+    },
+  };
+  try {
+    const svc = new AdapterService(db, {
+      runtime: {
+        kind: "test",
+        capabilities: { restore: false, answer: false, steer: false },
+        async start() { throw new Error("unused"); },
+        async connect() { throw new Error("unused"); },
+      },
+      channels: [channel],
+      cwd: root,
+      authorize: () => "operator",
+    });
+
+    const baseTime = 1_700_000_000_000;
+    const addrA = { instanceId: "feishu-main", tenantId: "t1", chatId: "oc_a" };
+    const addrB = { instanceId: "feishu-main", tenantId: "t1", chatId: "oc_b" };
+    db.run(
+      "INSERT INTO conversations(id,binding_key,address,owner_id,session_reference,created_at) VALUES(?,?,?,?,?,?)",
+      ["conv_a", "bind_a", JSON.stringify(addrA), "operator", JSON.stringify({ runtimeKind: "pi", sessionId: "sess_a", ownerId: "operator", cwd: root }), baseTime],
+    );
+    db.run(
+      "INSERT INTO conversations(id,binding_key,address,owner_id,session_reference,created_at) VALUES(?,?,?,?,?,?)",
+      ["conv_b", "bind_b", JSON.stringify(addrB), "operator", JSON.stringify({ runtimeKind: "pi", sessionId: "sess_b", ownerId: "operator", cwd: root }), baseTime],
+    );
+    db.run(
+      "INSERT INTO conversation_turns(id,conversation_id,sequence,text,state,created_at,started_at) VALUES(?,?,?,?,?,?,?)",
+      ["turn_pole_a", "conv_a", 1, "zero-tool stale turn", "running", baseTime, baseTime],
+    );
+    db.run(
+      "INSERT INTO conversation_turns(id,conversation_id,sequence,text,state,created_at,started_at) VALUES(?,?,?,?,?,?,?)",
+      ["turn_pole_b", "conv_b", 1, "tool-bearing stale turn", "running", baseTime, baseTime],
+    );
+    db.run(
+      "INSERT INTO channel_runtime_events(event_id,session_id,payload) VALUES(?,?,?)",
+      ["ev_tool_1", "sess_b", JSON.stringify({ kind: "tool_started", toolName: "read" })],
+    );
+
+    const first = await svc.reconcileStaleRecoveries(baseTime + 120_000, 60_000);
+    expect(first.requeuedTurnIds).toEqual(["turn_pole_a"]);
+    expect(first.heldTurnIds).toEqual(["turn_pole_b"]);
+
+    const turnA = db.query("SELECT state,reason FROM conversation_turns WHERE id='turn_pole_a'").get() as { state: string; reason: string };
+    const turnB = db.query("SELECT state,reason FROM conversation_turns WHERE id='turn_pole_b'").get() as { state: string; reason: string };
+    expect(turnA).toEqual({ state: "queued", reason: "stale_recovery_auto_requeue" });
+    expect(turnB).toEqual({ state: "failed", reason: "stale_recovery_hold_in_now" });
+
+    const deliveries = db.query("SELECT business_key FROM channel_deliveries WHERE business_key='stale_recovery:hold:turn_pole_b'").all();
+    expect(deliveries).toHaveLength(1);
+    const auditEvents = db.query("SELECT event_id FROM channel_runtime_events WHERE event_id LIKE 'stale_recovery:%'").all();
+    expect(auditEvents).toHaveLength(2);
+
+    // Idempotent on second heartbeat tick
+    const second = await svc.reconcileStaleRecoveries(baseTime + 180_000, 60_000);
+    expect(second.requeuedTurnIds).toEqual([]);
+    expect(second.heldTurnIds).toEqual([]);
+    expect(db.query("SELECT business_key FROM channel_deliveries WHERE business_key='stale_recovery:hold:turn_pole_b'").all()).toHaveLength(1);
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

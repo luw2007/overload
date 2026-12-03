@@ -19,6 +19,11 @@ import {
   type MemoryPatchOperation,
   type MemoryResource,
 } from "../personal-agent/memory";
+import {
+  parseMemoryDocKey,
+  RESOURCE_MAX_BYTES,
+  type MemoryDocument,
+} from "../personal-agent/memory-markdown";
 import { PersonalTopicService } from "../personal-agent/topics";
 import { DEFAULT_ATTENTION_BREAKER_CONFIG, evaluateQuietHours } from "../proactive/attention-breaker";
 import { ProactiveStore } from "../proactive/store";
@@ -29,6 +34,7 @@ import {
   type OperatorAuthOptions,
 } from "./auth-middleware";
 import type { TakeoverProxyPool } from "./takeover-proxy";
+import { collectV2HealthMetrics } from "./v2-health-metrics";
 
 export type V2EventCategory = "focus" | "topic" | "memory" | "governance";
 const VALID_CATEGORIES = new Set<V2EventCategory>(["focus", "topic", "memory", "governance"]);
@@ -480,28 +486,160 @@ async function handleTopicContinue(req: Request, topicId: string, ctx: V2ApiRout
   return jsonRes({ ok: true, ...result }, 200);
 }
 
+const VALID_MEMORY_RESOURCES: readonly MemoryResource[] = [
+  "profile",
+  "soul",
+  "memory",
+  "goals",
+  "upcoming",
+  "topics",
+];
+const VALID_MEMORY_RESOURCE_SET = new Set<string>(VALID_MEMORY_RESOURCES);
+
+function isMemoryResource(value: string): value is MemoryResource {
+  return VALID_MEMORY_RESOURCE_SET.has(value);
+}
+
+function defaultIdForMemoryResource(resource: MemoryResource): string {
+  return resource === "profile" ? "owner" : "default";
+}
+
+function serializeMemoryDocSummary(doc: MemoryDocument) {
+  return {
+    resource: doc.resource,
+    id: doc.id,
+    docKey: `${doc.resource}/${doc.id}`,
+    title: doc.title,
+    summary: doc.summary,
+    revision: doc.revision,
+    bytes: doc.bytes,
+    maxBytes: doc.maxBytes,
+    agentWrites: doc.agentWrites,
+    updatedAt: doc.updatedAt,
+  };
+}
+
 function handleMemoryDoc(req: Request, url: URL, ctx: V2ApiRouteContext): Response {
   const session = verifyOperatorSession(req, ctx.auth);
   if (!session.ok) return jsonRes({ ok: false, error: "unauthorized", reason: session.reason }, 401);
 
-  const docKey = url.searchParams.get("docKey")?.trim() || "user";
-  const rawResource = url.searchParams.get("resource")?.trim();
-  const resource: MemoryResource = rawResource === "topics" ? "topics" : "core";
-  if (!tableExists(ctx.db, "personal_memory_docs")) {
-    return jsonRes({ ok: true, docKey, revision: 1, content: "", maxBytes: 16384, bytes: 0, revisions: [] }, 200);
+  const rawDocKey = url.searchParams.get("docKey")?.trim() ?? "";
+  const rawResource = url.searchParams.get("resource")?.trim() ?? "";
+
+  if (rawResource && !isMemoryResource(rawResource)) {
+    return jsonRes(
+      {
+        ok: false,
+        error: "invalid_memory_resource",
+        resource: rawResource,
+        allowedResources: VALID_MEMORY_RESOURCES,
+      },
+      400,
+    );
   }
+
+  if (!tableExists(ctx.db, "personal_memory_docs")) {
+    const fallbackResource: MemoryResource = rawResource && isMemoryResource(rawResource) ? rawResource : "profile";
+    const fallbackDocKey = rawDocKey || `${fallbackResource}/${defaultIdForMemoryResource(fallbackResource)}`;
+    const emptyResources = Object.fromEntries(VALID_MEMORY_RESOURCES.map((r) => [r, []]));
+    return jsonRes(
+      {
+        ok: true,
+        resource: fallbackResource,
+        docKey: fallbackDocKey,
+        revision: 1,
+        content: "",
+        maxBytes: RESOURCE_MAX_BYTES[fallbackResource],
+        bytes: 0,
+        revisions: [],
+        ...(rawResource ? { documents: [] } : { resources: emptyResources, documents: [] }),
+      },
+      200,
+    );
+  }
+
   const store = new PersonalMemoryStore(ctx.db);
-  const doc = store.get(resource, docKey);
-  const revisions = listMemoryRevisions(ctx.db, docKey, 20);
-  return jsonRes({
-    ok: true,
-    docKey,
-    revision: doc?.revision ?? 1,
-    content: doc?.text ?? "",
-    maxBytes: doc?.maxBytes ?? 16384,
-    bytes: doc ? Buffer.byteLength(doc.text, "utf8") : 0,
-    revisions,
-  }, 200);
+  store.ensureCoreDocuments();
+
+  if (rawResource && isMemoryResource(rawResource)) {
+    const resourceDocs = store.list(rawResource);
+    let targetId: string | null = null;
+    if (rawDocKey) {
+      const parsed = parseMemoryDocKey(rawDocKey);
+      if (parsed && parsed.resource === rawResource) {
+        targetId = parsed.id;
+      } else if (rawDocKey.startsWith(`${rawResource}/`)) {
+        targetId = rawDocKey.slice(rawResource.length + 1);
+      } else {
+        targetId = rawDocKey;
+      }
+    }
+    const doc =
+      (targetId ? store.get(rawResource, targetId) : null)
+      ?? store.get(rawResource, defaultIdForMemoryResource(rawResource))
+      ?? resourceDocs[0]
+      ?? null;
+    const canonicalDocKey = doc
+      ? `${doc.resource}/${doc.id}`
+      : `${rawResource}/${targetId || defaultIdForMemoryResource(rawResource)}`;
+    const revisions = listMemoryRevisions(ctx.db, canonicalDocKey, 20);
+    return jsonRes(
+      {
+        ok: true,
+        resource: rawResource,
+        docKey: canonicalDocKey,
+        revision: doc?.revision ?? 1,
+        content: doc?.text ?? "",
+        maxBytes: doc?.maxBytes ?? RESOURCE_MAX_BYTES[rawResource],
+        bytes: doc ? doc.bytes : 0,
+        revisions,
+        documents: resourceDocs.map(serializeMemoryDocSummary),
+      },
+      200,
+    );
+  }
+
+  // Aggregate all 6 legal memory resources when ?resource is omitted
+  const resources = {} as Record<MemoryResource, ReturnType<typeof serializeMemoryDocSummary>[]>;
+  const documents: ReturnType<typeof serializeMemoryDocSummary>[] = [];
+  for (const resName of VALID_MEMORY_RESOURCES) {
+    const list = store.list(resName).map(serializeMemoryDocSummary);
+    resources[resName] = list;
+    documents.push(...list);
+  }
+
+  const parsedDocKey = rawDocKey ? parseMemoryDocKey(rawDocKey) : { resource: "profile" as const, id: "owner" };
+  if (rawDocKey && !parsedDocKey) {
+    return jsonRes(
+      {
+        ok: false,
+        error: "invalid_memory_doc_key",
+        docKey: rawDocKey,
+        allowedResources: VALID_MEMORY_RESOURCES,
+      },
+      400,
+    );
+  }
+  const selectedResource: MemoryResource = parsedDocKey?.resource ?? "profile";
+  const selectedId = parsedDocKey?.id ?? "owner";
+  const doc = store.get(selectedResource, selectedId) ?? store.get("profile", "owner");
+  const canonicalDocKey = doc ? `${doc.resource}/${doc.id}` : `${selectedResource}/${selectedId}`;
+  const revisions = listMemoryRevisions(ctx.db, canonicalDocKey, 20);
+  return jsonRes(
+    {
+      ok: true,
+      resource: doc?.resource ?? selectedResource,
+      docKey: canonicalDocKey,
+      revision: doc?.revision ?? 1,
+      content: doc?.text ?? "",
+      maxBytes: doc?.maxBytes ?? RESOURCE_MAX_BYTES[selectedResource],
+      bytes: doc ? doc.bytes : 0,
+      revisions,
+      resources,
+      documents,
+    },
+    200,
+  );
 }
 
 function handleGovernanceState(req: Request, ctx: V2ApiRouteContext): Response {
@@ -550,7 +688,14 @@ function handleGovernanceState(req: Request, ctx: V2ApiRouteContext): Response {
   };
 
   const takeoverSessions = ctx.takeoverPool?.listPublicSessions() ?? [];
-  return jsonRes({ ok: true, receipts, breaker, takeoverSessions }, 200);
+  const metrics = collectV2HealthMetrics(ctx.db, ctx.nowIso?.());
+  return jsonRes({ ok: true, receipts, breaker, takeoverSessions, metrics }, 200);
+}
+
+function handleHealthMetrics(req: Request, ctx: V2ApiRouteContext): Response {
+  const session = verifyOperatorSession(req, ctx.auth);
+  if (!session.ok) return jsonRes({ ok: false, error: "unauthorized", reason: session.reason }, 401);
+  return jsonRes({ ok: true, ...collectV2HealthMetrics(ctx.db, ctx.nowIso?.()) }, 200);
 }
 
 /** Framework-agnostic v2 API router (Web Request / Response). Returns `null` if unmatched. */
@@ -581,6 +726,9 @@ export async function handleV2ApiRoute(req: Request, ctx: V2ApiRouteContext): Pr
   }
   if (pathname === "/api/v2/governance") {
     return req.method === "GET" ? handleGovernanceState(req, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+  }
+  if (pathname === "/api/v2/metrics") {
+    return req.method === "GET" ? handleHealthMetrics(req, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
   }
   if (pathname === "/api/v2/memory/patch") {
     return req.method === "POST" ? handleMemoryPatch(req, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);

@@ -17,7 +17,7 @@ const tables = [
 const dirs:string[]=[];
 afterEach(()=>{for(const dir of dirs.splice(0))rmSync(dir,{recursive:true,force:true});});
 function dbFixture(){const db=new Database(":memory:");db.exec("PRAGMA foreign_keys=ON");ensureControlSchema(db);return db;}
-function work(db:Database,id:string){db.query("INSERT INTO control_works VALUES (?,?,?,?,?,?,?,?,?)").run(id,id,"test",id,"candidate",0,null,1,1);db.query("INSERT INTO mgmt_work_profile(work_id,origin_mode,closeout_owner,track_state,decision_owner,discovered_title,updated_at) VALUES (?,?,?,?,?,?,?)").run(id,"discovered","mgmt","tracking","owner",id,1);}
+function work(db:Database,id:string){db.query("INSERT INTO control_works(work_id,title,source,source_id,state,revision,contract,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)").run(id,id,"test",id,"candidate",0,null,1,1);db.query("INSERT INTO mgmt_work_profile(work_id,origin_mode,closeout_owner,track_state,decision_owner,discovered_title,updated_at) VALUES (?,?,?,?,?,?,?)").run(id,"discovered","mgmt","tracking","owner",id,1);}
 function binding(db:Database,id:string,workId:string){db.query("INSERT INTO mgmt_session_binding VALUES (?,?,?,?,?)").run(id,workId,"origin","e",1);}
 function execution(db:Database,id:string,workId:string,stableId:string){db.query("INSERT INTO mgmt_executions(execution_id,work_id,stable_id,writer_id,attempt_no,exec_state,source_coverage,ledger_evidence,started_at) VALUES (?,?,?,?,?,?,?,?,?)").run(id,workId,stableId,"writer",1,"running","ledger_full","{}",1);}
 

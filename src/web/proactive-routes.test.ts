@@ -87,14 +87,17 @@ describe("proactive unified SPA & JSON API routes", () => {
         body: JSON.stringify({ value: { preferences: [{ key: "tone", confirmed: true }] } }),
       });
       const ctxPostRes = await proactiveRoute(ctxPost, new URL(ctxPost.url), { stateDir: dir, controlPath });
-      expect(ctxPostRes?.status).toBe(200);
+      expect(ctxPostRes?.status).toBe(410);
+      expect(await ctxPostRes!.json()).toEqual({
+        error: "route_removed",
+        replacement: "/api/v2/events/stream",
+      });
       const ctxGetRes = await proactiveRoute(
         new Request(`${ORIGIN}/api/proactive/context`),
         new URL(`${ORIGIN}/api/proactive/context`),
         { stateDir: dir, controlPath },
       );
-      const ctxBody = (await ctxGetRes!.json()) as { context: { preferences: Array<{ key: string }>; observations: unknown[] } };
-      expect(ctxBody.context).toEqual({ preferences: [], observations: [] });
+      expect(ctxGetRes?.status).toBe(410);
 
       const store2 = new ProactiveStore(dir, { controlPath });
       const t2 = store2.createTask({ title: "Art", description: "Artifact test" });

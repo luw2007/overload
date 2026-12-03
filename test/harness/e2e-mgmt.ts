@@ -186,6 +186,8 @@ async function main() {
  await run(["git", "init", "-q"], {}, repo);
  await run(["git", "config", "user.email", "e2e@example.test"], {}, repo);
  await run(["git", "config", "user.name", "E2E"], {}, repo);
+ await run(["git", "config", "core.hooksPath", "/dev/null"], {}, repo);
+ await run(["git", "config", "commit.gpgsign", "false"], {}, repo);
  if (scenario === "accept-and-submit") {
   const origin = join(root, "origin.git");
   await run(["git", "init", "--bare", "-q", origin], {});

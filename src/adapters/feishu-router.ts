@@ -6,7 +6,7 @@
 export type FeishuChatMode = "p2p" | "normal_group" | "topic_group";
 export type ChatContainerMode = "p2p" | "group" | "topic";
 export type FeishuActorRole = "owner" | "requester" | "unauthorized";
-export type MechanicalCommandName = "cancel" | "revoke" | "status" | "new" | "next";
+export type MechanicalCommandName = "cancel" | "revoke" | "status" | "new" | "next" | "manager" | "triage_now";
 
 export function toChatContainerMode(mode: FeishuChatMode): ChatContainerMode {
   if (mode === "p2p") return "p2p";
@@ -301,9 +301,10 @@ export function parseMechanicalCommand(
   const cleaned = rawText.replace(/^(?:\s*@_user_\d+\s*)+/i, "").trim();
   if (!cleaned.startsWith("/")) return null;
 
-  const basic = /^\/(cancel|revoke|status|new)(?:\s+([\s\S]*))?$/i.exec(cleaned);
+  const basic = /^\/(cancel|revoke|status|new|manager|triage_now|triage)(?:\s+([\s\S]*))?$/i.exec(cleaned);
   if (basic) {
-    const command = basic[1]!.toLowerCase() as Exclude<MechanicalCommandName, "next">;
+    const rawCmd = basic[1]!.toLowerCase();
+    const command = (rawCmd === "triage" ? "triage_now" : rawCmd) as Exclude<MechanicalCommandName, "next">;
     const arg = (basic[2] ?? "").trim();
     return arg.length > 0 ? { command, body: arg } : { command };
   }

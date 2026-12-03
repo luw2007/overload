@@ -11,7 +11,11 @@ import {
   type RawCardActionEvent,
   type RawMessageEvent,
 } from "@larksuiteoapi/node-sdk";
+import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import type { FeishuConfigOptions } from "./feishu-config";
+import type { FeishuOAuthRefreshFn } from "./feishu-oauth";
+import type { RecallMessageTransport } from "./message-recaller";
 import { assertOkResponse, type FeishuCardCallbackResponse, type FeishuRawCardKitApi } from "./feishu-cardkit";
 import type { OutboundLedgerEntry, OutboundLedgerRow } from "./store";
 import type { ChannelAddress, ChannelMessage, DeliveryReceipt } from "./types";
@@ -40,6 +44,20 @@ export type FeishuChannelConfig = {
   botOpenId?: string;
   ambientWake?: boolean;
   followOpenIds?: string[];
+  db?: Database;
+  webBaseUrl?: string;
+  recallTransport?: RecallMessageTransport;
+  executeTriageNow?: (ctx: { chatId: string; actorId: string }) => Promise<{
+    summary: string;
+    scannedObservations?: number;
+    vipCount?: number;
+    pendingApprovals?: number;
+  }>;
+  enableOAuthAutoRefresh?: boolean;
+  oauthRefreshIntervalMs?: number;
+  oauthConfigOptions?: FeishuConfigOptions | string;
+  oauthRefreshFn?: FeishuOAuthRefreshFn;
+  oauthFetchImpl?: typeof fetch;
 };
 
 export type FeishuSdkMessage = Pick<

@@ -400,3 +400,141 @@ describe("v2/views/topics: 3-pane rendering, INV-05 write-lock, Feishu anchors &
     expect(bus.toMentionTokens()).toEqual([chip!.mention]);
   });
 });
+
+
+import { bootWorkbench } from "../src/web/static/v2/boot.js";
+
+describe("P0-1: Focus real submission via POST /api/v2/focus/decide + failure rollback", () => {
+  test("api.decideFocusItem posts to /api/v2/focus/decide and api.getMetrics queries /api/v2/metrics", async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const mockFetch = async (url: string, init: RequestInit = {}) => {
+      calls.push({
+        url,
+        method: init.method || "GET",
+        body: typeof init.body === "string" ? init.body : undefined,
+      });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const client = createV2ApiClient(mockFetch as unknown as typeof fetch, { baseUrl: "http://127.0.0.1:4173" });
+    await client.decideFocusItem({ itemId: "gate-1", decision: "approve" });
+    await client.getMetrics();
+    expect(calls).toEqual([
+      {
+        url: "http://127.0.0.1:4173/api/v2/focus/decide",
+        method: "POST",
+        body: JSON.stringify({ itemId: "gate-1", decision: "approve" }),
+      },
+      {
+        url: "http://127.0.0.1:4173/api/v2/metrics",
+        method: "GET",
+        body: undefined,
+      },
+    ]);
+  });
+
+  test("bootWorkbench click & keyboard triage submit POST /api/v2/focus/decide, refresh on success, and rollback on failure", async () => {
+    const clickListeners: Array<(ev: any) => void> = [];
+    const keyListeners: Array<(ev: any) => void> = [];
+    const fakeRoot = {
+      innerHTML: "",
+      addEventListener(type: string, fn: (ev: any) => void) {
+        if (type === "click") clickListeners.push(fn);
+      },
+      querySelector() {
+        return null;
+      },
+    };
+    const prevWindow = (globalThis as any).window;
+    (globalThis as any).window = {
+      addEventListener(type: string, fn: (ev: any) => void) {
+        if (type === "keydown") keyListeners.push(fn);
+      },
+    };
+
+    try {
+      let focusItems = [
+        { id: "gate-101", category: "gate", title: "Deploy Prod", summary: "Confirm release", status: "pending" },
+        { id: "gate-102", category: "gate", title: "Drop Temp Table", summary: "Cleanup", status: "pending" },
+      ];
+      let failNextDecide = false;
+      const decideCalls: Array<{ itemId: string; decision: string }> = [];
+
+      const mockFetch = async (url: string, init: RequestInit = {}) => {
+        const method = init.method || "GET";
+        if (method === "GET" && url.includes("/api/v2/selection/chips")) {
+          return new Response(JSON.stringify({ ok: true, chips: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (method === "GET" && url.includes("/api/v2/focus")) {
+          return new Response(JSON.stringify({ ok: true, items: focusItems }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (method === "POST" && url.includes("/api/v2/focus/decide")) {
+          const body = JSON.parse(String(init.body || "{}")) as { itemId: string; decision: string };
+          decideCalls.push(body);
+          if (failNextDecide) {
+            return new Response(JSON.stringify({ ok: false, error: "stale_gate_epoch" }), {
+              status: 409,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          focusItems = focusItems.map((it) =>
+            it.id === body.itemId ? { ...it, status: body.decision === "approve" ? "approved" : "denied" } : it,
+          );
+          return new Response(JSON.stringify({ ok: true, itemId: body.itemId, decision: body.decision }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      };
+
+      const wb = bootWorkbench({
+        root: fakeRoot as any,
+        search: "?focus=focus",
+        fetchImpl: mockFetch as unknown as typeof fetch,
+        eventSourceCtor: undefined,
+      });
+      await wb.refreshPane("focus");
+      expect(fakeRoot.innerHTML).toContain("gate-101");
+
+      // 1) Click approve button -> real POST /api/v2/focus/decide + refresh
+      const fakeTarget = {
+        dataset: { action: "approve", itemId: "gate-101" },
+        closest(sel: string) {
+          return sel.includes("[data-action]") ? fakeTarget : null;
+        },
+      };
+      clickListeners[0]!({ target: fakeTarget });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(decideCalls).toEqual([{ itemId: "gate-101", decision: "approve" }]);
+      expect(fakeRoot.innerHTML).toContain('data-item-id="gate-101" data-category="gate" data-status="approved"');
+
+      // 2) Keyboard 'd' on gate-102 fails -> rollback status to pending & display error alert
+      failNextDecide = true;
+      keyListeners[0]!({ key: "j", target: {} });
+      keyListeners[0]!({ key: "d", target: {} });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(decideCalls).toEqual([
+        { itemId: "gate-101", decision: "approve" },
+        { itemId: "gate-102", decision: "deny" },
+      ]);
+      expect(fakeRoot.innerHTML).toContain('data-focus-error="true"');
+      expect(fakeRoot.innerHTML).toContain("stale_gate_epoch");
+      expect(fakeRoot.innerHTML).toContain('data-item-id="gate-102" data-category="gate" data-status="pending"');
+      wb.destroy();
+    } finally {
+      (globalThis as any).window = prevWindow;
+    }
+  });
+});

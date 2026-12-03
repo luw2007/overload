@@ -192,17 +192,11 @@ export async function proactiveRoute(
       return jsonNoStore({ ok: true, summary });
     }
 
-    if (request.method === "GET" && url.pathname === "/api/proactive/context") {
-      return jsonNoStore({ context: store.getContext() });
-    }
-
-    if (request.method === "POST" && url.pathname === "/api/proactive/context") {
-      const body = await readJsonBody(request);
-      if (!isRecord(body.value)) {
-        return jsonNoStore({ error: "value object is required" }, { status: 400 });
-      }
-      store.saveContext(body.value, "user");
-      return jsonNoStore({ ok: true, context: store.getContext() });
+    if ((request.method === "GET" || request.method === "POST") && url.pathname === "/api/proactive/context") {
+      return jsonNoStore(
+        { error: "route_removed", replacement: "/api/v2/events/stream" },
+        { status: 410 },
+      );
     }
 
     if (url.pathname === "/api/proactive/message-filters") {

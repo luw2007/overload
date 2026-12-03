@@ -91,12 +91,15 @@ export function createFocusState(items = [], options = {}) {
     : [...normalized].sort((a, b) => CATEGORY_ORDER[a.category] - CATEGORY_ORDER[b.category]);
   const initialIndex = ordered.length > 0 ? Math.min(Math.max(0, options.activeIndex ?? 0), ordered.length - 1) : -1;
 
+  const pendingIds = Array.isArray(options.pendingIds) ? options.pendingIds.map((id) => String(id)) : [];
   return Object.freeze({
     items: Object.freeze(ordered),
     activeIndex: initialIndex,
     openedItemId: options.openedItemId ?? null,
     lastAction: null,
     history: Object.freeze([]),
+    pendingIds: Object.freeze(pendingIds),
+    errorMessage: options.errorMessage ? String(options.errorMessage) : null,
   });
 }
 
@@ -198,20 +201,22 @@ function renderItemMetaBadges(item) {
   return badges.join("");
 }
 
-function renderFocusItem(item, isFocused) {
+function renderFocusItem(item, isFocused, isSubmitting = false) {
   const focusAttrs = isFocused ? ' data-focused="true" aria-selected="true"' : ' data-focused="false" aria-selected="false"';
-  const focusClass = isFocused ? "v2-focus-item is-focused" : "v2-focus-item";
+  const submitAttr = isSubmitting ? ' data-submitting="true"' : "";
+  const disabledAttr = isSubmitting ? " disabled" : "";
+  const focusClass = `${isFocused ? "v2-focus-item is-focused" : "v2-focus-item"}${isSubmitting ? " is-submitting" : ""}`;
   return [
-    `<li class="${focusClass}" data-item-id="${escapeHtml(item.id)}" data-category="${escapeHtml(item.category)}" data-status="${escapeHtml(item.status)}"${focusAttrs}>`,
+    `<li class="${focusClass}" data-item-id="${escapeHtml(item.id)}" data-category="${escapeHtml(item.category)}" data-status="${escapeHtml(item.status)}"${focusAttrs}${submitAttr}>`,
     `<div class="v2-focus-item__head">`,
     `<strong class="v2-focus-item__title">${escapeHtml(item.title)}</strong>`,
-    `<div class="v2-focus-item__badges">${renderItemMetaBadges(item)}</div>`,
+    `<div class="v2-focus-item__badges">${renderItemMetaBadges(item)}${isSubmitting ? '<span class="v2-badge v2-badge--info">提交中…</span>' : ""}</div>`,
     `</div>`,
     item.summary ? `<p class="v2-focus-item__summary">${escapeHtml(item.summary)}</p>` : "",
     `<div class="v2-focus-item__actions">`,
-    `<button type="button" data-action="approve" data-item-id="${escapeHtml(item.id)}">[a] 批准</button>`,
-    `<button type="button" data-action="deny" data-item-id="${escapeHtml(item.id)}">[d] 拒绝</button>`,
-    `<button type="button" data-action="defer" data-item-id="${escapeHtml(item.id)}">[r] 推迟</button>`,
+    `<button type="button" data-action="approve" data-item-id="${escapeHtml(item.id)}"${disabledAttr}>[a] 批准</button>`,
+    `<button type="button" data-action="deny" data-item-id="${escapeHtml(item.id)}"${disabledAttr}>[d] 拒绝</button>`,
+    `<button type="button" data-action="defer" data-item-id="${escapeHtml(item.id)}"${disabledAttr}>[r] 推迟</button>`,
     `<button type="button" data-action="open" data-item-id="${escapeHtml(item.id)}">[Enter] 详情</button>`,
     `</div>`,
     `</li>`,
@@ -241,6 +246,10 @@ export function renderFocusView(state) {
   const safeState = state && Array.isArray(state.items) ? state : createFocusState([]);
   const activeItem = safeState.items[safeState.activeIndex] || null;
   const pendingCount = safeState.items.filter((i) => i.status === "pending").length;
+  const submittingSet = new Set(Array.isArray(safeState.pendingIds) ? safeState.pendingIds : []);
+  const errorHtml = safeState.errorMessage
+    ? `<div class="v2-alert v2-alert--danger" role="alert" data-focus-error="true">${escapeHtml(safeState.errorMessage)}</div>`
+    : "";
 
   const grouped = { gate: [], now: [], upcoming: [] };
   for (const item of safeState.items) {
@@ -254,7 +263,7 @@ export function renderFocusView(state) {
       const bodyHtml =
         bucket.length > 0
           ? `<ul class="v2-focus-list">${bucket
-              .map((item) => renderFocusItem(item, activeItem?.id === item.id))
+              .map((item) => renderFocusItem(item, activeItem?.id === item.id, submittingSet.has(item.id)))
               .join("")}</ul>`
           : `<p class="v2-focus-empty">${escapeHtml(meta.emptyText)}</p>`;
       return [
@@ -278,6 +287,7 @@ export function renderFocusView(state) {
     `<kbd>j</kbd>/<kbd>k</kbd> 移动 · <kbd>a</kbd> 批准 · <kbd>d</kbd> 拒绝 · <kbd>r</kbd> 推迟 · <kbd>Enter</kbd> 详情`,
     `</div>`,
     `</header>`,
+    errorHtml,
     `<div class="v2-focus-sections">${sectionsHtml}</div>`,
     renderDetailDrawer(safeState),
     `</div>`,

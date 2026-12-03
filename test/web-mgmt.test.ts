@@ -26,7 +26,7 @@ function fixture(coverage = "ledger_full", state = "done") {
   readFileSync(new URL("../src/ingest/schema.sql", import.meta.url), "utf8"),
  );
  db
-  .query("INSERT INTO control_works VALUES (?,?,?,?,?,?,?,?,?)")
+  .query("INSERT INTO control_works(work_id,title,source,source_id,state,revision,contract,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)")
   .run("w", "work", "test", "w", "active", 0, null, 1, 1);
  db
   .query(
@@ -174,7 +174,7 @@ describe("management web routes", () => {
 
 test("alias projection preserves history, rejects revival, and correction supersedes evidence", async () => {
  const f=fixture(), db=new Database(f.controlPath);
- db.query("INSERT INTO control_works VALUES (?,?,?,?,?,?,?,?,?)").run("canonical","canonical","test","canonical","candidate",0,null,1,1);
+ db.query("INSERT INTO control_works(work_id,title,source,source_id,state,revision,contract,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)").run("canonical","canonical","test","canonical","candidate",0,null,1,1);
  db.query("INSERT INTO mgmt_work_profile(work_id,origin_mode,closeout_owner,track_state,decision_owner,discovered_title,updated_at) VALUES ('canonical','discovered','mgmt','tracking','owner','canonical',1)").run();
  db.query("INSERT INTO mgmt_artifacts VALUES ('artifact','w','file','/tmp/a','/tmp/a',1)").run();
  db.query("INSERT INTO mgmt_links(link_id,work_id,subject,relation,object,confidence,evidence_ref,observed_at) VALUES ('link','w','e','modified','artifact','strong','jsonl:session#1',1)").run();

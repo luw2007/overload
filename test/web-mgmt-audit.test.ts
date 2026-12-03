@@ -20,7 +20,7 @@ function fixture() {
   const db = new Database(controlPath);
   ensureControlSchema(db);
   ensureMgmtSchema(db);
-  db.query("INSERT INTO control_works VALUES (?,?,?,?,?,?,?,?,?)").run("w", "work", "test", "w", "active", 1, null, 1, 1);
+  db.query("INSERT INTO control_works(work_id,title,source,source_id,state,revision,contract,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)").run("w", "work", "test", "w", "active", 1, null, 1, 1);
   db.query("INSERT INTO mgmt_work_profile(work_id,origin_mode,closeout_owner,track_state,decision_owner,discovered_title,input_head,updated_at) VALUES ('w','discovered','mgmt','tracking','owner','work','secret input',1)").run();
   db.query("INSERT INTO mgmt_manifests(manifest_id,work_id,verification,built_by,built_at) VALUES ('m','w','[]','owner',2)").run();
   db.query("INSERT INTO mgmt_acceptances VALUES ('a','w','m','accepted','owner','{}',NULL,NULL)").run();

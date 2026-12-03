@@ -37,6 +37,10 @@ function head(): string {
 beforeAll(async () => {
   mkdirSync(repo, { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: repo });
+  git(["config", "core.hooksPath", "/dev/null"]);
+  git(["config", "commit.gpgsign", "false"]);
+  git(["config", "user.email", "t@example.com"]);
+  git(["config", "user.name", "t"]);
   writeFileSync(join(repo, "f.txt"), "v1\n");
   git(["-c", "user.email=t@example.com", "-c", "user.name=t", "add", "."]);
   git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "c1"]);
