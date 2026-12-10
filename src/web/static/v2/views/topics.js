@@ -6,6 +6,12 @@
 
 import { formatTimestamp } from "../format.js";
 import { escapeHtml, h, renderToString } from "../vendor/preact-lite.js";
+import {
+  renderConversationsSubViewVNode,
+  renderSessionsSubViewVNode,
+  renderTasksSubViewVNode,
+  renderWorkSummaryCardVNode,
+} from "./workstream-panels.js";
 
 const MAX_SNIPPET_CHARS = 240;
 export const MAX_SELECTION_CHIPS = 8;
@@ -299,152 +305,6 @@ function renderLeftPaneVNode(items, activeId, options = {}) {
   );
 }
 
-function renderTasksSubViewVNode(tasks = []) {
-  if (!Array.isArray(tasks) || tasks.length === 0) {
-    return h("p", { class: "v2-empty" }, "该事项暂无拆解执行任务");
-  }
-  return h(
-    "ul",
-    { class: "v2-subview-list", "data-subview-panel": "tasks" },
-    tasks.map((task) =>
-      h(
-        "li",
-        { key: task.taskId, class: "v2-subview-card", "data-task-id": task.taskId, "data-task-mode": task.mode },
-        h(
-          "div",
-          { class: "v2-subview-card__head" },
-          h("strong", null, task.title || task.taskId),
-          h("span", { class: "v2-badge" }, task.status),
-          h("span", { class: "v2-badge v2-badge--muted" }, task.mode === "managed_worktree" ? "Worktree 托管" : "Proactive 步骤"),
-          h("span", { class: "v2-mono v2-subview-card__meta" }, `尝试 ${task.attempts}`),
-        ),
-        task.branch || task.cwd
-          ? h(
-              "div",
-              { class: "v2-subview-card__path v2-mono" },
-              [task.branch ? `branch:${task.branch}` : null, task.cwd].filter(Boolean).join(" · "),
-            )
-          : null,
-        task.error ? h("p", { class: "v2-alert v2-alert--danger" }, task.error) : null,
-        Array.isArray(task.runs) && task.runs.length > 0
-          ? h(
-              "ol",
-              { class: "v2-run-list" },
-              task.runs.map((run) =>
-                h(
-                  "li",
-                  { key: run.runId, class: "v2-run-row" },
-                  h("span", { class: "v2-mono" }, `Run #${run.attempt}`),
-                  h("span", { class: "v2-badge v2-badge--muted" }, run.harnessId || run.runtime),
-                  h("span", { class: "v2-badge" }, run.status),
-                  run.startedAt ? h("time", { title: run.startedAt }, formatTimestamp(run.startedAt)) : null,
-                  run.error ? h("span", { class: "v2-run-row__err" }, run.error) : null,
-                ),
-              ),
-            )
-          : null,
-      ),
-    ),
-  );
-}
-
-function renderConversationsSubViewVNode(conversations = [], sessions = []) {
-  const blockedSession = (sessions || []).find((s) => s.state === "blocked");
-  const blockedBanner = blockedSession
-    ? h(
-        "div",
-        { class: "v2-alert v2-alert--warning", "data-live-blocked-banner": "true" },
-        `活会话 ${blockedSession.stableId} 正在阻塞等待（${blockedSession.terminalApp || blockedSession.host}）。按 AGENTS 原则 6，请直接前往原终端现场处理，勿静默重启。`,
-      )
-    : null;
-
-  if (!Array.isArray(conversations) || conversations.length === 0) {
-    return h(
-      "div",
-      { "data-subview-panel": "conversations" },
-      blockedBanner,
-      h("p", { class: "v2-empty" }, "该事项暂未绑定外部或网页对话线程"),
-    );
-  }
-
-  return h(
-    "div",
-    { class: "v2-subview-stack", "data-subview-panel": "conversations" },
-    blockedBanner,
-    conversations.map((conv) =>
-      h(
-        "article",
-        { key: conv.conversationId, class: "v2-subview-card", "data-conversation-id": conv.conversationId },
-        h(
-          "header",
-          { class: "v2-subview-card__head" },
-          h("strong", null, `${conv.channel === "feishu" ? "飞书线程" : "对话线程"} · ${conv.conversationId.slice(0, 12)}`),
-          conv.anchor?.rootMessageId ? h("span", { class: "v2-anchor-badge v2-anchor-badge--om" }, conv.anchor.rootMessageId) : null,
-          conv.model ? h("span", { class: "v2-badge v2-badge--muted" }, `${conv.provider ? `${conv.provider}/` : ""}${conv.model}`) : null,
-        ),
-        Array.isArray(conv.turns) && conv.turns.length > 0
-          ? h(
-              "ol",
-              { class: "v2-turn-list" },
-              conv.turns.map((turn) =>
-                h(
-                  "li",
-                  { key: turn.turnId, class: "v2-turn-row", "data-turn-state": turn.state },
-                  h(
-                    "div",
-                    { class: "v2-timeline-entry__meta" },
-                    h("span", { class: "v2-badge" }, `Turn #${turn.sequence}`),
-                    h("span", { class: "v2-badge v2-badge--muted" }, turn.state),
-                    turn.createdAt ? h("time", { title: turn.createdAt }, formatTimestamp(turn.createdAt)) : null,
-                  ),
-                  h("p", { class: "v2-turn-row__input" }, turn.text),
-                  turn.output ? h("p", { class: "v2-turn-row__output" }, turn.output) : null,
-                  turn.reason ? h("p", { class: "v2-turn-row__reason" }, turn.reason) : null,
-                ),
-              ),
-            )
-          : h("p", { class: "v2-empty" }, "暂无轮次记录"),
-      ),
-    ),
-  );
-}
-
-function renderSessionsSubViewVNode(sessions = []) {
-  if (!Array.isArray(sessions) || sessions.length === 0) {
-    return h("p", { class: "v2-empty" }, "暂无绑定的本地算力会话（Session）");
-  }
-  return h(
-    "ul",
-    { class: "v2-subview-list", "data-subview-panel": "sessions" },
-    sessions.map((sess) =>
-      h(
-        "li",
-        { key: sess.stableId, class: "v2-subview-card", "data-session-stable-id": sess.stableId },
-        h(
-          "div",
-          { class: "v2-subview-card__head" },
-          h("code", { class: "v2-mono" }, sess.stableId),
-          h("span", { class: `v2-badge v2-badge--${sess.state === "alive" ? "ok" : sess.state === "blocked" ? "warning" : "muted"}` }, sess.state),
-          h("span", { class: "v2-badge" }, `Harness: ${sess.harnessId}`),
-          sess.modelId ? h("span", { class: "v2-badge v2-badge--muted" }, `Model: ${sess.modelId}`) : null,
-        ),
-        h(
-          "dl",
-          { class: "v2-evidence-meta" },
-          h("dt", null, "Host"),
-          h("dd", null, sess.host || "local"),
-          sess.cwd ? [h("dt", { key: "dt-cwd" }, "Workspace"), h("dd", { key: "dd-cwd", class: "v2-mono" }, sess.cwd)] : null,
-          sess.branch ? [h("dt", { key: "dt-br" }, "Branch"), h("dd", { key: "dd-br", class: "v2-mono" }, sess.branch)] : null,
-          sess.terminalApp || sess.terminalTty
-            ? [h("dt", { key: "dt-term" }, "Terminal"), h("dd", { key: "dd-term", class: "v2-mono" }, [sess.terminalApp, sess.terminalTty].filter(Boolean).join(" · "))]
-            : null,
-          sess.pid ? [h("dt", { key: "dt-pid" }, "PID"), h("dd", { key: "dd-pid", class: "v2-mono" }, String(sess.pid))] : null,
-        ),
-      ),
-    ),
-  );
-}
-
 function renderCenterPaneVNode(activeTopic, timeline = [], workDetail = null, activeSubView = "timeline") {
   if (!activeTopic) {
     return h(
@@ -472,7 +332,7 @@ function renderCenterPaneVNode(activeTopic, timeline = [], workDetail = null, ac
   } else if (activeSubView === "conversations") {
     bodyNode = renderConversationsSubViewVNode(conversations, sessions);
   } else if (activeSubView === "sessions") {
-    bodyNode = renderSessionsSubViewVNode(sessions);
+    bodyNode = renderSessionsSubViewVNode(sessions, activeTopic);
   } else {
     bodyNode =
       timeline.length > 0
@@ -595,82 +455,7 @@ function renderEvidenceLinksVNode(links = []) {
   );
 }
 
-function renderWorkSummaryCardVNode(activeTopic, workDetail) {
-  if (!activeTopic) return null;
-  const contract = workDetail?.contract || null;
-  const objective = contract?.objective || contract?.goal || "";
-  const acceptance = Array.isArray(contract?.acceptance) ? contract.acceptance : [];
-  const nonGoals = Array.isArray(contract?.non_goals) ? contract.non_goals : [];
-  const firstSession = workDetail?.sessions?.[0] || activeTopic.activeSession || null;
-  const attentionItems = Array.isArray(workDetail?.attentionItems) ? workDetail.attentionItems : [];
-  if (!contract && !firstSession && attentionItems.length === 0 && !activeTopic.contractRevision) {
-    return null;
-  }
-  return h(
-    "section",
-    { class: "v2-work-meta-card", "data-section": "work-contract-fabric" },
-    h(
-      "div",
-      { class: "v2-work-meta-card__head" },
-      h("h3", null, "契约与执行底座"),
-      activeTopic.contractRevision ? h("span", { class: "v2-badge" }, `r${activeTopic.contractRevision}`) : null,
-      activeTopic.state ? h("span", { class: "v2-badge v2-badge--muted" }, activeTopic.state) : null,
-    ),
-    objective ? h("p", { class: "v2-work-meta-card__goal" }, objective) : null,
-    acceptance.length > 0
-      ? h(
-          "dl",
-          { class: "v2-evidence-meta" },
-          h("dt", null, "验收标准"),
-          h("dd", null, acceptance.map((a) => a?.description || a?.id).filter(Boolean).join("；")),
-          nonGoals.length > 0 ? [h("dt", { key: "ng-dt" }, "非目标"), h("dd", { key: "ng-dd" }, nonGoals.join("；"))] : null,
-          contract?.decision_owner ? [h("dt", { key: "do-dt" }, "责任人"), h("dd", { key: "do-dd" }, contract.decision_owner)] : null,
-        )
-      : null,
-    firstSession
-      ? h(
-          "dl",
-          { class: "v2-evidence-meta" },
-          h("dt", null, "Harness"),
-          h("dd", null, firstSession.harnessId || "—"),
-          firstSession.modelId ? [h("dt", { key: "m-dt" }, "Model"), h("dd", { key: "m-dd" }, firstSession.modelId)] : null,
-          firstSession.cwd ? [h("dt", { key: "w-dt" }, "Local"), h("dd", { key: "w-dd", class: "v2-mono" }, firstSession.cwd)] : null,
-        )
-      : null,
-    attentionItems.length > 0
-      ? h(
-          "div",
-          { class: "v2-work-meta-card__attn" },
-          h("span", { class: "v2-badge v2-badge--warning" }, `${attentionItems.length} 项待决卡在 Focus`),
-          h(
-            "ul",
-            { class: "v2-subview-list" },
-            attentionItems.map((item) =>
-              h(
-                "li",
-                { key: item.itemId, class: "v2-subview-card", "data-attention-item-id": item.itemId },
-                h("strong", null, item.conclusion || item.itemId),
-                item.trigger ? h("p", { class: "v2-topic-row__summary" }, item.trigger) : null,
-                item.impact ? h("p", { class: "v2-topic-row__summary" }, item.impact) : null,
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    class: "v2-btn--subtle",
-                    "data-action": "jump-focus",
-                    "data-item-id": item.itemId,
-                  },
-                  "前往 Focus 处理 →",
-                ),
-              ),
-            ),
-          ),
-        )
-      : null,
-  );
-}
-
-function renderRightPaneVNode(activeTopic, evidence, selectedText = "", chips = [], workDetail = null) {
+function renderRightPaneVNode(activeTopic, evidence, selectedText = "", chips = [], workDetail = null, contractEditorOpen = false) {
   const topicId = activeTopic?.id || "";
   const atCap = chips.length >= MAX_SELECTION_CHIPS;
   const captureBar = h(
@@ -693,7 +478,7 @@ function renderRightPaneVNode(activeTopic, evidence, selectedText = "", chips = 
       : null,
   );
 
-  const metaCard = renderWorkSummaryCardVNode(activeTopic, workDetail);
+  const metaCard = renderWorkSummaryCardVNode(activeTopic, workDetail, contractEditorOpen);
 
   if (!evidence) {
     return h(
@@ -806,7 +591,7 @@ export function TopicsViewVNode(state = {}) {
       createFormOpen: state.createFormOpen,
     }),
     renderCenterPaneVNode(activeTopic, timeline, workDetail, activeSubView),
-    renderRightPaneVNode(activeTopic, evidence, selectedText, chips, workDetail),
+    renderRightPaneVNode(activeTopic, evidence, selectedText, chips, workDetail, Boolean(state.contractEditorOpen)),
     renderFloatingSelectionPopoverVNode(state.selectionPopover, activeTopic, chips.length),
   );
 }

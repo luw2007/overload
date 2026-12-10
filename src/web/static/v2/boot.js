@@ -59,6 +59,7 @@ export function bootWorkbench({
     workFilter: initialRoute.workFilter,
     activeSubView: initialRoute.workSubView,
     createFormOpen: false,
+    contractEditorOpen: false,
     timeline: [],
     evidence: null,
     selectionPopover: null,
@@ -151,6 +152,7 @@ export function bootWorkbench({
           workFilter: paneData.workFilter,
           activeSubView: paneData.activeSubView,
           createFormOpen: paneData.createFormOpen,
+          contractEditorOpen: paneData.contractEditorOpen,
           activeTopicId: shellState.activeTargetId,
           timeline: paneData.timeline,
           evidence: paneData.evidence,
@@ -366,6 +368,7 @@ export function bootWorkbench({
     if (tab === "topics" && (shellState.activeTab !== tab || targetId !== shellState.activeTargetId)) {
       paneData.timeline = [];
       paneData.evidence = null;
+      paneData.contractEditorOpen = false;
       selectionCtrl.resetSelection();
     }
     if (tab === "topics") nextBadges.topic = 0;

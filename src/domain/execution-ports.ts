@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { performJump, type Executor as JumpExecutor } from "../shared/jump";
 import { tableExists } from "../shared/sqlite-helpers";
 import type {
   AgentHarnessDescriptor,
@@ -14,6 +15,7 @@ import type {
   ModelTierProfile,
   RuntimeSessionSnapshot,
   SessionIncarnationSnapshot,
+  SessionJumpOutcome,
   SessionLivenessState,
 } from "./types";
 
@@ -331,7 +333,11 @@ function readLedgerSessions(
  * Outbound Adapter 3: Local Execution & Workspace port reading real worktrees
  * (`orchestrator.tasks`, `proactive_tasks`, `conversations`) + live host sessions (`ledger.db`).
  */
-export function createLocalWorkspacePort(db: Database, ledgerPath?: string): LocalWorkspacePort {
+export function createLocalWorkspacePort(
+  db: Database,
+  ledgerPath?: string,
+  jumpExecutor?: JumpExecutor,
+): LocalWorkspacePort {
   function listSessions(filter?: {
     stableIds?: readonly string[];
     cwds?: readonly string[];
@@ -488,7 +494,77 @@ export function createLocalWorkspacePort(db: Database, ledgerPath?: string): Loc
     return Array.from(map.values()).slice(0, 30);
   }
 
-  return { listWorkspaces, listSessions };
+  async function jumpToSession(stableId: string): Promise<SessionJumpOutcome> {
+    const id = String(stableId || "").trim();
+    if (!id) return { ok: false, opened: false, stableId: "", error: "invalid_stable_id" };
+    if (!ledgerPath || !existsSync(ledgerPath)) {
+      return { ok: false, opened: false, stableId: id, error: "ledger_unavailable" };
+    }
+    let ledgerDb: Database | null = null;
+    let hostRow: { app: string; session_id: string | null; tty: string | null } | null = null;
+    let attachRow: { platform: string; binding: string } | null = null;
+    let sessionHost: string | null = null;
+    try {
+      ledgerDb = new Database(ledgerPath, { readonly: true });
+      if (tableExists(ledgerDb, "sessions")) {
+        const s = ledgerDb.query<{ host: string | null }, [string]>("SELECT host FROM sessions WHERE stable_id=?").get(id);
+        sessionHost = s?.host ?? null;
+      }
+      if (tableExists(ledgerDb, "session_hosts")) {
+        hostRow = ledgerDb
+          .query<{ app: string; session_id: string | null; tty: string | null }, [string]>(
+            "SELECT app, session_id, tty FROM session_hosts WHERE stable_id=?",
+          )
+          .get(id);
+      }
+      if (!hostRow && tableExists(ledgerDb, "attachments")) {
+        attachRow = ledgerDb
+          .query<{ platform: string; binding: string }, [string]>(
+            "SELECT platform, binding FROM attachments WHERE stable_id=? AND valid=1 ORDER BY observed_at DESC LIMIT 1",
+          )
+          .get(id);
+      }
+    } catch (err) {
+      return { ok: false, opened: false, stableId: id, error: err instanceof Error ? err.message : "ledger_read_failed" };
+    } finally {
+      try { ledgerDb?.close(); } catch {}
+    }
+
+    const target = hostRow
+      ? {
+          source: "host" as const,
+          platform: hostRow.app.toLowerCase(),
+          binding: hostRow.session_id || hostRow.tty,
+          tty: hostRow.tty,
+          host: sessionHost,
+        }
+      : attachRow
+        ? {
+            source: "attachment" as const,
+            platform: attachRow.platform.toLowerCase(),
+            binding: attachRow.binding,
+            tty: null,
+            host: sessionHost,
+          }
+        : null;
+
+    if (!target || !target.binding) {
+      return { ok: false, opened: false, stableId: id, error: "no_terminal_binding_found" };
+    }
+
+    const res = await performJump(target, jumpExecutor);
+    return {
+      ok: res.opened,
+      opened: res.opened,
+      stableId: id,
+      platform: target.platform,
+      binding: target.binding,
+      ...(target.tty ? { tty: target.tty } : {}),
+      ...(res.error ? { error: res.error } : {}),
+    };
+  }
+
+  return { listWorkspaces, listSessions, jumpToSession };
 }
 
 export function collectExecutionFabricSnapshot(

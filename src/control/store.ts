@@ -88,7 +88,6 @@ export {
   type TransitionDetail,
   type Recovery,
   openStore,
-  syncProactiveWork,
   addTask,
   bindTaskContract,
   getTask,

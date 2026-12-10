@@ -256,7 +256,18 @@ export interface ModelRoutingPort {
   getRoutingSnapshot(): ModelRoutingSnapshot;
 }
 
+export interface SessionJumpOutcome {
+  readonly ok: boolean;
+  readonly opened: boolean;
+  readonly stableId: string;
+  readonly platform?: string;
+  readonly binding?: string;
+  readonly tty?: string;
+  readonly error?: string;
+}
+
 export interface LocalWorkspacePort {
   listWorkspaces(): readonly LocalWorkspaceDescriptor[];
   listSessions(filter?: { stableIds?: readonly string[]; cwds?: readonly string[]; limit?: number }): readonly RuntimeSessionSnapshot[];
+  jumpToSession?(stableId: string): Promise<SessionJumpOutcome>;
 }

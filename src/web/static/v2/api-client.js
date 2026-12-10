@@ -160,6 +160,12 @@ export function createV2ApiClient(fetchImpl = globalThis.fetch, options = {}) {
       request("POST", `/api/v2/works/${encodeURIComponent(String(workId))}/archive`, { body: {} }),
     stopWork: (workId, payload) =>
       request("POST", `/api/v2/works/${encodeURIComponent(String(workId))}/stop`, { body: payload || {} }),
+    reviseWorkContract: (workId, payload) =>
+      request("POST", `/api/v2/works/${encodeURIComponent(String(workId))}/contract`, { body: payload }),
+    handoffWork: (workId, payload) =>
+      request("POST", `/api/v2/works/${encodeURIComponent(String(workId))}/handoff`, { body: payload }),
+    jumpToSession: (stableId) =>
+      request("POST", `/api/v2/sessions/${encodeURIComponent(String(stableId))}/jump`, { body: {} }),
     getMemoryDoc: (query) => request("GET", "/api/v2/memory/doc", { query }),
     getGovernance: () => request("GET", "/api/v2/governance"),
     getMetrics: () => request("GET", "/api/v2/metrics"),

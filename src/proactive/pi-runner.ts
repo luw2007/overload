@@ -6,6 +6,7 @@ import { PiRuntime } from "../adapters/pi";
 import type { AgentRuntime } from "../adapters/types";
 import {
   addTask as addOrchestratorTask,
+  createWork,
   getAttention,
   getWork,
   openStore as openOrchestratorStore,
@@ -166,8 +167,26 @@ function projectBlockedRuntimeAsk(
 ): void {
   store.atomic(() => {
     const db = store.database;
-    const work = getWork(db, task.id);
-    if (!work || work.state !== "active") return;
+    let work = getWork(db, task.parentId || task.id) ?? getWork(db, task.id);
+    if (!work) {
+      work = createWork(db, {
+        work_id: task.id,
+        title: task.title,
+        source: "proactive",
+        source_id: `proactive:task:${task.id}`,
+        authority: task.authority ?? "owner_instruction",
+        contract: {
+          objective: task.title,
+          acceptance: [{ id: "acc-1", kind: "human", description: "Runtime gate approved by owner" }],
+          non_goals: [],
+          scope: { cwd: workspace },
+          budget: {},
+          stop_conditions: [{ id: "owner_deny", kind: "judgment", description: "Owner denied runtime action" }],
+          decision_owner: "operator",
+        },
+      });
+    }
+    if (work.state !== "active") return;
     const approvalId = `runtime-ask:${run.id}:${requestId ?? "gate"}`;
     const itemId = `proactive:${approvalId}`;
     const existing = getAttention(db, itemId);

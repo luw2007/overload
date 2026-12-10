@@ -2,7 +2,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { syncProactiveWork, type Work, type WorkAuthority, type WorkOrigin } from "../control/store";
+import type { WorkAuthority, WorkOrigin } from "../control/store";
 import { openMailbox } from "../decision-bot/mailbox";
 import {
   ensureProactiveReceiptColumns,
@@ -369,22 +369,6 @@ export class ProactiveStore {
         }
         throw e;
       }
-      syncProactiveWork(this.db, {
-        work_id: id,
-        title: input.title,
-        source: "proactive",
-        source_id: `proactive:task:${id}`,
-        state: workStateForTaskStatus(status),
-        parent_work_id: input.parentId ?? null,
-        authority,
-        origin,
-        priority,
-        dedupe_key: input.dedupeKey ?? null,
-        attempt_count: 0,
-        next_run_at: input.nextRunAt ? Date.parse(input.nextRunAt) || null : null,
-        goal_digest: goalDigest,
-        contract: defaultProactiveWorkContract(input.title, cwd),
-      });
       return this.getTask(id)!;
     });
   }
@@ -437,23 +421,7 @@ export class ProactiveStore {
       );
       const sql = entries.map(([key]) => `${allowed[key]}=?`).concat("updated_at=?").join(",");
       this.db.query(`UPDATE proactive_tasks SET ${sql} WHERE id=?`).run(...values, now(), id);
-      const updated = this.getTask(id)!;
-      syncProactiveWork(this.db, {
-        work_id: id,
-        title: updated.title,
-        source: "proactive",
-        source_id: `proactive:task:${id}`,
-        state: workStateForTaskStatus(updated.status),
-        parent_work_id: updated.parentId ?? null,
-        authority: updated.authority ?? "owner_instruction",
-        origin: updated.origin ?? null,
-        priority: updated.priority,
-        dedupe_key: updated.dedupeKey ?? null,
-        attempt_count: updated.attempts,
-        next_run_at: updated.nextRunAt ? Date.parse(updated.nextRunAt) || null : null,
-        goal_digest: updated.goalDigest ?? null,
-      });
-      return updated;
+      return this.getTask(id)!;
     });
   }
 
@@ -466,23 +434,7 @@ export class ProactiveStore {
         )
         .get(time, id, time);
       if (!row) return undefined;
-      const mapped = this.mapTask(row);
-      syncProactiveWork(this.db, {
-        work_id: mapped.id,
-        title: mapped.title,
-        source: "proactive",
-        source_id: `proactive:task:${mapped.id}`,
-        state: "active",
-        parent_work_id: mapped.parentId ?? null,
-        authority: mapped.authority ?? "owner_instruction",
-        origin: mapped.origin ?? null,
-        priority: mapped.priority,
-        dedupe_key: mapped.dedupeKey ?? null,
-        attempt_count: mapped.attempts,
-        next_run_at: null,
-        goal_digest: mapped.goalDigest ?? null,
-      });
-      return mapped;
+      return this.mapTask(row);
     });
   }
 
@@ -792,21 +744,6 @@ export class ProactiveStore {
             parent.cwd ?? this.stateDir,
             childGoalDigest,
           );
-        syncProactiveWork(this.db, {
-          work_id: childId,
-          title: n.title,
-          source: "proactive",
-          source_id: `proactive:task:${childId}`,
-          state: "active",
-          parent_work_id: parentId,
-          authority: childAuthority,
-          origin: childOrigin,
-          priority: parent.priority,
-          dedupe_key: `plan:${parentId}:${n.id}`,
-          attempt_count: 0,
-          next_run_at: null,
-          goal_digest: childGoalDigest,
-        });
       }
     });
   }

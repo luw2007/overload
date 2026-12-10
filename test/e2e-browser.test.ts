@@ -245,11 +245,11 @@ describe.if(Boolean(EGO_BROWSER_BIN))("E2E Browser (ego-browser): Live Overload 
     const jsCookie = await page.evaluate<string>("document.cookie");
     expect(jsCookie).not.toContain(E2E_COOKIE_NAME);
 
-    // Verify strictly 4 tabs rendered
+    // Verify strictly 5 tabs rendered
     const tabs = await page.evaluate<string[]>(
       `Array.from(document.querySelectorAll('[data-tab]')).map(el => el.dataset.tab)`,
     );
-    expect(tabs).toEqual(["focus", "topics", "memory", "governance"]);
+    expect(tabs).toEqual(["focus", "topics", "memory", "governance", "plugins"]);
 
     await expectZeroDiagnostics();
   }, 20_000);

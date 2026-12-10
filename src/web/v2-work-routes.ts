@@ -127,6 +127,65 @@ export async function handleWorkStop(req: Request, workId: string, deps: WorkRou
   return jsonRes(result, 200);
 }
 
+export async function handleWorkContract(req: Request, workId: string, deps: WorkRouteDeps): Promise<Response> {
+  const auth = requireOperatorMutationAuth(req, deps.auth);
+  if (!auth.ok) return auth.response;
+  const body = await readJsonObject(req);
+  if (!body) return jsonRes({ ok: false, error: "invalid_json_body" }, 400);
+
+  const repo = createWorkRepo(deps);
+  const allowedEffects = Array.isArray(body.allowedEffects)
+    ? body.allowedEffects.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+    : typeof body.allowedEffects === "string"
+      ? body.allowedEffects.split(",").map((s) => s.trim()).filter(Boolean)
+      : undefined;
+  const nonGoals = Array.isArray(body.nonGoals)
+    ? body.nonGoals.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+    : undefined;
+
+  const result = repo.reviseWorkContract(workId, {
+    expectedRevision: typeof body.expectedRevision === "number" ? body.expectedRevision : undefined,
+    objective: typeof body.objective === "string" ? body.objective : "",
+    decisionOwner: typeof body.decisionOwner === "string" ? body.decisionOwner : auth.session.actor,
+    ...(allowedEffects ? { allowedEffects } : {}),
+    ...(nonGoals ? { nonGoals } : {}),
+    stopCondition: typeof body.stopCondition === "string" ? body.stopCondition : undefined,
+    cwd: typeof body.cwd === "string" ? body.cwd : undefined,
+    reason: typeof body.reason === "string" ? body.reason : undefined,
+  });
+  if (!result.ok) return jsonRes({ ok: false, error: result.error, workId }, result.status);
+  deps.publishEvent?.("work_contract_revised", { workId, revision: result.revision });
+  return jsonRes(result, 200);
+}
+
+export async function handleWorkHandoff(req: Request, workId: string, deps: WorkRouteDeps): Promise<Response> {
+  const auth = requireOperatorMutationAuth(req, deps.auth);
+  if (!auth.ok) return auth.response;
+  const body = await readJsonObject(req);
+  if (!body) return jsonRes({ ok: false, error: "invalid_json_body" }, 400);
+
+  const repo = createWorkRepo(deps);
+  const result = repo.handoffWork(workId, {
+    targetHarness: typeof body.targetHarness === "string" ? body.targetHarness : "",
+    prompt: typeof body.prompt === "string" ? body.prompt : undefined,
+    cwd: typeof body.cwd === "string" ? body.cwd : undefined,
+  });
+  if (!result.ok) return jsonRes({ ok: false, error: result.error, workId }, result.status);
+  deps.publishEvent?.("work_handoff_created", { workId, taskId: result.taskId, targetHarness: result.targetHarness });
+  return jsonRes(result, 201);
+}
+
+export async function handleSessionJump(req: Request, stableId: string, deps: WorkRouteDeps): Promise<Response> {
+  const auth = requireOperatorMutationAuth(req, deps.auth);
+  if (!auth.ok) return auth.response;
+  const repo = createWorkRepo(deps);
+  if (typeof repo.workspacePort.jumpToSession !== "function") {
+    return jsonRes({ ok: false, opened: false, stableId, error: "jump_unsupported" }, 501);
+  }
+  const outcome = await repo.workspacePort.jumpToSession(stableId);
+  return jsonRes(outcome, outcome.ok ? 200 : outcome.error === "no_terminal_binding_found" ? 404 : 502);
+}
+
 export function handleTopicsList(req: Request, url: URL, deps: WorkRouteDeps): Response {
   const session = verifyOperatorSession(req, deps.auth);
   if (!session.ok) return jsonRes({ ok: false, error: "unauthorized", reason: session.reason }, 401);

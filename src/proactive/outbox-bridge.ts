@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { ensureAdapterSchema } from "../adapters/store";
 import type { ChannelAddress } from "../adapters/types";
-import { createWork, getAttention, getWork, syncProactiveWork, upsertAttention, type AttentionItem, type Work } from "../control/store";
+import { createWork, getAttention, getWork, redirectWork, reviseContract, upsertAttention, type AttentionItem, type Work } from "../control/store";
 import {
   cancelTarget,
   consumeDecision,
@@ -132,16 +132,19 @@ function ensureTaskOutboxWork(
     if (existing.state === "active" && existing.contract && existing.contract.decision_owner === owner) {
       return existing;
     }
-    return syncProactiveWork(db, {
-      work_id: taskId,
-      title: existing.title,
-      state: "active",
-      authority: existing.authority ?? task?.authority ?? "owner_instruction",
-      origin: existing.origin ?? task?.origin ?? null,
-      priority: existing.priority ?? task?.priority ?? 3,
-      contract: existing.contract ? { ...existing.contract, decision_owner: owner } : contract,
-      now,
-    });
+    let current = existing;
+    const nextContract = current.contract ? { ...current.contract, decision_owner: owner } : contract;
+    if (!current.contract || current.contract.decision_owner !== owner) {
+      current = reviseContract(db, current.work_id, current.revision, nextContract, "ensure_proactive_owner", now);
+    }
+    if (current.state !== "active") {
+      current = redirectWork(db, current.work_id, current.revision, {
+        action: "activate",
+        reason: "ensure_proactive_active",
+        affected_work_ids: [current.work_id],
+      }, now);
+    }
+    return current;
   }
 
   return createWork(

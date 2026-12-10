@@ -24,11 +24,14 @@ import {
 } from "./v2-memory-routes";
 import {
   createWorkRepo,
+  handleSessionJump,
   handleTopicContinue,
   handleTopicsList,
   handleWorkArchive,
   handleWorkContinue,
+  handleWorkContract,
   handleWorkCreate,
+  handleWorkHandoff,
   handleWorksList,
   handleWorkStop,
   type WorkRouteDeps,
@@ -710,7 +713,7 @@ export async function handleV2ApiRoute(req: Request, ctx: V2ApiRouteContext): Pr
     if (req.method === "POST") return handleWorkCreate(req, workDeps);
     return jsonRes({ ok: false, error: "method_not_allowed" }, 405);
   }
-  const workActionMatch = pathname.match(/^\/api\/v2\/works\/([^/]+)\/(continue|archive|stop)$/);
+  const workActionMatch = pathname.match(/^\/api\/v2\/works\/([^/]+)\/(continue|archive|stop|contract|handoff)$/);
   if (workActionMatch) {
     if (req.method !== "POST") return jsonRes({ ok: false, error: "method_not_allowed" }, 405);
     const workDeps = toWorkRouteDeps(ctx);
@@ -718,7 +721,14 @@ export async function handleV2ApiRoute(req: Request, ctx: V2ApiRouteContext): Pr
     const action = workActionMatch[2];
     if (action === "continue") return handleWorkContinue(req, targetId, workDeps);
     if (action === "archive") return handleWorkArchive(req, targetId, workDeps);
+    if (action === "contract") return handleWorkContract(req, targetId, workDeps);
+    if (action === "handoff") return handleWorkHandoff(req, targetId, workDeps);
     return handleWorkStop(req, targetId, workDeps);
+  }
+  const sessionJumpMatch = pathname.match(/^\/api\/v2\/sessions\/([^/]+)\/jump$/);
+  if (sessionJumpMatch) {
+    if (req.method !== "POST") return jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+    return handleSessionJump(req, decodeURIComponent(sessionJumpMatch[1]), toWorkRouteDeps(ctx));
   }
   if (pathname === "/api/v2/topics") {
     return req.method === "GET" ? handleTopicsList(req, url, toWorkRouteDeps(ctx)) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);

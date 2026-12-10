@@ -1,12 +1,9 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
-import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { createWork as createControlWork, getWork as getControlWork, listWorks as listControlWorks, redirectWork } from "../control/work-store";
+import { getWork as getControlWork, listWorks as listControlWorks } from "../control/work-store";
 import type { Contract, Work as ControlWork } from "../control/types";
-import { PersonalMemoryStore } from "../personal-agent/memory";
-import { ensurePersonalAgentSchema } from "../personal-agent/schema";
-import { archiveTopicWithWriteLock, PersonalTopicService, type TopicSummary } from "../personal-agent/topics";
+import { PersonalTopicService, type TopicSummary } from "../personal-agent/topics";
 import { ProactiveStore } from "../proactive/store";
 import { tableExists } from "../shared/sqlite-helpers";
 import {
@@ -15,6 +12,18 @@ import {
   createLocalWorkspacePort,
   createSqliteModelRoutingPort,
 } from "./execution-ports";
+import {
+  archiveUnifiedWork,
+  continueUnifiedWork,
+  createUnifiedWork,
+  handoffUnifiedWork,
+  reviseUnifiedWorkContract,
+  stopUnifiedWork,
+  type ContinueUnifiedWorkResult,
+  type CreateUnifiedWorkInput,
+} from "./work-mutations";
+
+export type { ContinueUnifiedWorkResult, CreateUnifiedWorkInput };
 import type {
   AgentHarnessPort,
   ConversationTurnSnapshot,
@@ -43,24 +52,6 @@ export interface WorkRepositoryOptions {
   readonly nowIso?: () => string;
 }
 
-export interface CreateUnifiedWorkInput {
-  readonly title: string;
-  readonly prompt?: string;
-  readonly kind?: "topic" | "work";
-  readonly source?: string;
-  readonly candidate?: boolean;
-  readonly invocationId?: string;
-}
-
-export interface ContinueUnifiedWorkResult {
-  readonly ok: boolean;
-  readonly workId: string;
-  readonly taskId?: string;
-  readonly duplicate?: boolean;
-  readonly error?: string;
-  readonly status?: number;
-}
-
 function parseJsonSafe<T>(raw: unknown): T | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   try {
@@ -80,16 +71,6 @@ function isoTime(value: unknown): string {
     return value.trim();
   }
   return new Date(0).toISOString();
-}
-
-function slugifyId(title: string): string {
-  const slug = title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 36);
-  const suffix = createHash("sha256").update(`${title}:${randomUUID()}`).digest("hex").slice(0, 6);
-  return `${slug || "work"}-${suffix}`;
 }
 
 function parseChannelAddress(raw: unknown): { channel: "feishu" | "web" | "unknown"; rootMessageId?: string; threadId?: string } {
@@ -720,190 +701,36 @@ export class UnifiedWorkRepository {
     };
   }
 
-  /**
-   * Unified fused write: creates ONE canonical Work (fusing control_works + personal_topics + WorkNote)
-   * atomically so there is zero split-brain between Topic and Work from birth.
-   */
-  createWork(input: CreateUnifiedWorkInput): { ok: true; workId: string; taskId?: string } | { ok: false; error: string } {
-    const title = String(input.title || "").trim();
-    if (!title || title.length > 80 || /[\r\n]/.test(title)) {
-      return { ok: false, error: "invalid_title" };
-    }
-    const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
-    const invocationId = input.invocationId?.trim() || `work-create-${Date.now()}-${randomUUID().slice(0, 6)}`;
-    const nowIso = this.nowIso();
-    const nowMs = Date.now();
-
-    if (input.kind === "work") {
-      const created = createControlWork(
-        this.db,
-        {
-          title,
-          source: input.source || "web",
-          candidate: input.candidate ?? false,
-        },
-        nowMs,
-      );
-      return { ok: true, workId: created.work_id };
-    }
-
-    ensurePersonalAgentSchema(this.db);
-    const store = new ProactiveStore(this.stateDir, { db: this.db });
-    if (prompt) {
-      const topicService = new PersonalTopicService(store);
-      const started = topicService.startTopic({ title, task: prompt, invocationId });
-      if (started.status === "refused") {
-        return { ok: false, error: started.reason };
-      }
-      // Ensure fused control_works row shares the exact same canonical work_id.
-      if (tableExists(this.db, "control_works") && !getControlWork(this.db, started.topicId)) {
-        try {
-          createControlWork(
-            this.db,
-            {
-              work_id: started.topicId,
-              title,
-              source: input.source || "workstream",
-              source_id: `workstream:${started.topicId}`,
-              candidate: false,
-            },
-            nowMs,
-          );
-        } catch {}
-      }
-      return { ok: true, workId: started.topicId, taskId: started.taskId };
-    }
-
-    // Create note-backed Work without immediately spawning a background task.
-    const workId = slugifyId(title);
-    const memory = new PersonalMemoryStore(this.db);
-    memory.create("topics", workId, { title }, nowIso);
-    this.db
-      .query(
-        "INSERT OR IGNORE INTO personal_topics(topic_id,title,current_task_id,previous_task_ids,last_invocation_id,feishu_root_om_id,feishu_omt_id,allow_agent_writes,created_at,updated_at) VALUES(?,?,NULL,'[]',NULL,NULL,NULL,1,?,?)",
-      )
-      .run(workId, title, nowIso, nowIso);
-    if (tableExists(this.db, "control_works") && !getControlWork(this.db, workId)) {
-      try {
-        createControlWork(
-          this.db,
-          {
-            work_id: workId,
-            title,
-            source: input.source || "workstream",
-            source_id: `workstream:${workId}`,
-            candidate: input.candidate ?? false,
-          },
-          nowMs,
-        );
-      } catch {}
-    }
-    return { ok: true, workId };
+  private mutationCtx() {
+    return {
+      db: this.db,
+      stateDir: this.stateDir,
+      nowIso: this.nowIso,
+      getWorkDetail: (id: string) => this.getWorkDetail(id),
+    };
   }
 
-  continueWork(
-    workId: string,
-    input: { readonly prompt?: string; readonly invocationId?: string },
-  ): ContinueUnifiedWorkResult {
-    const detail = this.getWorkDetail(workId);
-    if (!detail) return { ok: false, workId, error: "work_not_found", status: 404 };
-    if (!detail.work.allowAgentWrites || detail.work.archived) {
-      return { ok: false, workId, error: "work_write_locked", status: 403 };
-    }
-
-    const prompt = input.prompt?.trim() || `Continue ${detail.work.title}`;
-    const invocationId = input.invocationId?.trim() || `web-continue-${workId}-${Date.now()}`;
-    const store = new ProactiveStore(this.stateDir, { db: this.db });
-
-    if (detail.work.topicId) {
-      const service = new PersonalTopicService(store);
-      const result = service.startTopic({ topicId: detail.work.topicId, task: prompt, invocationId });
-      if (result.status === "refused") {
-        return {
-          ok: false,
-          workId,
-          error: result.reason,
-          status: result.reason === "archived" ? 403 : 400,
-        };
-      }
-      return { ok: true, workId, taskId: result.taskId, duplicate: result.duplicate };
-    }
-
-    // Control-work backed continuation: enqueue a linked proactive_task step under parentId = workId.
-    const task = store.createTask({
-      title: `[Work: ${detail.work.title}] ${prompt.slice(0, 80)}`,
-      description: prompt,
-      category: "general",
-      priority: 2,
-      level: 2,
-      parentId: workId,
-      dedupeKey: `work-continue:${invocationId}`,
-    });
-    if (tableExists(this.db, "proactive_events")) {
-      try {
-        this.db
-          .query(
-            "INSERT INTO proactive_events(id, kind, message, entity_id, data, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-          )
-          .run(
-            `evt-work-${Date.now()}-${randomUUID().slice(0, 6)}`,
-            "progress",
-            prompt,
-            workId,
-            JSON.stringify({ workId, taskId: task.id }),
-            this.nowIso(),
-          );
-      } catch {}
-    }
-    return { ok: true, workId, taskId: task.id };
+  createWork(input: CreateUnifiedWorkInput) {
+    return createUnifiedWork(this.mutationCtx(), input);
   }
 
-  /**
-   * Enforces INV-05 (write-lock committed FIRST in SQLite) and converges control_works state.
-   */
-  archiveWork(workId: string): { ok: true; workId: string; allowAgentWrites: false } | { ok: false; error: string; status: number } {
-    const detail = this.getWorkDetail(workId);
-    if (!detail) return { ok: false, error: "work_not_found", status: 404 };
-
-    if (detail.work.topicId) {
-      archiveTopicWithWriteLock(this.db, {
-        topicId: detail.work.topicId,
-        archived: true,
-        nowIso: this.nowIso(),
-      });
-    }
-    if (tableExists(this.db, "control_works")) {
-      const cw = getControlWork(this.db, workId);
-      if (cw && cw.state !== "completed") {
-        this.db
-          .query("UPDATE control_works SET state='completed', updated_at=? WHERE work_id=?")
-          .run(Date.now(), workId);
-      }
-    }
-    return { ok: true, workId, allowAgentWrites: false };
+  continueWork(workId: string, input: { readonly prompt?: string; readonly invocationId?: string }): ContinueUnifiedWorkResult {
+    return continueUnifiedWork(this.mutationCtx(), workId, input);
   }
 
-  stopWork(workId: string, reason = "Stopped from unified workbench"): { ok: true; workId: string; state: string } | { ok: false; error: string; status: number } {
-    const detail = this.getWorkDetail(workId);
-    if (!detail) return { ok: false, error: "work_not_found", status: 404 };
+  archiveWork(workId: string) {
+    return archiveUnifiedWork(this.mutationCtx(), workId);
+  }
 
-    if (tableExists(this.db, "control_works")) {
-      const cw = getControlWork(this.db, workId);
-      if (cw && cw.state !== "stopped") {
-        redirectWork(this.db, workId, cw.revision, {
-          action: "stop",
-          reason: reason.trim() || "Stopped from unified workbench",
-          affected_work_ids: [workId],
-        });
-      }
-    }
-    if (detail.work.topicId) {
-      archiveTopicWithWriteLock(this.db, {
-        topicId: detail.work.topicId,
-        archived: true,
-        nowIso: this.nowIso(),
-      });
-    }
-    return { ok: true, workId, state: "stopped" };
+  stopWork(workId: string, reason?: string) {
+    return stopUnifiedWork(this.mutationCtx(), workId, reason);
+  }
+
+  reviseWorkContract(workId: string, input: Parameters<typeof reviseUnifiedWorkContract>[2]) {
+    return reviseUnifiedWorkContract(this.mutationCtx(), workId, input);
+  }
+
+  handoffWork(workId: string, input: Parameters<typeof handoffUnifiedWork>[2]) {
+    return handoffUnifiedWork(this.mutationCtx(), workId, input);
   }
 }

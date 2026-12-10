@@ -10,6 +10,7 @@ import { ensurePersonalAgentSchema } from "../personal-agent/schema";
 import { ProactiveStore } from "../proactive/store";
 import { handleV2ApiRoute } from "../web/v2-api-routes";
 import { WEB_OPERATOR_COOKIE } from "../web/auth-middleware";
+import { createLocalWorkspacePort } from "./execution-ports";
 import { UnifiedWorkRepository } from "./work-repository";
 
 const tempDirs: string[] = [];
@@ -148,6 +149,55 @@ describe("domain/UnifiedWorkRepository & ExecutionFabricPorts", () => {
       const blockedContinue = repo.continueWork(workId, { prompt: "试图写入已归档事项" });
       expect(blockedContinue.ok).toBe(false);
       expect(blockedContinue.status).toBe(403);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("revises WorkContract with CAS revision, creates cross-Harness handoff, and jumps to local terminal via ledger host", async () => {
+    const dir = makeTempDir();
+    const { db, ledgerPath } = setupDb(dir);
+    try {
+      const jumpCalls: Array<{ cmd: string; args: string[] }> = [];
+      const workspacePort = createLocalWorkspacePort(db, ledgerPath, async (cmd, args) => {
+        jumpCalls.push({ cmd, args });
+        return { ok: true, stdout: "focused" };
+      });
+      const repo = new UnifiedWorkRepository({ db, stateDir: dir, ledgerPath, workspacePort });
+      const created = repo.createWork({ title: "契约与交接测试" });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+
+      const c1 = repo.reviseWorkContract(created.workId, {
+        objective: "完成统一领域模型落地",
+        decisionOwner: "operator",
+        allowedEffects: ["git_push"],
+        stopCondition: "单测失败超过 2 次",
+        reason: "设定初始契约",
+      });
+      expect(c1.ok).toBe(true);
+      if (!c1.ok) return;
+      expect(c1.revision).toBe(2);
+      expect(c1.contract.decision_owner).toBe("operator");
+
+      const handoff = repo.handoffWork(created.workId, {
+        targetHarness: "claude",
+        prompt: "接手做架构审计",
+      });
+      expect(handoff.ok).toBe(true);
+      if (!handoff.ok) return;
+      expect(handoff.targetHarness).toBe("claude");
+
+      const detail = repo.getWorkDetail(created.workId);
+      expect(detail?.contract?.objective).toBe("完成统一领域模型落地");
+      expect(detail?.tasks.some((t) => t.title.includes("[Handoff → claude]"))).toBe(true);
+
+      const jump = await workspacePort.jumpToSession!("sess-pi-01");
+      expect(jump.ok).toBe(true);
+      expect(jump.opened).toBe(true);
+      expect(jump.platform).toBe("cmux");
+      expect(jumpCalls.length).toBe(1);
+      expect(jumpCalls[0].cmd).toBe("osascript");
     } finally {
       db.close();
     }
