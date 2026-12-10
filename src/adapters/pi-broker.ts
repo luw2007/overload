@@ -104,7 +104,12 @@ export type PiBrokerConfig = {
   profilePath?:string;
   /** Controlled test-only override for coordinator tool list; production defaults to the 6-tool INV-01 allowlist. */
   testAllowedTools?: readonly string[];
+  /** Idle shutdown timeout in ms (0 disables). Defaults to 15 minutes or OVERLOAD_PI_BROKER_IDLE_TIMEOUT_MS. */
+  idleTimeoutMs?: number;
 };
+
+const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const SHUTDOWN_KILL_GRACE_MS = 5_000;
 
 export type BrokerMetadata = PiBrokerConfig & { pid: number; brokerIdentity?:ProcessIdentity;childIdentity?:ProcessIdentity;state: "starting" | "running" | "stopped"; stderrTail?: string; exitCode?: number; updatedAt: number };
 type ClientState = { socket: Socket; framer: JsonlFramer; hello: boolean };
@@ -160,11 +165,45 @@ class PiBroker {
   private stateReadyResolve!: (ok: boolean) => void;
   private readonly stateReady: Promise<boolean>;
   private stateReadyDone = false;
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  private killTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly config: PiBrokerConfig) {
     this.journalPath = join(config.runtimeRoot, "events", `${config.sessionId}.ndjson`);
     this.sessionFile = config.sessionFile;
     this.stateReady = new Promise(resolve => { this.stateReadyResolve = resolve; });
+  }
+
+  private resolveIdleTimeoutMs(): number {
+    if (typeof this.config.idleTimeoutMs === "number" && Number.isFinite(this.config.idleTimeoutMs) && this.config.idleTimeoutMs >= 0) {
+      return Math.floor(this.config.idleTimeoutMs);
+    }
+    const envRaw = process.env.OVERLOAD_PI_BROKER_IDLE_TIMEOUT_MS?.trim();
+    if (envRaw !== undefined && envRaw !== "") {
+      const parsed = Number(envRaw);
+      if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
+    }
+    return DEFAULT_IDLE_TIMEOUT_MS;
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
+
+  private refreshIdleTimer(): void {
+    this.clearIdleTimer();
+    if (this.stopping || this.shutdownRequested || this.activeTurn || this.pending.size > 0) return;
+    const ttlMs = this.resolveIdleTimeoutMs();
+    if (ttlMs <= 0) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (!this.stopping && !this.shutdownRequested && !this.activeTurn && this.pending.size === 0) {
+        this.requestShutdown();
+      }
+    }, ttlMs);
   }
 
   async run(): Promise<void> {
@@ -239,6 +278,7 @@ class PiBroker {
     void this.readStderr(proc.stderr as AsyncBytes);
     void this.sendPi({ id: "__overload_state__", type: "get_state" });
     setTimeout(() => this.resolveState(false), 5000).unref?.();
+    this.refreshIdleTimer();
   }
 
   private async readStdout(stream: AsyncBytes): Promise<void> {
@@ -311,6 +351,7 @@ class PiBroker {
       if (!success && this.activeTurn?.commandId === id) this.activeTurn = undefined;
     }
     sendSocket(command.socket, { type: "command_response", commandId: id, state: success ? "accepted" : "rejected", ...(success ? {} : { reason: stringValue(record.error) ?? "pi_rejected" }) });
+    this.refreshIdleTimer();
   }
 
   private handleEvent(record: JsonObject): void {
@@ -342,6 +383,7 @@ class PiBroker {
       this.toolEventIds.clear();
       this.activeToolCalls.clear();
       this.pendingSteers.length = 0;
+      this.refreshIdleTimer();
       return;
     }
     if (type === "extension_error") {
@@ -387,7 +429,13 @@ class PiBroker {
   private requestShutdown(): void {
     if (this.shutdownRequested) return;
     this.shutdownRequested = true;
+    this.clearIdleTimer();
     this.child?.kill?.("SIGTERM");
+    this.killTimer = setTimeout(() => {
+      this.killTimer = undefined;
+      try { this.child?.kill?.("SIGKILL"); } catch {}
+    }, SHUTDOWN_KILL_GRACE_MS);
+    this.killTimer.unref?.();
   }
 
   private publish(event: RuntimeEvent): void {
@@ -403,8 +451,8 @@ class PiBroker {
         for (const record of client.framer.push(chunk)) this.handleClientRecord(client, record);
       } catch (error) { sendSocket(socket, { type: "error", reason: String(error) }); socket.destroy(); }
     });
-    socket.on("close", () => { this.clients.delete(client); this.pendingHello.delete(client); });
-    socket.on("error", () => { this.clients.delete(client); this.pendingHello.delete(client); });
+    socket.on("close", () => { this.clients.delete(client); this.pendingHello.delete(client); if (!this.idleTimer) this.refreshIdleTimer(); });
+    socket.on("error", () => { this.clients.delete(client); this.pendingHello.delete(client); if (!this.idleTimer) this.refreshIdleTimer(); });
   }
 
   private handleClientRecord(client: ClientState, record: JsonObject): void {
@@ -418,6 +466,7 @@ class PiBroker {
       this.replay(client.socket, after);
       if (this.stateReadyDone) this.sendHello(client, this.stateReadyDone && !!this.sessionFile);
       else this.pendingHello.add(client);
+      this.refreshIdleTimer();
       return;
     }
     if (op !== "command" || stringValue(record.token) !== this.config.ownerToken) { sendSocket(client.socket, { type: "error", reason: "runtime_ownership_rejected" }); return; }
@@ -471,8 +520,11 @@ class PiBroker {
     }
     this.pending.set(commandId, { socket: client.socket, commandId, turnId, type });
     if (type === "prompt" && turnId) this.activeTurn = { turnId, commandId, cancelRequested: false };
+    this.clearIdleTimer();
     void this.sendPi({ ...payload, id: commandId }).catch(error => {
       this.pending.delete(commandId);
+      if (type === "prompt" && this.activeTurn?.commandId === commandId) this.activeTurn = undefined;
+      this.refreshIdleTimer();
       sendSocket(client.socket, { type: "command_response", commandId, state: "unknown", reason: String(error) });
     });
   }
@@ -504,6 +556,11 @@ class PiBroker {
 
   private async onChildExit(exitCode: number): Promise<void> {
     if (this.stopping) return;
+    this.clearIdleTimer();
+    if (this.killTimer) {
+      clearTimeout(this.killTimer);
+      this.killTimer = undefined;
+    }
     this.resolveState(false);
     for (const command of this.pending.values()) sendSocket(command.socket, { type: "command_response", commandId: command.commandId, state: "unknown", reason: "pi_child_exit" });
     this.pending.clear();

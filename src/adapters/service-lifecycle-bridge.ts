@@ -183,7 +183,6 @@ export async function executeStaleRecoveriesOp(params: {
   maxAutoRequeueAttempts?: number;
   handles?: Map<string, SessionHandle>;
 }): Promise<StaleRecoveryExecutionResult> {
-  ensureAdapterSchema(params.db);
   const maxAttempts = Math.max(
     1,
     Math.floor(params.maxAutoRequeueAttempts ?? MAX_STALE_AUTO_REQUEUE_ATTEMPTS),
@@ -403,6 +402,8 @@ export function summarizeOutcomeCardText(card: unknown): string {
 export async function reconcileOutcomeReturnPathsOp(params: {
   db: Database;
   proactiveStateDir?: string;
+  store?: ProactiveStore;
+  returnPath?: OutcomeReturnPath;
   channels: readonly ChannelAdapter[];
   webBaseUrl?: string;
   ownerDmAddress?: (
@@ -413,10 +414,10 @@ export async function reconcileOutcomeReturnPathsOp(params: {
   ) => ChannelAddress | null;
   nowMs: number;
 }): Promise<void> {
-  if (!params.proactiveStateDir || !params.channels.length) return;
+  if ((!params.proactiveStateDir && !params.store) || !params.channels.length) return;
   const primaryChannel = params.channels[0]!;
-  const store = new ProactiveStore(params.proactiveStateDir, { db: params.db });
-  const returnPath = new OutcomeReturnPath(store);
+  const store = params.store ?? new ProactiveStore(params.proactiveStateDir!, { db: params.db });
+  const returnPath = params.returnPath ?? new OutcomeReturnPath(store);
   const outcomes = returnPath.reconcile(params.nowMs);
   if (!outcomes.length) return;
   const topics = new PersonalTopicService(store);

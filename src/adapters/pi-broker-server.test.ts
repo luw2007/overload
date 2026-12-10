@@ -99,6 +99,34 @@ test("ADP-15 PiBroker listens, enforces ownerToken on hello and commands, persis
   }
 }, 15000);
 
+test("PiBroker shuts down cleanly after idleTimeoutMs while preserving sessionFile metadata", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-broker-idle-"));
+  const token = "idle-token-xyz";
+  try {
+    writeFileSync(join(root, "fake-pi.mjs"), FAKE_PI);
+    chmodSync(join(root, "fake-pi.mjs"), 0o755);
+    const config: PiBrokerConfig = { ...buildConfig(root, token), idleTimeoutMs: 150 };
+    const brokerDone = runPiBroker(config);
+    const deadline = Date.now() + 5000;
+    while (!existsSync(config.socketPath) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const client = await connectPiBroker(config.socketPath, token, 0, 2000);
+    expect(client.reference?.sessionFile).toBe("/fake/session.json");
+    client.close();
+    await Promise.race([
+      brokerDone,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("broker did not exit on idle")), 4000)),
+    ]);
+    const meta = readBrokerMetadata(config.metadataPath);
+    expect(meta?.state).toBe("stopped");
+    expect(meta?.sessionFile).toBe("/fake/session.json");
+    expect(existsSync(config.socketPath)).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 15000);
+
 test("broker injects required authority only from config and persists it", async () => {
   const inherited = process.env.OVERLOAD_REQUIRED_APPROVAL_GATE;
   process.env.OVERLOAD_REQUIRED_APPROVAL_GATE = "1";

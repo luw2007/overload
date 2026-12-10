@@ -6,7 +6,7 @@ usage() {
   cat <<'EOF'
 Usage: scripts/install-launchd.sh [--install|--uninstall|--status] --actor NAME [--project-dir PATH] [--state-dir PATH] [--render-dir PATH] [--dry-run] [--with-orchestrator] [--with-pulse] [--with-feishu|--without-feishu]
 
-Installs, removes, or checks status of Overload LaunchAgents for the current user (core jobs include ingest, maintenance, web, and feishu; pass --with-orchestrator to include optional orchestrator job, and --with-pulse to include unified proactive pulse job).
+Installs, removes, or checks status of Overload LaunchAgents for the current user (core jobs include ingest, maintenance, and feishu—which hosts the web control plane—or standalone web with --without-feishu; pass --with-orchestrator to include optional orchestrator job, and --with-pulse to include unified proactive pulse job).
 Pending decisions surface in Feishu and loopback web dashboard; maintenance job emits one aggregated macOS notification.
 
 --actor NAME (or OVERLOAD_ACTOR in the environment) is required to install. It is the trusted operator
@@ -126,8 +126,12 @@ prefix=app.overload
 # plist matching this glob is unloaded and removed on install/uninstall.
 legacy_glob='works.*.overload.*.plist'
 retired_labels='watch brief tasks pull'
-labels='ingest maintenance web'
-if [ "$with_feishu" -eq 1 ]; then labels="$labels feishu"; fi
+if [ "$with_feishu" -eq 1 ]; then
+  labels='ingest maintenance feishu'
+  retired_labels="$retired_labels web"
+else
+  labels='ingest maintenance web'
+fi
 if [ "$with_orchestrator" -eq 1 ]; then labels="$labels orchestrator"; fi
 if [ "$with_pulse" -eq 1 ]; then labels="$labels pulse"; fi
 all_labels='ingest maintenance web feishu orchestrator pulse'
@@ -149,7 +153,7 @@ write_plist() {
     extra_env="$extra_env<key>OVERLOAD_STATE_DIR</key><string>$(xml_escape "$state_dir")</string>"
   fi
   case "$name" in
-    ingest) arguments="<string>$(xml_escape "$bun_path")</string><string>$(xml_escape "$project_dir/src/ingest/ingest.ts")</string>"; schedule='<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>' ;;
+    ingest) arguments="<string>$(xml_escape "$bun_path")</string><string>$(xml_escape "$project_dir/src/ingest/ingest.ts")</string><string>--once</string>"; schedule='<key>RunAtLoad</key><true/><key>StartInterval</key><integer>60</integer>' ;;
     maintenance) arguments="<string>$(xml_escape "$project_dir/scripts/maintenance.sh")</string>"; schedule='<key>RunAtLoad</key><true/><key>StartInterval</key><integer>60</integer>' ;;
     web) arguments="<string>$(xml_escape "$bun_path")</string><string>$(xml_escape "$project_dir/src/web/server.ts")</string>"; schedule='<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>' ;;
     feishu) arguments="<string>$(xml_escape "$bun_path")</string><string>$(xml_escape "$project_dir/src/adapters/daemon.ts")</string><string>--state-dir</string><string>$(xml_escape "$state_dir")</string>"; schedule='<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>' ;;

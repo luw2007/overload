@@ -445,6 +445,7 @@ export interface StartWebServerOptions extends Partial<OverloadV2WebHandlerDeps>
   readonly publishIntervalMs?: number;
   readonly contextIngest?: { max_files?: number; max_lines?: number; max_bytes?: number };
   readonly conditionWaits?: boolean;
+  readonly onMutation?: () => void;
 }
 
 interface TakeoverWsData {
@@ -506,7 +507,7 @@ export function startWebServer(options: StartWebServerOptions = {}) {
       }
     };
     publish();
-    timer = setInterval(publish, options.publishIntervalMs ?? 1_000);
+    timer = setInterval(publish, options.publishIntervalMs ?? 10_000);
     timer.unref?.();
 
     let spoolReady = false;
@@ -527,7 +528,7 @@ export function startWebServer(options: StartWebServerOptions = {}) {
         } catch {} finally { control?.close(); }
       };
       ingest();
-      ingestTimer = setInterval(ingest, options.publishIntervalMs ?? 1_000);
+      ingestTimer = setInterval(ingest, options.publishIntervalMs ?? 10_000);
       ingestTimer.unref?.();
     }
   }
@@ -614,7 +615,17 @@ export function startWebServer(options: StartWebServerOptions = {}) {
           return jsonResponse({ error: "websocket_upgrade_failed" }, 400);
         }
       }
-      return handler(request);
+      const response = await handler(request);
+      if (
+        options.onMutation &&
+        response.status < 400 &&
+        request.method !== "GET" &&
+        request.method !== "HEAD" &&
+        request.method !== "OPTIONS"
+      ) {
+        options.onMutation();
+      }
+      return response;
     },
     websocket: {
       open(ws) {

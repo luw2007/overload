@@ -59,7 +59,13 @@ async function runWatchdog(o: { loaded?: boolean; mtime?: string; initialState?:
 
 describe("watchdog healthy path (OPS-01)", () => {
   test("loaded job + fresh heartbeat -> silent exit 0", async () => {
-    const out = await runWatchdog({ loaded: true, mtime: String(Number(WALL) - 10) }); // age=10s <=30
+    const out = await runWatchdog({ loaded: true, mtime: String(Number(WALL) - 10) }); // age=10s <=180
+    expect(out.exitCode).toBe(0);
+    expect(out.stdout).toBe("");
+    expect(out.stderr).toBe("");
+  });
+  test("loaded job + 120s heartbeat (within 60s --once 180s budget) -> silent exit 0", async () => {
+    const out = await runWatchdog({ loaded: true, mtime: String(Number(WALL) - 120) });
     expect(out.exitCode).toBe(0);
     expect(out.stdout).toBe("");
     expect(out.stderr).toBe("");

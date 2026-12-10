@@ -364,8 +364,13 @@ async function main(): Promise<void> {
   const spool = join(home, "spool");
   let host = "local";
   try { host = (await readFile(join(home, "host"), "utf8")).trim() || "local"; } catch { /* single-machine default */ }
-  let lastPruneAt = 0;
-  let lastArchiveAt = 0;
+  const archiveStampPath = join(home, "ingest-archive.stamp");
+  const pruneStampPath = join(home, "ingest-prune.stamp");
+  const readStampMs = async (stampPath: string): Promise<number> => {
+    try { return (await lstat(stampPath)).mtimeMs; } catch { return 0; }
+  };
+  let lastArchiveAt = await readStampMs(archiveStampPath);
+  let lastPruneAt = await readStampMs(pruneStampPath);
   const run = async () => {
     const result = await scanOnce(db, spool, config.reducer_batch_size, config.cmux_workstream_path);
     // Watchdog liveness contract (review P2 m4): the ingest loop owns this touch.
@@ -375,13 +380,22 @@ async function main(): Promise<void> {
       const archived = archiveJournal(db);
       if (archived) console.log(`archived ${archived} journal event(s)`);
       const removed = pruneJournalCapacity(db, config.journal_max_rows);
-      if (removed) console.log(`pruned ${removed} journal event(s) over capacity`);
+      if (removed) {
+        console.log(`pruned ${removed} journal event(s) over capacity`);
+        db.exec("PRAGMA incremental_vacuum(2000)");
+      }
       // Either full batch means a backlog: come back next scan instead of in an
       // hour, so a large arrears drains in bounded transactions rather than one.
-      lastArchiveAt = archived === ARCHIVE_BATCH_SIZE || removed === ARCHIVE_BATCH_SIZE ? 0 : Date.now();
+      if (archived === ARCHIVE_BATCH_SIZE || removed === ARCHIVE_BATCH_SIZE) {
+        lastArchiveAt = 0;
+      } else {
+        lastArchiveAt = Date.now();
+        try { await Bun.write(archiveStampPath, String(lastArchiveAt)); } catch { /* best-effort stamp */ }
+      }
     }
     if (Date.now() - lastPruneAt < config.prune_interval_ms) return;
     lastPruneAt = Date.now();
+    try { await Bun.write(pruneStampPath, String(lastPruneAt)); } catch { /* best-effort stamp */ }
     const swept = await pruneSpool(db, spool, { host, retentionMs: config.spool_retention_ms });
     if (swept.files || once) console.log(`pruned ${swept.files} consumed spool file(s), ${swept.directories} directory(ies)`);
   };

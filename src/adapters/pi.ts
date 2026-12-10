@@ -34,6 +34,7 @@ export type PiRuntimeOptions = {
   commandTimeoutMs?: number;
   connectTimeoutMs?: number;
   stderrLimit?: number;
+  idleTimeoutMs?: number;
   controlPath?: string;
   soulPath?: string;
   spawnBroker?: (config: PiBrokerConfig) => Promise<void>;
@@ -170,6 +171,7 @@ export class PiRuntime implements AgentRuntime {
   private readonly commandTimeoutMs: number;
   private readonly connectTimeoutMs: number;
   private readonly stderrLimit: number;
+  private readonly idleTimeoutMs?: number;
   private readonly controlPath?: string;
   private readonly soulPath?: string;
   private readonly spawnBroker: (config: PiBrokerConfig) => Promise<void>;
@@ -180,6 +182,7 @@ export class PiRuntime implements AgentRuntime {
     this.commandTimeoutMs = options.commandTimeoutMs ?? 30_000;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 5_000;
     this.stderrLimit = options.stderrLimit ?? 64 * 1024;
+    this.idleTimeoutMs = options.idleTimeoutMs;
     this.controlPath = options.controlPath;
     this.soulPath = options.soulPath;
     this.spawnBroker = options.spawnBroker ?? (config => this.spawnDefaultBroker(config));
@@ -215,6 +218,7 @@ export class PiRuntime implements AgentRuntime {
       coordinator:request.coordinator,readOnly:request.readOnly,configPath:request.configPath??process.env.OVERLOAD_CONFIG_PATH,requiredApprovalGate:request.requiredApprovalGate===true,approvalRoot:request.approvalRoot,permissionSecret:request.permissionSecret,
       ...(request.provider ? { provider: request.provider } : {}),
       ...(request.model ? { model: request.model } : {}),
+      ...(this.idleTimeoutMs !== undefined ? { idleTimeoutMs: this.idleTimeoutMs } : {}),
       ...(() => { const soulPath = this.resolveSoulPath(); return soulPath ? { soulPath } : {}; })(),
       ...(existsSync(defaultProfilePath) ? { profilePath: defaultProfilePath } : {}),
     };
@@ -266,6 +270,7 @@ export class PiRuntime implements AgentRuntime {
       command: this.command,
       stderrLimit: this.stderrLimit,
       sessionFile,
+      ...(this.idleTimeoutMs !== undefined ? { idleTimeoutMs: this.idleTimeoutMs } : {}),
       ...(() => { const soulPath = this.resolveSoulPath() ?? metadata.soulPath; return soulPath ? { soulPath } : {}; })(),
       ...(metadata.profilePath ? { profilePath: metadata.profilePath } : {}),
       coordinator:metadata.coordinator,readOnly:metadata.readOnly,provider:metadata.provider,model:metadata.model,configPath:metadata.configPath,requiredApprovalGate:metadata.requiredApprovalGate,approvalRoot:metadata.approvalRoot,permissionSecret:policy.permissionSecret,

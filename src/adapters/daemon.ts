@@ -466,11 +466,15 @@ export function createDaemonFocusCardPatchHandler(deps: {
   };
 }
 
+const DEFAULT_FALLBACK_TICK_MS = 15_000;
+const WAKE_DEBOUNCE_MS = 50;
+
 async function hostControlPlane(
   port: number,
   controlPath: string,
   recallTransport?: RecallMessageTransport,
   onFocusCardPatch?: DaemonOnFocusCardPatch,
+  onMutation?: () => void,
 ) {
   if (await isPortListening(port)) {
     console.error(
@@ -482,8 +486,10 @@ async function hostControlPlane(
     return startWebServer({
       controlPath,
       port,
+      publishIntervalMs: 10_000,
       ...(recallTransport ? { recallTransport } : {}),
       ...(onFocusCardPatch ? { onFocusCardPatch } : {}),
+      ...(onMutation ? { onMutation } : {}),
     } as Parameters<typeof startWebServer>[0]);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
@@ -579,6 +585,8 @@ async function startLockedDaemon(
   let factWorker: FactWorker | null = null;
   let service: AdapterService | undefined;
   let timer: NodeJS.Timeout | undefined;
+  let wakeTimer: NodeJS.Timeout | undefined;
+  let wakeFn: (() => void) | undefined;
 
   const channelFactory = selectFactory(
     channelRegistry,
@@ -626,7 +634,13 @@ async function startLockedDaemon(
       getDb: () => db,
       getChannel: () => activeChannel,
     });
-    web = await hostControlPlane(webPort, paths.controlPath, recallTransport, onFocusCardPatch);
+    web = await hostControlPlane(
+      webPort,
+      paths.controlPath,
+      recallTransport,
+      onFocusCardPatch,
+      () => wakeFn?.(),
+    );
 
     const oauthConfigOptions = {
       ...(options?.feishuConfigPath ? { configPath: options.feishuConfigPath } : {}),
@@ -653,9 +667,7 @@ async function startLockedDaemon(
         const store = new ProactiveStore(paths.proactiveStateDir, { db });
         store.recoverInterrupted();
         const res = runProactiveTriageConvergence(store, { chatId, actorId });
-        if (service) {
-          void service.tick().catch(() => {});
-        }
+        wakeFn?.();
         return {
           summary: res.summary,
           scannedObservations: res.scannedObservations,
@@ -761,11 +773,16 @@ async function startLockedDaemon(
           identity,
           address,
         ),
+      onWake: () => wakeFn?.(),
     });
 
     let ticking = false;
+    let wakePending = false;
     const tick = async () => {
-      if (ticking) return;
+      if (ticking) {
+        wakePending = true;
+        return;
+      }
       ticking = true;
       try {
         await orchestrator?.tick();
@@ -778,12 +795,29 @@ async function startLockedDaemon(
         );
       } finally {
         ticking = false;
+        if (wakePending) {
+          wakePending = false;
+          requestWake();
+        }
       }
     };
+    const requestWake = () => {
+      if (ticking) {
+        wakePending = true;
+        return;
+      }
+      if (wakeTimer) return;
+      wakeTimer = setTimeout(() => {
+        wakeTimer = undefined;
+        void tick();
+      }, WAKE_DEBOUNCE_MS);
+      wakeTimer.unref?.();
+    };
+    wakeFn = requestWake;
     await service.start();
     factWorker = new FactWorker(db);
     factWorker.start();
-    timer = setInterval(() => void tick(), 1000);
+    timer = setInterval(() => void tick(), DEFAULT_FALLBACK_TICK_MS);
     await tick();
     let stopped = false;
     let stopping: Promise<void> | undefined;
@@ -793,6 +827,12 @@ async function startLockedDaemon(
         if (stopped) return Promise.resolve();
         if (stopping) return stopping;
         stopping = (async () => {
+          wakeFn = undefined;
+          wakePending = false;
+          if (wakeTimer) {
+            clearTimeout(wakeTimer);
+            wakeTimer = undefined;
+          }
           clearInterval(timer);
           factWorker?.stop();
           await service!.stop();
@@ -810,6 +850,11 @@ async function startLockedDaemon(
       },
     };
   } catch (error) {
+    wakeFn = undefined;
+    if (wakeTimer) {
+      clearTimeout(wakeTimer);
+      wakeTimer = undefined;
+    }
     clearInterval(timer);
     factWorker?.stop();
     const failures: unknown[] = [];

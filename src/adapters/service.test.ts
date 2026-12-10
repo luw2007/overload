@@ -680,3 +680,54 @@ test("native failed and unknown effects reopen the same attention", async () => 
   }
  }
 });
+
+test("idle session whose broker exited does not spam runtime-unavailable on tick and restores on next message", async () => {
+ const f = harness();
+ let restores = 0;
+ try {
+  const baseRuntime = f.service.config.runtime;
+  f.service.config.runtime = {
+   ...baseRuntime,
+   capabilities: { restore: true, answer: true, steer: false },
+   async connect() {
+    throw new Error("runtime_not_live");
+   },
+   async restore(reference) {
+    restores++;
+    return baseRuntime.start({
+     sessionId: reference.sessionId,
+     ownerId: reference.ownerId,
+     cwd: reference.cwd,
+    });
+   },
+  };
+  await f.service.start();
+  await f.service.accept(f.event("first"));
+  await f.service.tick();
+  const c = f.db.query("SELECT id,session_reference FROM conversations").get() as { id: string; session_reference: string };
+  const ref = JSON.parse(c.session_reference) as SessionReference;
+  f.service.recordRuntimeEvent(c.id, {
+   eventId: "done-1",
+   sessionId: ref.sessionId,
+   turnId: f.submitted[0],
+   kind: "completed",
+   text: "ok-1",
+  });
+  await f.service.tick();
+  // Simulate broker idle exit: stop service handles & clear lease without restarting DB.
+  await f.service.stop();
+  await f.service.start();
+  const sentBefore = f.sent.length;
+  await f.service.tick();
+  await f.service.tick();
+  expect(f.sent.slice(sentBefore)).toEqual([]);
+  expect(restores).toBe(0);
+  // Next message transparently restores the stopped session.
+  await f.service.accept(f.event("second"));
+  await f.service.tick();
+  expect(restores).toBe(1);
+  expect(f.submitted).toHaveLength(2);
+ } finally {
+  await f.close();
+ }
+});

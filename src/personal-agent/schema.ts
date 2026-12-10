@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { isSchemaEnsured, markSchemaEnsured } from "../shared/sqlite";
 import { tableColumns } from "../shared/sqlite-helpers";
 
 /**
@@ -94,6 +95,12 @@ export const PERSONAL_AGENT_SCHEMA = `
 `;
 
 export function ensurePersonalAgentSchema(db: Database): void {
+  if (
+    isSchemaEnsured(db, "personal_agent_v2") &&
+    db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_outcomes'").get()
+  ) {
+    return;
+  }
   db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
   db.exec(PERSONAL_AGENT_SCHEMA);
 
@@ -132,4 +139,5 @@ export function ensurePersonalAgentSchema(db: Database): void {
     CREATE INDEX IF NOT EXISTS personal_memory_revisions_lookup_idx
       ON personal_memory_revisions(doc_key, revision DESC);
   `);
+  markSchemaEnsured(db, "personal_agent_v2");
 }

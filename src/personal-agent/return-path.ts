@@ -58,8 +58,6 @@ interface CoordEventRow {
   created_at: string;
 }
 
-const TERMINAL_STATUSES = new Set<Task["status"]>(["done", "failed", "blocked", "cancelled"]);
-
 /**
  * Idempotent Outcome Return Path inspired by `diggerhq/openmuse/src/lib/return-path`:
  * Watches settled proactive/topic worker tasks, claims `outcome/<taskId>/<runId>` once,
@@ -80,21 +78,51 @@ export class OutcomeReturnPath {
 
   reconcile(now = Date.now()): DeliveredOutcome[] {
     const delivered: DeliveredOutcome[] = [];
-    const tasks = this.store.listTasks().filter(t => TERMINAL_STATUSES.has(t.status));
+    const pendingRows = this.db
+      .query<
+        {
+          id: string;
+          title: string;
+          status: Task["status"];
+          error: string | null;
+          artifact: string | null;
+          latest_run_id: string | null;
+        },
+        SQLQueryBindings[]
+      >(
+        `WITH terminal AS (
+           SELECT
+             t.id,
+             t.title,
+             t.status,
+             t.error,
+             t.artifact,
+             t.priority,
+             t.created_at,
+             (SELECT r.id FROM proactive_runs r WHERE r.task_id = t.id ORDER BY r.started_at DESC LIMIT 1) AS latest_run_id
+           FROM proactive_tasks t
+           WHERE t.status IN ('done', 'failed', 'blocked', 'cancelled')
+         )
+         SELECT
+           terminal.id,
+           terminal.title,
+           terminal.status,
+           terminal.error,
+           terminal.artifact,
+           terminal.latest_run_id
+         FROM terminal
+         LEFT JOIN personal_outcomes o
+           ON o.outcome_key = 'outcome/' || terminal.id || '/' || COALESCE(terminal.latest_run_id, 'state:' || terminal.status)
+         WHERE o.outcome_key IS NULL
+         ORDER BY terminal.priority ASC, terminal.created_at ASC`,
+      )
+      .all();
 
-    for (const task of tasks) {
-      const runs = this.store.listRuns(task.id);
-      const latestRun = runs[0];
-      const runKey = latestRun?.id ?? `state:${task.status}`;
-      const outcomeKey = `outcome/${task.id}/${runKey}`;
-      const topicBinding = this.topics.topicForTask(task.id);
-
-      const exists = this.db
-        .query<{ n: number }, SQLQueryBindings[]>(
-          "SELECT 1 AS n FROM personal_outcomes WHERE outcome_key=?",
-        )
-        .get(outcomeKey);
-      if (exists) continue;
+    for (const row of pendingRows) {
+      const latestRunId = row.latest_run_id ?? undefined;
+      const runKey = latestRunId ?? `state:${row.status}`;
+      const outcomeKey = `outcome/${row.id}/${runKey}`;
+      const topicBinding = this.topics.topicForTask(row.id);
 
       const outcome = this.store.atomic(() => {
         const claimId = randomUUID();
@@ -103,9 +131,9 @@ export class OutcomeReturnPath {
         }
         const nowIso = new Date(now).toISOString();
         const summary =
-          task.status === "done"
-            ? (task.artifact ? `已完成并生成产物：${task.artifact}` : "已完成")
-            : task.error || `任务终态：${task.status}`;
+          row.status === "done"
+            ? (row.artifact ? `已完成并生成产物：${row.artifact}` : "已完成")
+            : row.error || `任务终态：${row.status}`;
 
         this.db
           .query(
@@ -114,22 +142,22 @@ export class OutcomeReturnPath {
           .run(
             outcomeKey,
             topicBinding?.topicId ?? null,
-            task.id,
-            latestRun?.id ?? null,
-            task.status,
+            row.id,
+            latestRunId ?? null,
+            row.status,
             summary,
-            task.artifact ?? null,
+            row.artifact ?? null,
             nowIso,
           );
 
         const title = topicBinding
-          ? `[Topic 回流 · ${task.status}] ${topicBinding.title}`
-          : `[任务回流 · ${task.status}] ${task.title}`;
+          ? `[Topic 回流 · ${row.status}] ${topicBinding.title}`
+          : `[任务回流 · ${row.status}] ${row.title}`;
         const body = [
-          topicBinding ? `Topic: ${topicBinding.title} (${topicBinding.topicId})` : `Task: ${task.title}`,
-          `状态: ${task.status}`,
+          topicBinding ? `Topic: ${topicBinding.title} (${topicBinding.topicId})` : `Task: ${row.title}`,
+          `状态: ${row.status}`,
           `结论: ${summary}`,
-          task.artifact ? `产物: ${task.artifact}` : "",
+          row.artifact ? `产物: ${row.artifact}` : "",
         ]
           .filter(Boolean)
           .join("\n");
@@ -137,32 +165,32 @@ export class OutcomeReturnPath {
         this.recordCoordinatorEvent({
           kind: "topic_outcome",
           topicId: topicBinding?.topicId,
-          taskId: task.id,
+          taskId: row.id,
           title,
           body,
           metadata: {
             outcomeKey,
-            runId: latestRun?.id ?? null,
-            status: task.status,
-            artifact: task.artifact ?? null,
+            runId: latestRunId ?? null,
+            status: row.status,
+            artifact: row.artifact ?? null,
           },
           nowIso,
         });
 
-        this.store.addEvent("outcome_delivered", title, task.id, {
+        this.store.addEvent("outcome_delivered", title, row.id, {
           outcomeKey,
           topicId: topicBinding?.topicId ?? null,
-          status: task.status,
+          status: row.status,
         });
 
         return {
           outcomeKey,
           topicId: topicBinding?.topicId,
-          taskId: task.id,
-          runId: latestRun?.id,
-          status: task.status,
+          taskId: row.id,
+          runId: latestRunId,
+          status: row.status,
           summary,
-          artifact: task.artifact,
+          artifact: row.artifact ?? undefined,
           deliveredAt: nowIso,
         } satisfies DeliveredOutcome;
       });

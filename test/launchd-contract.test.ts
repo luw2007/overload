@@ -231,10 +231,11 @@ describe("plist parse + scheduling (OPS-05)", () => {
     expect(parsePlist(plist("ingest"))).toBeTypeOf("object");
   });
 
-  test("ingest and web are KeepAlive; maintenance runs every 60s", () => {
-    expect(job("ingest").KeepAlive).toBe(true);
+  test("ingest and maintenance run every 60s; standalone web is KeepAlive", () => {
+    expect(job("ingest").KeepAlive).toBeUndefined();
+    expect(job("ingest").StartInterval).toBe(60);
+    expect(args("ingest").join(" ")).toContain("--once");
     expect(job("web").KeepAlive).toBe(true);
-    expect(job("ingest").StartInterval).toBeUndefined();
     expect(job("maintenance").StartInterval).toBe(60);
     for (const name of JOBS) expect(job(name).RunAtLoad).toBe(true);
   });

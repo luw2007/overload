@@ -9,9 +9,9 @@
   <key>Label</key><string>app.overload.ingest</string>
   <key>ProgramArguments</key><array>
     <string>/bin/sh</string><string>-lc</string>
-    <string>exec "$OVERLOAD_BUN" "$OVERLOAD_DIR/src/ingest/ingest.ts"</string>
+    <string>exec "$OVERLOAD_BUN" "$OVERLOAD_DIR/src/ingest/ingest.ts" --once</string>
   </array>
-  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+  <key>RunAtLoad</key><true/><key>StartInterval</key><integer>60</integer>
   <key>ProcessType</key><string>Background</string>
   <key>StandardOutPath</key><string>/tmp/overload-ingest.log</string>
   <key>StandardErrorPath</key><string>/tmp/overload-ingest.err</string>
