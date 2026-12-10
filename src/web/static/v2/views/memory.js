@@ -1,26 +1,24 @@
 /**
- * Memory 栏（局部 CAS Patch + 双栏版本 Diff + 一键回滚）
- * Pure zero-build ES Module with built-in escapeHtml (no cross-branch imports).
+ * Memory 栏（局部 CAS Patch + 原文预览 + 预冲突提醒 + 双栏版本 Diff + 一键回滚）
+ * Preact-lite VDOM renderer + string renderer, zero external deps.
  */
 
-const HTML_ESCAPE_MAP = Object.freeze({
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  '"': "&quot;",
-  "'": "&#39;",
-});
+import { formatTimestamp } from "../format.js";
+import { escapeHtml, h, renderToString } from "../vendor/preact-lite.js";
 
-export function escapeHtml(value) {
-  if (value === null || value === undefined) return "";
-  return String(value).replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
-}
+export { escapeHtml };
 
 export const MEMORY_PATCH_OPS = Object.freeze([
   "append_bullet",
   "replace_bullet",
   "upsert_section",
 ]);
+
+export const MEMORY_PATCH_OP_LABELS = Object.freeze({
+  append_bullet: "追加条目",
+  replace_bullet: "替换已有条目",
+  upsert_section: "新增或覆盖章节",
+});
 
 export const MEMORY_RESOURCES = Object.freeze([
   "profile",
@@ -174,66 +172,107 @@ function formatRev(rev) {
   return `r${raw}`;
 }
 
-function renderDiffTable(diff, leftLabel, rightLabel) {
+function renderDiffTableVNode(diff, leftLabel, rightLabel) {
   if (!diff.rows.length) {
-    return `<p class="v2-empty">两个版本内容均为空</p>`;
+    return h("p", { class: "v2-empty" }, "两个版本内容均为空");
   }
-  const body = diff.rows
-    .map(
-      (row) =>
-        `<tr class="v2-diff-row v2-diff-row--${escapeHtml(row.kind)}" data-diff-kind="${escapeHtml(row.kind)}">` +
-        `<td class="v2-diff-ln">${row.leftLineNo ?? ""}</td>` +
-        `<td class="v2-diff-code v2-diff-code--left">${escapeHtml(row.leftText)}</td>` +
-        `<td class="v2-diff-ln">${row.rightLineNo ?? ""}</td>` +
-        `<td class="v2-diff-code v2-diff-code--right">${escapeHtml(row.rightText)}</td>` +
-        `</tr>`,
-    )
-    .join("");
-
-  return [
-    `<div class="v2-diff-wrap" data-diff-view="side-by-side" data-added="${diff.stats.added}" data-removed="${diff.stats.removed}">`,
-    `<div class="v2-diff-stats">+${diff.stats.added} / -${diff.stats.removed} · 未变 ${diff.stats.unchanged} 行</div>`,
-    `<table class="v2-diff-table"><thead><tr>`,
-    `<th colspan="2">${escapeHtml(leftLabel)}</th>`,
-    `<th colspan="2">${escapeHtml(rightLabel)}</th>`,
-    `</tr></thead><tbody>${body}</tbody></table>`,
-    `</div>`,
-  ].join("");
+  return h(
+    "div",
+    {
+      class: "v2-diff-wrap",
+      "data-diff-view": "side-by-side",
+      "data-added": String(diff.stats.added),
+      "data-removed": String(diff.stats.removed),
+    },
+    h("div", { class: "v2-diff-stats" }, `+${diff.stats.added} / -${diff.stats.removed} · 未变 ${diff.stats.unchanged} 行`),
+    h(
+      "table",
+      { class: "v2-diff-table" },
+      h(
+        "thead",
+        null,
+        h("tr", null, h("th", { colspan: "2" }, leftLabel), h("th", { colspan: "2" }, rightLabel)),
+      ),
+      h(
+        "tbody",
+        null,
+        diff.rows.map((row, idx) =>
+          h(
+            "tr",
+            { key: idx, class: `v2-diff-row v2-diff-row--${row.kind}`, "data-diff-kind": row.kind },
+            h("td", { class: "v2-diff-ln" }, row.leftLineNo ?? ""),
+            h("td", { class: "v2-diff-code v2-diff-code--left" }, row.leftText),
+            h("td", { class: "v2-diff-ln" }, row.rightLineNo ?? ""),
+            h("td", { class: "v2-diff-code v2-diff-code--right" }, row.rightText),
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
-function renderConflictBanner(conflict) {
-  if (!conflict) return "";
+function renderPreConflictBannerVNode(preConflict) {
+  if (!preConflict) return null;
+  const revText = preConflict.serverRevision ? formatRev(preConflict.serverRevision) : "最新版";
+  const actor = preConflict.actor ? String(preConflict.actor) : "助手";
+  const timeHint = preConflict.updatedAt ? `（${formatTimestamp(preConflict.updatedAt)}）` : "";
+  return h(
+    "div",
+    { key: "pre-conflict", class: "v2-pre-conflict-banner", role: "status", "data-pre-conflict": "true" },
+    h("span", { title: preConflict.updatedAt }, `⚠ 当前文档已被 ${actor} 更新至 ${revText}${timeHint}，继续提交可能产生版本冲突。`),
+    h("button", { type: "button", "data-action": "reload-memory-latest" }, "加载最新版"),
+  );
+}
+
+function renderConflictBannerVNode(conflict) {
+  if (!conflict) return null;
   const conflictDiff =
     conflict.localContent !== undefined && conflict.serverContent !== undefined
-      ? renderDiffTable(
+      ? renderDiffTableVNode(
           computeLineDiff(conflict.serverContent, conflict.localContent),
           `服务端最新 (${formatRev(conflict.actualRevision)})`,
           `本地草稿 (基于 ${formatRev(conflict.expectedRevision)})`,
         )
-      : "";
-  return [
-    `<section class="v2-cas-conflict" data-cas-conflict="true" data-http-status="409">`,
-    `<h3>409 CAS 修订号冲突</h3>`,
-    `<p>期望修订号 <code>${escapeHtml(formatRev(conflict.expectedRevision))}</code>，服务端当前已推进至 <code>${escapeHtml(formatRev(conflict.actualRevision))}</code>。请核对下方差异后重新提交 Patch。</p>`,
-    conflict.message ? `<p class="v2-cas-conflict__msg">${escapeHtml(conflict.message)}</p>` : "",
+      : null;
+
+  return h(
+    "section",
+    { key: "conflict", class: "v2-cas-conflict", "data-cas-conflict": "true", "data-http-status": "409" },
+    h("h3", null, "⚠ 409 版本修订冲突"),
+    h(
+      "p",
+      null,
+      "期望修订号 ",
+      h("code", null, formatRev(conflict.expectedRevision)),
+      "，服务端当前已推进至 ",
+      h("code", null, formatRev(conflict.actualRevision)),
+      "。请核对下方差异后重新提交修改。",
+    ),
+    conflict.message ? h("p", { class: "v2-cas-conflict__msg" }, conflict.message) : null,
     conflictDiff,
-    `</section>`,
-  ].join("");
+  );
 }
 
-function renderResourceSwitcher(activeResource, activeDocKey, resourcesMap, documents) {
+function renderResourceSwitcherVNode(activeResource, activeDocKey, resourcesMap, documents) {
   const resourceButtons = MEMORY_RESOURCES.map((res) => {
     const isActive = res === activeResource;
     const bucket = Array.isArray(resourcesMap?.[res]) ? resourcesMap[res] : null;
     const targetDocKey = bucket?.[0]?.docKey || defaultDocKeyForResource(res);
-    const countBadge = bucket ? ` <span class="v2-badge">${bucket.length}</span>` : "";
-    return (
-      `<button type="button" class="v2-resource-btn${isActive ? " is-active" : ""}" ` +
-      `data-action="select-memory-resource" data-resource="${escapeHtml(res)}" ` +
-      `data-doc-key="${escapeHtml(targetDocKey)}" aria-pressed="${isActive ? "true" : "false"}">` +
-      `${escapeHtml(MEMORY_RESOURCE_LABELS[res] || res)}${countBadge}</button>`
+    return h(
+      "button",
+      {
+        key: res,
+        type: "button",
+        class: `v2-resource-btn${isActive ? " is-active" : ""}`,
+        "data-action": "select-memory-resource",
+        "data-resource": res,
+        "data-doc-key": targetDocKey,
+        "aria-pressed": isActive ? "true" : "false",
+      },
+      MEMORY_RESOURCE_LABELS[res] || res,
+      bucket ? [" ", h("span", { class: "v2-badge" }, String(bucket.length))] : null,
     );
-  }).join("");
+  });
 
   const activeBucket = Array.isArray(resourcesMap?.[activeResource])
     ? resourcesMap[activeResource]
@@ -241,76 +280,141 @@ function renderResourceSwitcher(activeResource, activeDocKey, resourcesMap, docu
       ? documents.filter((d) => d && d.resource === activeResource)
       : [];
 
-  const docButtons = activeBucket.length > 1
-    ? `<div class="v2-memory-doc-list" data-memory-doc-list="true">${activeBucket
-        .map((doc) => {
-          const key = String(doc.docKey || `${doc.resource}/${doc.id}`);
-          const active = key === activeDocKey;
-          return (
-            `<button type="button" class="v2-doc-btn${active ? " is-active" : ""}" ` +
-            `data-action="select-memory-doc" data-doc-key="${escapeHtml(key)}" ` +
-            `aria-pressed="${active ? "true" : "false"}">${escapeHtml(doc.title || key)}</button>`
-          );
-        })
-        .join("")}</div>`
-    : "";
-
-  return [
-    `<nav class="v2-memory-resources" data-memory-resources="true" data-active-resource="${escapeHtml(activeResource)}" aria-label="Memory 6 类资源切换">`,
-    `<div class="v2-memory-resource-tabs">${resourceButtons}</div>`,
-    docButtons,
-    `</nav>`,
-  ].join("");
+  return h(
+    "nav",
+    {
+      key: "resources",
+      class: "v2-memory-resources",
+      "data-memory-resources": "true",
+      "data-active-resource": activeResource,
+      "aria-label": "Memory 6 类资源切换",
+    },
+    h("div", { class: "v2-memory-resource-tabs" }, resourceButtons),
+    activeBucket.length > 1
+      ? h(
+          "div",
+          { class: "v2-memory-doc-list", "data-memory-doc-list": "true" },
+          activeBucket.map((doc) => {
+            const key = String(doc.docKey || `${doc.resource}/${doc.id}`);
+            const active = key === activeDocKey;
+            return h(
+              "button",
+              {
+                key,
+                type: "button",
+                class: `v2-doc-btn${active ? " is-active" : ""}`,
+                "data-action": "select-memory-doc",
+                "data-doc-key": key,
+                "aria-pressed": active ? "true" : "false",
+              },
+              doc.title || key,
+            );
+          }),
+        )
+      : null,
+  );
 }
 
-function renderPatchForm(docKey, revision, selectedOp = "append_bullet") {
-  const opOptions = MEMORY_PATCH_OPS.map((op) => {
-    const selected = op === selectedOp ? " selected" : "";
-    return `<option value="${escapeHtml(op)}"${selected}>${escapeHtml(op)}</option>`;
-  }).join("");
-  return [
-    `<form class="v2-memory-patch-form" data-form="memory-patch" data-doc-key="${escapeHtml(docKey)}">`,
-    `<input type="hidden" name="expectedRevision" value="${escapeHtml(String(revision))}" />`,
-    `<label>局部 Patch 算子 <select name="op" data-field="patch-op">${opOptions}</select></label>`,
-    `<label>目标章节标题 (heading) <input type="text" name="heading" data-field="patch-heading" placeholder="例如：偏好与约束" /></label>`,
-    `<label>原条目内容 (oldBullet，仅 replace_bullet 必填) <input type="text" name="oldBullet" data-field="patch-old-bullet" placeholder="替换旧条目时填写原条目文本" /></label>`,
-    `<label>变更内容 (bullet / newBullet / content) <textarea name="content" data-field="patch-content" rows="3" placeholder="输入局部写入内容..."></textarea></label>`,
-    `<button type="submit" data-action="submit-memory-patch">提交 CAS Patch (${escapeHtml(formatRev(revision))})</button>`,
-    `</form>`,
-  ].join("");
+function renderRawPreviewVNode(content, usedBytes) {
+  const lines = splitLines(content);
+  return h(
+    "section",
+    { key: "raw-preview", class: "v2-memory-section", "data-section": "raw-preview" },
+    h(
+      "details",
+      { open: true, class: "v2-memory-raw-preview" },
+      h("summary", null, `展开查看当前完整原文（${lines.length} 行 · ${usedBytes} B）`),
+      content
+        ? h("pre", { class: "v2-memory-raw-content" }, content)
+        : h("p", { class: "v2-empty" }, "当前文档内容为空"),
+    ),
+  );
 }
 
-function renderRevisionsList(revisions = [], currentRevision) {
+function renderPatchFormVNode(docKey, revision, selectedOp = "append_bullet") {
+  return h(
+    "form",
+    { key: docKey, class: "v2-memory-patch-form", "data-form": "memory-patch", "data-doc-key": docKey },
+    h("input", { type: "hidden", name: "expectedRevision", value: String(revision) }),
+    h(
+      "label",
+      null,
+      "修改方式",
+      h(
+        "select",
+        { name: "op", "data-field": "patch-op" },
+        MEMORY_PATCH_OPS.map((op) =>
+          h("option", { key: op, value: op, selected: op === selectedOp }, MEMORY_PATCH_OP_LABELS[op] || op),
+        ),
+      ),
+    ),
+    h(
+      "label",
+      null,
+      "目标章节标题",
+      h("input", { type: "text", name: "heading", "data-field": "patch-heading", placeholder: "例如：偏好与约束" }),
+    ),
+    h(
+      "label",
+      { hidden: selectedOp !== "replace_bullet" },
+      "待替换的原条目（仅「替换已有条目」时必填）",
+      h("input", { type: "text", name: "oldBullet", "data-field": "patch-old-bullet", placeholder: "填写需要被替换的原条目文本" }),
+    ),
+    h(
+      "label",
+      null,
+      "写入内容",
+      h("textarea", { name: "content", "data-field": "patch-content", rows: "3", placeholder: "输入要追加、替换或写入的记忆内容…" }),
+    ),
+    h("button", { type: "submit", class: "v2-btn--primary", "data-action": "submit-memory-patch" }, `提交局部修改 (${formatRev(revision)})`),
+  );
+}
+
+function renderRevisionsListVNode(revisions = [], currentRevision) {
   const capped = revisions.slice(0, MEMORY_REVISION_LIMIT);
   if (capped.length === 0) {
-    return `<p class="v2-empty">暂无历史版本快照</p>`;
+    return h("p", { class: "v2-empty" }, "暂无历史版本快照");
   }
-  const items = capped
-    .map((rev) => {
+  return h(
+    "ol",
+    { class: "v2-rev-list", "data-revision-list": "true", "data-revision-count": String(capped.length) },
+    capped.map((rev) => {
       const revLabel = formatRev(rev.revision);
       const isCurrent = String(rev.revision) === String(currentRevision);
-      return [
-        `<li class="v2-rev-item${isCurrent ? " is-current" : ""}" data-revision="${escapeHtml(String(rev.revision))}">`,
-        `<div class="v2-rev-item__meta">`,
-        `<strong class="v2-rev-tag">${escapeHtml(revLabel)}</strong>`,
-        `<span class="v2-rev-actor">${escapeHtml(rev.actor || "system")}</span>`,
-        rev.updatedAt ? `<time>${escapeHtml(rev.updatedAt)}</time>` : "",
-        `<span class="v2-rev-bytes">${escapeHtml(String(rev.bytes ?? utf8ByteLength(rev.content)))} B</span>`,
-        `</div>`,
-        rev.summary ? `<p class="v2-rev-item__summary">${escapeHtml(rev.summary)}</p>` : "",
-        `<div class="v2-rev-item__actions">`,
-        `<button type="button" data-action="diff-revision" data-revision="${escapeHtml(String(rev.revision))}">对比 Diff</button>`,
-        `<button type="button" data-action="rollback-revision" data-target-revision="${escapeHtml(String(rev.revision))}"${isCurrent ? " disabled" : ""}>一键回滚至此版本</button>`,
-        `</div>`,
-        `</li>`,
-      ].join("");
-    })
-    .join("");
-  return `<ol class="v2-rev-list" data-revision-list="true" data-revision-count="${capped.length}">${items}</ol>`;
+      return h(
+        "li",
+        { key: String(rev.revision), class: `v2-rev-item${isCurrent ? " is-current" : ""}`, "data-revision": String(rev.revision) },
+        h(
+          "div",
+          { class: "v2-rev-item__meta" },
+          h("strong", { class: "v2-rev-tag" }, revLabel),
+          h("span", { class: "v2-rev-actor" }, rev.actor || "system"),
+          rev.updatedAt ? h("time", { title: rev.updatedAt }, formatTimestamp(rev.updatedAt)) : null,
+          h("span", { class: "v2-rev-bytes" }, `${rev.bytes ?? utf8ByteLength(rev.content)} B`),
+        ),
+        rev.summary ? h("p", { class: "v2-rev-item__summary" }, rev.summary) : null,
+        h(
+          "div",
+          { class: "v2-rev-item__actions" },
+          h("button", { type: "button", "data-action": "diff-revision", "data-revision": String(rev.revision) }, "对比 Diff"),
+          h(
+            "button",
+            {
+              type: "button",
+              "data-action": "rollback-revision",
+              "data-target-revision": String(rev.revision),
+              disabled: isCurrent,
+            },
+            "一键回滚至此版本",
+          ),
+        ),
+      );
+    }),
+  );
 }
 
-/** Renders the Memory CAS patch, UTF-8 meter, side-by-side diff, 409 conflict, and 20-revision rollback view. */
-export function renderMemoryView(state = {}) {
+/** Builds the Memory CAS patch, raw preview, pre-conflict, UTF-8 meter, diff, and rollback VNode tree. */
+export function MemoryViewVNode(state = {}) {
   const docKey = String(state.docKey || "profile/owner");
   const activeResource = inferResourceFromDocKey(docKey, state.resource);
   const revision = state.revision ?? 1;
@@ -327,21 +431,53 @@ export function renderMemoryView(state = {}) {
   const compareTargetLabel = state.compareTargetLabel || `当前 (${formatRev(revision)})`;
   const diff = computeLineDiff(compareBaseText, compareTargetText);
 
-  return [
-    `<div class="v2-memory-view" data-view="memory" data-resource="${escapeHtml(activeResource)}" data-doc-key="${escapeHtml(docKey)}" data-revision="${escapeHtml(formatRev(revision))}">`,
-    `<header class="v2-memory-head">`,
-    `<h2>Memory 记忆文档 · <code>${escapeHtml(docKey)}</code></h2>`,
-    `<span class="v2-rev-badge" data-current-revision="${escapeHtml(formatRev(revision))}">${escapeHtml(formatRev(revision))}</span>`,
-    `<div class="v2-utf8-meter v2-utf8-meter--${meterTone}" data-utf8-bytes="${usedBytes}" data-utf8-max="${maxBytes}" data-utf8-pct="${pct}">`,
-    `<span>UTF-8 占用: ${usedBytes} / ${maxBytes} B (${pct}%)</span>`,
-    `<progress max="${maxBytes}" value="${Math.min(usedBytes, maxBytes)}"></progress>`,
-    `</div>`,
-    `</header>`,
-    renderResourceSwitcher(activeResource, docKey, state.resources, state.documents),
-    renderConflictBanner(state.conflict),
-    `<section class="v2-memory-section" data-section="patch"><h3>局部 CAS Patch</h3>${renderPatchForm(docKey, revision, state.selectedOp)}</section>`,
-    `<section class="v2-memory-section" data-section="diff"><h3>双栏版本 Diff</h3>${renderDiffTable(diff, compareBaseLabel, compareTargetLabel)}</section>`,
-    `<section class="v2-memory-section" data-section="revisions"><h3>历史版本（最近 ${MEMORY_REVISION_LIMIT} 个）</h3>${renderRevisionsList(revisions, revision)}</section>`,
-    `</div>`,
-  ].join("");
+  return h(
+    "div",
+    {
+      class: "v2-memory-view",
+      "data-view": "memory",
+      "data-resource": activeResource,
+      "data-doc-key": docKey,
+      "data-revision": formatRev(revision),
+    },
+    h(
+      "header",
+      { key: "head", class: "v2-memory-head" },
+      h("h2", null, "Memory 记忆文档 · ", h("code", null, docKey)),
+      docKey.startsWith("topics/") ? h("button", { type: "button", class: "v2-btn--ghost", "data-action": "jump-topic", "data-topic-id": docKey.slice(7) }, "查看专题 →") : null,
+      h("span", { class: "v2-rev-badge", "data-current-revision": formatRev(revision) }, formatRev(revision)),
+      h(
+        "div",
+        {
+          class: `v2-utf8-meter v2-utf8-meter--${meterTone}`,
+          "data-utf8-bytes": String(usedBytes),
+          "data-utf8-max": String(maxBytes),
+          "data-utf8-pct": String(pct),
+        },
+        h("span", null, `UTF-8 占用: ${usedBytes} / ${maxBytes} B (${pct}%)`),
+        h("progress", { max: String(maxBytes), value: String(Math.min(usedBytes, maxBytes)) }),
+      ),
+    ),
+    renderResourceSwitcherVNode(activeResource, docKey, state.resources, state.documents),
+    renderPreConflictBannerVNode(state.preConflict),
+    renderConflictBannerVNode(state.conflict),
+    h("div", { class: "v2-memory-layout" },
+      h("div", { class: "v2-memory-column" },
+        renderRawPreviewVNode(content, usedBytes),
+        h("section", { class: "v2-memory-section", "data-section": "diff" },
+          h("h3", null, "双栏版本 Diff"), renderDiffTableVNode(diff, compareBaseLabel, compareTargetLabel)),
+      ),
+      h("div", { class: "v2-memory-column" },
+        h("section", { class: "v2-memory-section", "data-section": "patch" },
+          h("h3", null, "局部修订"), renderPatchFormVNode(docKey, revision, state.selectedOp)),
+        h("section", { class: "v2-memory-section", "data-section": "revisions" },
+          h("h3", null, `历史版本（最近 ${MEMORY_REVISION_LIMIT} 个）`), renderRevisionsListVNode(revisions, revision)),
+      ),
+    ),
+  );
+}
+
+/** Renders the Memory CAS patch, UTF-8 meter, side-by-side diff, 409 conflict, and 20-revision rollback view. */
+export function renderMemoryView(state = {}) {
+  return renderToString(MemoryViewVNode(state));
 }

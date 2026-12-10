@@ -278,7 +278,7 @@ describe("v2/views/focus: keyboard workflow state machine & rendering", () => {
     ]);
   });
 
-  test("renders all 3 sections clearly, shows INV-10 Pole B, detail drawer, and escapes XSS", () => {
+  test("renders all 3 sections clearly, shows human-intervention label, detail drawer, and escapes XSS", () => {
     let state = createFocusState(sampleItems);
     state = handleFocusKey(state, "Enter");
     const html = renderFocusView(state);
@@ -287,7 +287,7 @@ describe("v2/views/focus: keyboard workflow state machine & rendering", () => {
     expect(html).toContain('data-section="now"');
     expect(html).toContain('data-section="upcoming"');
     expect(html).toContain("待批高危门禁");
-    expect(html).toContain("INV-10 · Pole B");
+    expect(html).toContain("等待你介入");
     expect(html).toContain("刚性 UPCOMING 提醒");
     expect(html).toContain('data-item-id="gate-1"');
     expect(html).toContain('data-focused="true"');

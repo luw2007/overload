@@ -13,6 +13,7 @@ import {
   RESOURCE_MAX_BYTES,
   type MemoryDocument,
 } from "../personal-agent/memory-markdown";
+import { tableExists } from "../shared/sqlite-helpers";
 import {
   requireOperatorMutationAuth,
   verifyOperatorSession,

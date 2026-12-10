@@ -1,30 +1,29 @@
 /**
  * 四栏精悍壳路由 (Focus / Topics / Memory / Governance)
- * Replaces the legacy 9-tab layout with strictly 4 focused workbench tabs,
- * `/auth/exchange` ?focus=... deep-link resolver, and top selection chip tray.
+ * Preact-lite VDOM components + string renderers, `/auth/exchange` ?focus=... deep-link resolver,
+ * unified top Toast bar, cross-pane selection chip tray (16-char label cap, max 8),
+ * and upgraded ⌘K / Ctrl+K fuzzy Command Palette with keyboard navigation.
  */
+import { escapeHtml, h, rawHtml, renderToString } from "./vendor/preact-lite.js";
 
-const HTML_ESCAPE_MAP = Object.freeze({
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  '"': "&quot;",
-  "'": "&#39;",
-});
-
-export function escapeHtml(value) {
-  if (value === null || value === undefined) return "";
-  return String(value).replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
-}
+export { escapeHtml };
 
 /** Strictly 4 workbench tabs replacing the legacy 9-tab layout. */
 export const WORKBENCH_TABS = Object.freeze(["focus", "topics", "memory", "governance"]);
+export const MAX_SELECTION_CHIPS = 8;
+export const CHIP_LABEL_MAX_CHARS = 16;
 
 export const WORKBENCH_TAB_META = Object.freeze({
   focus: Object.freeze({ id: "focus", label: "Focus", subtitle: "键盘批处理" }),
   topics: Object.freeze({ id: "topics", label: "Topics", subtitle: "三栏专题现场" }),
-  memory: Object.freeze({ id: "memory", label: "Memory", subtitle: "CAS Diff 与回滚" }),
+  memory: Object.freeze({ id: "memory", label: "Memory", subtitle: "版本对比与回滚" }),
   governance: Object.freeze({ id: "governance", label: "Governance", subtitle: "撤回·熔断·接管" }),
+});
+
+const SSE_STATUS_SYMBOLS = Object.freeze({
+  connected: "●",
+  connecting: "◌",
+  reconnecting: "⚠",
 });
 
 const FOCUS_ALIASES = Object.freeze({
@@ -49,6 +48,12 @@ const FOCUS_ALIASES = Object.freeze({
   takeover: "governance",
   novnc: "governance",
 });
+
+function truncateLabel(text, maxChars = CHIP_LABEL_MAX_CHARS) {
+  const cleaned = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`;
+}
 
 function extractQueryParams(searchOrHash) {
   const raw = String(searchOrHash ?? "").trim();
@@ -108,6 +113,103 @@ function normalizeTab(candidate) {
   return WORKBENCH_TABS.includes(key) ? key : "focus";
 }
 
+/** Fuzzy match score: exact substring ranks higher than ordered subsequence; -1 means no match. */
+function fuzzyScore(text, query) {
+  if (!query) return 1;
+  const hay = String(text || "").toLowerCase();
+  const needle = String(query).toLowerCase();
+  const directIdx = hay.indexOf(needle);
+  if (directIdx >= 0) return 100 - Math.min(directIdx, 50);
+  let qi = 0;
+  let gapPenalty = 0;
+  let lastMatch = -1;
+  for (let i = 0; i < hay.length && qi < needle.length; i += 1) {
+    if (hay[i] === needle[qi]) {
+      if (lastMatch >= 0) gapPenalty += i - lastMatch - 1;
+      lastMatch = i;
+      qi += 1;
+    }
+  }
+  if (qi < needle.length) return -1;
+  return Math.max(1, 50 - gapPenalty);
+}
+
+/** Builds the filtered, ranked command list for ⌘K Command Palette. */
+export function getPaletteCommands(state) {
+  const query = String(state?.paletteQuery || "").trim().toLowerCase();
+  const sources = state?.paletteSources || {};
+  const baseCommands = [
+    ...WORKBENCH_TABS.map((tabId) => ({
+      id: `tab:${tabId}`,
+      group: "导航",
+      action: "palette-go-tab",
+      tab: tabId,
+      label: `切换到 ${WORKBENCH_TAB_META[tabId].label} (${WORKBENCH_TAB_META[tabId].subtitle})`,
+      searchText: `${tabId} ${WORKBENCH_TAB_META[tabId].label} ${WORKBENCH_TAB_META[tabId].subtitle}`,
+    })),
+    ...(Array.isArray(sources.topics) ? sources.topics : []).map((t) => ({
+      id: `topic:${t.id}`,
+      group: t.archived || t.allowAgentWrites === false ? "专题 · 只读" : "专题",
+      action: "palette-go-topic",
+      tab: "topics",
+      targetId: String(t.id),
+      label: `${t.archived || t.allowAgentWrites === false ? "○" : "●"} ${String(t.title || t.id)}`,
+      searchText: `topic ${t.id} ${t.title || ""} ${t.summary || ""}`,
+    })),
+    ...(Array.isArray(sources.focusItems) ? sources.focusItems : [])
+      .filter((item) => item && item.status === "pending")
+      .map((item) => ({
+        id: `focus:${item.id}`,
+        group: "待决事项",
+        action: "palette-go-focus",
+        tab: "focus",
+        targetId: String(item.id),
+        label: `● ${String(item.title || item.id)}`,
+        searchText: `focus ${item.id} ${item.title || ""} ${item.summary || ""}`,
+      })),
+    ...(Array.isArray(sources.memoryDocs) ? sources.memoryDocs : []).map((doc) => {
+      const key = String(doc.docKey || `${doc.resource}/${doc.id}`);
+      return {
+        id: `memory:${key}`,
+        group: "记忆文档",
+        action: "palette-go-memory",
+        tab: "memory",
+        targetId: key,
+        label: `${String(doc.title || key)} (${key})`,
+        searchText: `memory ${key} ${doc.title || ""} ${doc.resource || ""}`,
+      };
+    }),
+    {
+      id: "capture",
+      group: "快捷操作",
+      action: "capture-selection-chip",
+      label: "捕获当前选区为 <mention> 芯片",
+      searchText: "capture selection chip mention 捕获选区",
+    },
+    {
+      id: "compose",
+      group: "快捷操作",
+      action: "compose-chips",
+      label: "组合发送已选 <mention> 芯片",
+      searchText: "compose chips send 组合发送",
+    },
+    {
+      id: "clear",
+      group: "快捷操作",
+      action: "clear-chips",
+      label: "清空选区芯片托盘",
+      searchText: "clear chips 清空芯片",
+    },
+  ];
+
+  if (!query) return baseCommands;
+  return baseCommands
+    .map((cmd) => ({ cmd, score: fuzzyScore(`${cmd.label} ${cmd.searchText}`, query) }))
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((entry) => entry.cmd);
+}
+
 /** Creates an immutable 4-tab workbench shell state. */
 export function createWorkbenchShellState(initialTabOrLink = "focus", options = {}) {
   const raw = String(initialTabOrLink ?? "focus").trim();
@@ -125,88 +227,173 @@ export function createWorkbenchShellState(initialTabOrLink = "focus", options = 
     sseStatus: String(options.sseStatus || "connected"),
     paletteOpen: Boolean(options.paletteOpen),
     paletteQuery: String(options.paletteQuery || ""),
+    paletteSelectedIndex: Number.isInteger(options.paletteSelectedIndex) ? Math.max(0, options.paletteSelectedIndex) : 0,
+    paletteSources: options.paletteSources ? Object.freeze({ ...options.paletteSources }) : Object.freeze({}),
+    toast: options.toast ? Object.freeze({ ...options.toast }) : null,
   });
 }
 
-/** Renders the top cross-pane <mention> selection chip tray. */
-export function renderSelectionChipTray(chips = []) {
+/** VNode for the unified top Toast bar. */
+export function ToastBarVNode(toast) {
+  if (!toast || !toast.message) return null;
+  const tone = toast.tone === "ok" || toast.tone === "warn" ? toast.tone : "error";
+  const symbol = tone === "ok" ? "✓" : tone === "warn" ? "⚠" : "✕";
+  return h(
+    "div",
+    { class: "v2-toast-bar", "data-component": "toast-bar" },
+    h(
+      "div",
+      { class: `v2-toast v2-toast--${tone}`, role: "alert", "data-toast-tone": tone },
+      h("span", { class: "v2-toast__message" }, `${symbol} ${String(toast.message)}`),
+      h(
+        "div",
+        { class: "v2-toast__actions" },
+        toast.canRetry
+          ? h("button", { type: "button", "data-action": "retry-toast" }, "重试")
+          : null,
+        h("button", { type: "button", "data-action": "dismiss-toast", "aria-label": "关闭提示" }, "关闭"),
+      ),
+    ),
+  );
+}
+
+/** VNode for the top cross-pane <mention> selection chip tray. */
+export function SelectionChipTrayVNode(chips = []) {
   const safeChips = Array.isArray(chips) ? chips : [];
   if (safeChips.length === 0) {
-    return [
-      `<div class="v2-chip-tray v2-chip-tray--empty" data-component="selection-chip-tray" data-chip-count="0">`,
-      `<span class="v2-chip-tray__hint">选区芯片托盘：在任意栏位选中内容即可捕获 &lt;mention&gt; 芯片</span>`,
-      `</div>`,
-    ].join("");
+    return h(
+      "div",
+      {
+        class: "v2-chip-tray v2-chip-tray--empty",
+        "data-component": "selection-chip-tray",
+        "data-chip-count": "0",
+      },
+    );
   }
 
-  const pills = safeChips
-    .map((chip) => {
-      const id = String(chip?.id || "chip");
-      const label = String(chip?.label || id);
-      const text = String(chip?.text || "");
-      const kind = String(chip?.kind || "snippet");
-      return [
-        `<span class="v2-chip-pill" data-chip-id="${escapeHtml(id)}" data-chip-kind="${escapeHtml(kind)}" title="${escapeHtml(text)}">`,
-        `<span class="v2-chip-pill__label">${escapeHtml(label)}</span>`,
-        text ? `<span class="v2-chip-pill__text">${escapeHtml(text.slice(0, 48))}</span>` : "",
-        `<button type="button" class="v2-chip-pill__remove" data-action="remove-chip" data-chip-id="${escapeHtml(id)}" aria-label="移除芯片">×</button>`,
-        `</span>`,
-      ].join("");
-    })
-    .join("");
+  const pills = safeChips.map((chip) => {
+    const id = String(chip?.id || "chip");
+    const label = truncateLabel(String(chip?.label || id), CHIP_LABEL_MAX_CHARS);
+    const text = String(chip?.text || "");
+    const kind = String(chip?.kind || "snippet");
+    return h(
+      "span",
+      {
+        key: id,
+        class: "v2-chip-pill",
+        "data-chip-id": id,
+        "data-chip-kind": kind,
+        title: text || String(chip?.label || id),
+      },
+      h("span", { class: "v2-chip-pill__label" }, label),
+      text ? h("span", { class: "v2-chip-pill__text" }, truncateLabel(text, 32)) : null,
+      h(
+        "button",
+        {
+          type: "button",
+          class: "v2-chip-pill__remove",
+          "data-action": "remove-chip",
+          "data-chip-id": id,
+          "aria-label": "移除芯片",
+        },
+        "×",
+      ),
+    );
+  });
 
-  return [
-    `<div class="v2-chip-tray" data-component="selection-chip-tray" data-chip-count="${safeChips.length}">`,
-    `<div class="v2-chip-tray__list">${pills}</div>`,
-    `<div class="v2-chip-tray__actions">`,
-    `<button type="button" data-action="compose-chips">组合发送 (${safeChips.length})</button>`,
-    `<button type="button" data-action="clear-chips">清空</button>`,
-    `</div>`,
-    `</div>`,
-  ].join("");
+  return h(
+    "div",
+    {
+      class: "v2-chip-tray",
+      "data-component": "selection-chip-tray",
+      "data-chip-count": String(safeChips.length),
+    },
+    h("div", { class: "v2-chip-tray__list" }, pills),
+    h(
+      "div",
+      { class: "v2-chip-tray__actions" },
+      h("button", { type: "button", "data-action": "compose-chips" }, `组合发送 (${safeChips.length}/${MAX_SELECTION_CHIPS})`),
+      h("button", { type: "button", "data-action": "clear-chips" }, "清空"),
+    ),
+  );
 }
 
-/** Renders the ⌘K / Ctrl+K Command Palette overlay when open. */
+/** Renders the top cross-pane <mention> selection chip tray to an escaped HTML string. */
+export function renderSelectionChipTray(chips = []) {
+  return renderToString(SelectionChipTrayVNode(chips));
+}
+
+/** VNode for the ⌘K / Ctrl+K Command Palette overlay. */
+export function CommandPaletteVNode(state) {
+  if (!state?.paletteOpen) return null;
+  const commands = getPaletteCommands(state);
+  const selectedIdx = commands.length > 0
+    ? Math.min(Math.max(0, state.paletteSelectedIndex || 0), commands.length - 1)
+    : -1;
+
+  const listItems = commands.length > 0
+    ? commands.map((cmd, idx) => {
+        const isSelected = idx === selectedIdx;
+        return h(
+          "li",
+          {
+            key: cmd.id,
+            class: `v2-palette-item${isSelected ? " is-selected" : ""}`,
+            "aria-selected": isSelected ? "true" : "false",
+          },
+          h(
+            "button",
+            {
+              type: "button",
+              "data-action": cmd.action,
+              "data-palette-tab": cmd.tab || null,
+              "data-palette-target": cmd.targetId || null,
+              "data-palette-index": String(idx),
+            },
+            h("span", null, cmd.label),
+            cmd.group ? h("span", { class: "v2-palette-item__group" }, cmd.group) : null,
+          ),
+        );
+      })
+    : [h("li", { key: "empty", class: "v2-palette-empty" }, "无匹配命令")];
+
+  return h(
+    "div",
+    {
+      class: "v2-command-palette",
+      "data-component": "command-palette",
+      role: "dialog",
+      "aria-modal": "true",
+      "aria-label": "Command Palette",
+    },
+    h(
+      "div",
+      { class: "v2-command-palette__panel" },
+      h(
+        "div",
+        { class: "v2-command-palette__head" },
+        h("input", {
+          type: "search",
+          class: "v2-command-palette__input",
+          "data-field": "palette-query",
+          value: state.paletteQuery || "",
+          placeholder: "搜索专题、待决事项、记忆文档或命令（↑/↓ 选择，Enter 执行，Esc 关闭）…",
+          autofocus: true,
+        }),
+        h("button", { type: "button", "data-action": "close-palette", "aria-label": "关闭" }, "Esc"),
+      ),
+      h("ul", { class: "v2-command-palette__list", role: "listbox" }, listItems),
+    ),
+  );
+}
+
+/** Renders the ⌘K / Ctrl+K Command Palette overlay to an escaped HTML string. */
 export function renderCommandPalette(state) {
-  if (!state?.paletteOpen) return "";
-  const query = String(state.paletteQuery || "").trim().toLowerCase();
-  const commands = [
-    ...WORKBENCH_TABS.map((tabId) => ({
-      id: `tab:${tabId}`,
-      action: "palette-go-tab",
-      tab: tabId,
-      label: `切换到 ${WORKBENCH_TAB_META[tabId].label} (${WORKBENCH_TAB_META[tabId].subtitle})`,
-    })),
-    { id: "capture", action: "capture-selection-chip", label: "捕获当前选区为 <mention> 芯片" },
-    { id: "compose", action: "compose-chips", label: "组合发送已选 <mention> 芯片" },
-    { id: "clear", action: "clear-chips", label: "清空选区芯片托盘" },
-  ].filter((cmd) => !query || cmd.label.toLowerCase().includes(query) || cmd.id.includes(query));
-
-  const itemsHtml = commands.length > 0
-    ? commands.map((cmd) => [
-      `<li class="v2-palette-item">`,
-      `<button type="button" data-action="${escapeHtml(cmd.action)}"${cmd.tab ? ` data-palette-tab="${escapeHtml(cmd.tab)}"` : ""}>`,
-      escapeHtml(cmd.label),
-      `</button>`,
-      `</li>`,
-    ].join("")).join("")
-    : `<li class="v2-palette-empty">无匹配命令</li>`;
-
-  return [
-    `<div class="v2-command-palette" data-component="command-palette" role="dialog" aria-modal="true" aria-label="Command Palette">`,
-    `<div class="v2-command-palette__panel">`,
-    `<div class="v2-command-palette__head">`,
-    `<input type="search" class="v2-command-palette__input" data-field="palette-query" value="${escapeHtml(state.paletteQuery || "")}" placeholder="输入命令或切换栏位 (Esc 关闭)…" autofocus />`,
-    `<button type="button" data-action="close-palette" aria-label="关闭">Esc</button>`,
-    `</div>`,
-    `<ul class="v2-command-palette__list">${itemsHtml}</ul>`,
-    `</div>`,
-    `</div>`,
-  ].join("");
+  return renderToString(CommandPaletteVNode(state));
 }
 
-/** Renders the 4-tab Workbench Shell wrapping the active pane HTML content. */
-export function renderWorkbenchShell(state, activeContentHtml = "") {
+/** VNode for the 4-tab Workbench Shell wrapping the active pane VNode or HTML string. */
+export function WorkbenchShellVNode(state, activeContent = "") {
   const safeState =
     state && WORKBENCH_TABS.includes(state.activeTab) ? state : createWorkbenchShellState("focus");
 
@@ -214,33 +401,72 @@ export function renderWorkbenchShell(state, activeContentHtml = "") {
     const meta = WORKBENCH_TAB_META[tabId];
     const isActive = safeState.activeTab === tabId;
     const badgeCount = safeState.badges?.[tabId];
-    const badgeHtml =
+    return h(
+      "button",
+      {
+        key: tabId,
+        type: "button",
+        role: "tab",
+        class: `v2-shell-tab${isActive ? " is-active" : ""}`,
+        "data-tab": tabId,
+        "aria-selected": isActive ? "true" : "false",
+      },
+      h("span", { class: "v2-shell-tab__label" }, meta.label),
       typeof badgeCount === "number" && badgeCount > 0
-        ? `<span class="v2-tab-badge" data-tab-badge="${escapeHtml(tabId)}">${badgeCount}</span>`
-        : "";
-    return [
-      `<button type="button" role="tab" class="v2-shell-tab${isActive ? " is-active" : ""}" data-tab="${escapeHtml(tabId)}" aria-selected="${isActive ? "true" : "false"}">`,
-      `<span class="v2-shell-tab__label">${escapeHtml(meta.label)}</span>`,
-      badgeHtml,
-      `</button>`,
-    ].join("");
-  }).join("");
+        ? h("span", { class: "v2-tab-badge", "data-tab-badge": tabId }, String(badgeCount))
+        : null,
+    );
+  });
 
-  const deepLinkAttr = safeState.activeTargetId
-    ? ` data-active-target-id="${escapeHtml(safeState.activeTargetId)}"`
-    : "";
+  const sseSymbol = SSE_STATUS_SYMBOLS[safeState.sseStatus] || "●";
+  const mainChild =
+    typeof activeContent === "string"
+      ? rawHtml(activeContent)
+      : activeContent;
 
-  return [
-    `<div class="v2-workbench-shell" data-view="workbench-shell" data-tab-count="${WORKBENCH_TABS.length}" data-active-tab="${escapeHtml(safeState.activeTab)}"${deepLinkAttr}>`,
-    `<header class="v2-shell-header">`,
-    `<div class="v2-shell-brand">Overload v2</div>`,
-    `<nav class="v2-shell-nav" role="tablist" aria-label="Workbench Views">${navButtons}</nav>`,
-    `<button type="button" class="v2-palette-trigger" data-action="toggle-palette" title="Command Palette (⌘K / Ctrl+K)"><kbd>⌘K</kbd></button>`,
-    `<div class="v2-shell-status" data-sse-status="${escapeHtml(safeState.sseStatus)}">SSE: ${escapeHtml(safeState.sseStatus)}</div>`,
-    `</header>`,
-    renderSelectionChipTray(safeState.chips),
-    `<main class="v2-shell-main" data-pane-host="${escapeHtml(safeState.activeTab)}">${activeContentHtml}</main>`,
-    renderCommandPalette(safeState),
-    `</div>`,
-  ].join("");
+  return h(
+    "div",
+    {
+      class: "v2-workbench-shell",
+      "data-view": "workbench-shell",
+      "data-tab-count": String(WORKBENCH_TABS.length),
+      "data-active-tab": safeState.activeTab,
+      "data-active-target-id": safeState.activeTargetId || null,
+    },
+    h(
+      "header",
+      { class: "v2-shell-header" },
+      h("div", { class: "v2-shell-brand" }, "Overload"),
+      h("nav", { class: "v2-shell-nav", role: "tablist", "aria-label": "Workbench Views" }, navButtons),
+      h("button", { type: "button", class: "v2-btn--ghost v2-theme-toggle", "data-action": "toggle-theme", title: "切换明暗主题", "aria-label": "切换明暗主题" }, "◐"),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "v2-palette-trigger",
+          "data-action": "toggle-palette",
+          title: "Command Palette (⌘K / Ctrl+K)",
+        },
+        h("kbd", null, "⌘K"),
+      ),
+      h(
+        "div",
+        { class: "v2-shell-status", "data-sse-status": safeState.sseStatus },
+        `${sseSymbol} SSE: ${safeState.sseStatus}`,
+      ),
+    ),
+    ToastBarVNode(safeState.toast),
+    SelectionChipTrayVNode(safeState.chips),
+    h(
+      "main",
+      { class: "v2-shell-main", "data-pane-host": safeState.activeTab },
+      mainChild,
+    ),
+    CommandPaletteVNode(safeState),
+  );
+}
+
+/** Renders the 4-tab Workbench Shell wrapping the active pane HTML content. */
+export function renderWorkbenchShell(state, activeContentHtml = "") {
+  return renderToString(WorkbenchShellVNode(state, activeContentHtml));
 }

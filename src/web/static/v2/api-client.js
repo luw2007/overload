@@ -97,6 +97,7 @@ export function createV2ApiClient(fetchImpl = globalThis.fetch, options = {}) {
     query,
     events = ["message", "focus", "topic", "memory", "governance", "selection", "takeover"],
     onEvent,
+    onOpen,
     onError,
   } = {}) {
     if (typeof EventSourceCtor !== "function") {
@@ -122,6 +123,10 @@ export function createV2ApiClient(fetchImpl = globalThis.fetch, options = {}) {
       };
       source.addEventListener(eventType, handler);
       listeners.push([eventType, handler]);
+    }
+    if (typeof onOpen === "function") {
+      source.addEventListener("open", onOpen);
+      listeners.push(["open", onOpen]);
     }
     if (typeof onError === "function") {
       source.addEventListener("error", onError);
@@ -180,6 +185,21 @@ export function createV2ApiClient(fetchImpl = globalThis.fetch, options = {}) {
       return request("DELETE", `/api/v2/takeover/sessions/${encodeURIComponent(String(handle))}`);
     },
     sendTakeoverInput: (payload) => request("POST", "/api/v2/takeover/input", { body: payload }),
+
+    // Plugins & background tasks control
+    listPlugins: () => request("GET", "/api/plugins"),
+    togglePlugin: (pluginId, enabled) =>
+      request("POST", `/api/plugins/${encodeURIComponent(String(pluginId))}/toggle`, { body: { enabled: Boolean(enabled) } }),
+    togglePluginTasks: (pluginId, tasksEnabled) =>
+      request("POST", `/api/plugins/${encodeURIComponent(String(pluginId))}/tasks/toggle`, {
+        body: { tasksEnabled: Boolean(tasksEnabled) },
+      }),
+    runPluginTasks: (pluginId) =>
+      request("POST", `/api/plugins/${encodeURIComponent(String(pluginId))}/run`, { body: {} }),
+    startPluginSidecar: (pluginId) =>
+      request("POST", `/api/plugins/${encodeURIComponent(String(pluginId))}/sidecar/start`, { body: {} }),
+    stopPluginSidecar: (pluginId) =>
+      request("POST", `/api/plugins/${encodeURIComponent(String(pluginId))}/sidecar/stop`, { body: {} }),
 
     // Server-Sent Events
     subscribeEvents,

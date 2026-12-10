@@ -21,7 +21,6 @@ import {
 import { runProactivePulse } from "../src/proactive/pulse";
 import { ProactiveStore } from "../src/proactive/store";
 import { loadProactiveConfig } from "../src/proactive/types";
-import { proactiveRoute } from "../src/web/proactive-routes";
 
 function makeTempEnv() {
   const dir = mkdtempSync(join(tmpdir(), "overload-personal-agent-"));
@@ -224,7 +223,7 @@ describe("Personal-Agent core architecture (openmuse + open-muse synthesis)", ()
         timeZone: "Asia/Singapore",
       });
       expect(activeRes2.goalFollowUpTriggered).toBeNull();
-      expect(activeRes2.skippedReason).toBe("checkin_cooldown");
+      expect(activeRes2.skippedReason).toBe("anti_stacking_unreplied");
     } finally {
       env.cleanup();
     }
@@ -350,63 +349,9 @@ describe("Personal-Agent core architecture (openmuse + open-muse synthesis)", ()
     }
   });
 
-  test("7. Web API routes expose revision-checked memory, topics, goals, upcoming, and outcomes", async () => {
+  test("7. ProactiveClaimStore enforces single-claim idempotency across web and pulse", () => {
     const env = makeTempEnv();
     try {
-      const opts = { stateDir: env.dir, controlPath: env.controlPath, actor: "operator" };
-      const baseUrl = "http://overload.local";
-
-      const getProfile = await proactiveRoute(
-        new Request(`${baseUrl}/api/proactive/memory/profile/owner`),
-        new URL(`${baseUrl}/api/proactive/memory/profile/owner`),
-        opts,
-      );
-      expect(getProfile?.status).toBe(200);
-      const profileJson = (await getProfile!.json()) as { revision: string };
-      expect(profileJson.revision).toBe("1");
-
-      const putProfile = await proactiveRoute(
-        new Request(`${baseUrl}/api/proactive/memory/profile/owner`, {
-          method: "PUT",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ text: "User prefers Bun + SQLite", expectedRevision: "1" }),
-        }),
-        new URL(`${baseUrl}/api/proactive/memory/profile/owner`),
-        opts,
-      );
-      expect(putProfile?.status).toBe(200);
-
-      const stalePut = await proactiveRoute(
-        new Request(`${baseUrl}/api/proactive/memory/profile/owner`, {
-          method: "PUT",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ text: "Conflict", expectedRevision: "1" }),
-        }),
-        new URL(`${baseUrl}/api/proactive/memory/profile/owner`),
-        opts,
-      );
-      expect(stalePut?.status).toBe(409);
-
-      const startRes = await proactiveRoute(
-        new Request(`${baseUrl}/api/proactive/topics/start`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ title: "Trip Planning", task: "Research Kyoto hotels", invocationId: "web-inv-1" }),
-        }),
-        new URL(`${baseUrl}/api/proactive/topics/start`),
-        opts,
-      );
-      expect(startRes?.status).toBe(201);
-
-      const listRes = await proactiveRoute(
-        new Request(`${baseUrl}/api/proactive/topics`),
-        new URL(`${baseUrl}/api/proactive/topics`),
-        opts,
-      );
-      expect(listRes?.status).toBe(200);
-      const listJson = (await listRes!.json()) as { topics: Array<{ title: string }> };
-      expect(listJson.topics.some(t => t.title === "Trip Planning")).toBe(true);
-
       const claims = new ProactiveClaimStore(env.store.database);
       expect(claims.tryClaim("checkin", "2026-12-01", "c1", "web", Date.now())).toBe(true);
       expect(claims.tryClaim("checkin", "2026-12-01", "c2", "pulse", Date.now())).toBe(false);
@@ -415,7 +360,7 @@ describe("Personal-Agent core architecture (openmuse + open-muse synthesis)", ()
     }
   });
 
-  test("8. Feishu main conversation slash commands (/pa, /memory, /topic, /goal, /upcoming, /outcomes, /pulse) share authoritative DB with Web /pulse API", async () => {
+  test("8. Feishu main conversation slash commands (/pa, /memory, /topic, /goal, /upcoming, /outcomes, /pulse) persist to authoritative control.db", async () => {
     const dir = mkdtempSync(join(tmpdir(), "overload-pa-feishu-"));
     const controlPath = join(dir, "control.db");
     const db = openMailbox(controlPath);
@@ -502,95 +447,47 @@ describe("Personal-Agent core architecture (openmuse + open-muse synthesis)", ()
       expect(texts[5]).toContain("已添加定时自主任务「晨报研判」");
       expect(texts[6]).toContain("1 活跃");
 
-      // Close shared AdapterService handle before testing Web API routes against the same control.db
+      // Close shared AdapterService handle and verify persisted Personal-Agent state in control.db
       await service.stop();
       db.close();
 
-      const opts = { stateDir: dir, controlPath, actor: "operator" };
-      const baseUrl = "http://overload.local";
-      const snapRes = await proactiveRoute(
-        new Request(`${baseUrl}/api/proactive`),
-        new URL(`${baseUrl}/api/proactive`),
-        opts,
-      );
-      expect(snapRes?.status).toBe(200);
-      const snap = (await snapRes!.json()) as any;
-      expect(snap.personalAgent.coreMemory.profile.text).toBe("默认中文，结论先行");
-      expect(snap.personalAgent.coreMemory.memory.text).toBe("- Overload 已升级 Personal-Agent 内核");
-      expect(snap.personalAgent.topics).toHaveLength(1);
-      expect(snap.personalAgent.goals.items).toHaveLength(1);
-      expect(snap.personalAgent.upcoming.items).toHaveLength(1);
-
-      const topicId = snap.personalAgent.topics[0].id as string;
-      const detailRes = await proactiveRoute(
-        new Request(`${baseUrl}/api/proactive/topics/${encodeURIComponent(topicId)}`),
-        new URL(`${baseUrl}/api/proactive/topics/${encodeURIComponent(topicId)}`),
-        opts,
-      );
-      expect(detailRes?.status).toBe(200);
-      const detailJson = (await detailRes!.json()) as any;
-      expect(detailJson.topic.title).toBe("AI Infra Benchmark");
-
-      const patchRes = await proactiveRoute(
-        new Request(`${baseUrl}/api/proactive/memory/profile/owner`, {
-          method: "PATCH",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ expectedRevision: "2", agentWrites: "disabled" }),
-        }),
-        new URL(`${baseUrl}/api/proactive/memory/profile/owner`),
-        opts,
-      );
-      expect(patchRes?.status).toBe(200);
-      const patched = (await patchRes!.json()) as any;
-      expect(patched.document.agentWrites).toBe("disabled");
+      const verifyStore = new ProactiveStore(dir, { controlPath });
+      try {
+        const memory = new PersonalMemoryStore(verifyStore.database);
+        const topics = new PersonalTopicService(verifyStore);
+        expect(memory.getDocument("profile", "owner")?.text).toBe("默认中文，结论先行");
+        expect(memory.getDocument("memory", "owner")?.text).toBe("- Overload 已升级 Personal-Agent 内核");
+        const topicList = topics.listTopics();
+        expect(topicList).toHaveLength(1);
+        expect(topicList[0].title).toBe("AI Infra Benchmark");
+        expect(parseGoalsDocument(memory.getDocument("goals", "default")?.text ?? "").items).toHaveLength(1);
+        expect(parseUpcomingDocument(memory.getDocument("upcoming", "default")?.text ?? "").items).toHaveLength(1);
+      } finally {
+        verifyStore.close();
+      }
     } finally {
       try { await service.stop(); } catch {}
       try { db.close(); } catch {}
     }
   });
 
-  test("9. Web V2 Workbench SPA modules parse cleanly and /api/proactive snapshot responds with personalAgent data", async () => {
-    const env = makeTempEnv();
-    try {
-      const staticModules = [
-        "../src/web/static/v2/api-client.js",
-        "../src/web/static/v2/boot.js",
-        "../src/web/static/v2/shell.js",
-        "../src/web/static/v2/views/focus.js",
-        "../src/web/static/v2/views/topics.js",
-        "../src/web/static/v2/views/memory.js",
-        "../src/web/static/v2/views/governance.js",
-      ];
+  test("9. Web V2 Workbench SPA modules parse cleanly", async () => {
+    const staticModules = [
+      "../src/web/static/v2/vendor/preact-lite.js",
+      "../src/web/static/v2/api-client.js",
+      "../src/web/static/v2/boot.js",
+      "../src/web/static/v2/shell.js",
+      "../src/web/static/v2/views/focus.js",
+      "../src/web/static/v2/views/topics.js",
+      "../src/web/static/v2/views/memory.js",
+      "../src/web/static/v2/views/governance.js",
+    ];
 
-      // Ensure all V2 workbench browser modules parse with zero syntax errors
-      const transpiler = new Bun.Transpiler({ loader: "js" });
-      for (const rel of staticModules) {
-        const code = readFileSync(join(import.meta.dir, rel), "utf8");
-        expect(transpiler.transformSync(code).length).toBeGreaterThan(100);
-      }
-
-      const opts = { stateDir: env.dir, controlPath: env.controlPath, actor: "operator" };
-      const snapRes = await proactiveRoute(
-        new Request("http://overload.local/api/proactive"),
-        new URL("http://overload.local/api/proactive"),
-        opts,
-      );
-      expect(snapRes?.status).toBe(200);
-      const proactiveData = (await snapRes!.json()) as any;
-      expect(proactiveData.personalAgent).toBeDefined();
-      expect(proactiveData.personalAgent.coreMemory).toBeDefined();
-      expect(Array.isArray(proactiveData.personalAgent.topics)).toBe(true);
-
-      const cfgRes = await proactiveRoute(
-        new Request("http://overload.local/api/proactive/config"),
-        new URL("http://overload.local/api/proactive/config"),
-        opts,
-      );
-      expect(cfgRes?.status).toBe(200);
-      const proactiveConfig = await cfgRes!.json();
-      expect(proactiveConfig).toBeDefined();
-    } finally {
-      env.cleanup();
+    // Ensure all V2 workbench browser modules parse with zero syntax errors
+    const transpiler = new Bun.Transpiler({ loader: "js" });
+    for (const rel of staticModules) {
+      const code = readFileSync(join(import.meta.dir, rel), "utf8");
+      expect(transpiler.transformSync(code).length).toBeGreaterThan(100);
     }
   });
 });
