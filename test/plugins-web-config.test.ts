@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PluginSidecarManager, pluginRoute } from "../src/plugins";
+import { validatePluginManifest } from "../src/plugins/registry";
 import { readPluginConfigFile, writePluginConfigFile } from "../src/plugins/runtime";
 import type { PluginManifest } from "../src/plugins/types";
 import { getPaletteCommands, resolveDeepLinkFocus } from "../src/web/static/v2/shell.js";
@@ -534,5 +535,28 @@ describe("plugins unified platform UI helpers", () => {
       },
     });
     expect(cmds.some((c: { id: string }) => c.id === "plugin:invest")).toBe(true);
+  });
+
+  test("validatePluginManifest allows up to 480_000ms for preCollect and declared tasks", () => {
+    const res = validatePluginManifest({
+      id: "quant-long",
+      name: "Quant Long",
+      version: "1.0.0",
+      cwd: "/tmp",
+      collector: {
+        source: "quant-long",
+        command: ["/bin/echo", "ok"],
+        preCollect: { command: ["/bin/echo", "pre"], timeoutMs: 360_000 },
+      },
+      tasks: [
+        { id: "postclose", command: ["/bin/echo", "run"], timeoutMs: 360_000 },
+        { id: "clamped", command: ["/bin/echo", "run"], timeoutMs: 900_000 },
+      ],
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.manifest.collector?.preCollect?.timeoutMs).toBe(360_000);
+    expect(res.manifest.tasks?.[0]?.timeoutMs).toBe(360_000);
+    expect(res.manifest.tasks?.[1]?.timeoutMs).toBe(480_000);
   });
 });

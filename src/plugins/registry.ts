@@ -75,7 +75,7 @@ function parseCommandSpec(raw: unknown, label: string): { ok: true; value: Plugi
     ok: true,
     value: {
       command,
-      timeoutMs: clampInt(raw.timeoutMs, 1_000, 180_000, 20_000),
+      timeoutMs: clampInt(raw.timeoutMs, 1_000, 480_000, 20_000),
       env: asStringMap(raw.env),
     },
   };
@@ -352,7 +352,7 @@ export function validatePluginManifest(
         schedule: typeof item.schedule === "string" && item.schedule.trim() ? item.schedule.trim() : "按需 / Pulse 驱动",
         command: parsedCmd,
         enabled: item.enabled === undefined ? true : Boolean(item.enabled),
-        timeoutMs: clampInt(item.timeoutMs, 1_000, 180_000, 60_000),
+        timeoutMs: clampInt(item.timeoutMs, 1_000, 480_000, 60_000),
         env: asStringMap(item.env),
         description: typeof item.description === "string" && item.description.trim() ? item.description.trim() : undefined,
       });
