@@ -346,6 +346,7 @@ export function createOverloadV2WebHandler(
         db: deps.db,
         auth: authOptions,
         stateDir: deps.spoolRoot,
+        configPath: deps.policyPath,
         ledgerPath: deps.ledgerPath,
         takeoverPool,
         onFocusCardPatch: deps.onFocusCardPatch,

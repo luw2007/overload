@@ -103,6 +103,7 @@ describe("overload ask CLI arg & duration parsing", () => {
       "5m",
       "--json",
       "--replace",
+      "--raw",
     ]);
     expect(parsed.prompt).toBe("发不发版？");
     expect(parsed.session).toBe("rel-1");
@@ -110,6 +111,7 @@ describe("overload ask CLI arg & duration parsing", () => {
     expect(parsed.timeoutMs).toBe(300_000);
     expect(parsed.json).toBe(true);
     expect(parsed.replace).toBe(true);
+    expect(parsed.raw).toBe(true);
   });
 });
 
@@ -126,6 +128,7 @@ describe("overload ask core & session re-entry", () => {
           context: "cluster=prod-a, used=91%",
           session: "redis-incident",
           from: "ops-script",
+          raw: true,
           timeoutMs: 60_000,
           pollIntervalMs: 10,
         },
@@ -278,6 +281,7 @@ describe("overload ask core & session re-entry", () => {
         {
           prompt: "第二步：确认回滚窗口（分钟）",
           session: "deploy-v2",
+          raw: true,
           timeoutMs: 60_000,
           pollIntervalMs: 10,
         },
@@ -418,12 +422,12 @@ describe("overload ask core & session re-entry", () => {
       // 6) Start Turn 2 with --no-wait, then --replace it with Turn 3
       now += 1_000;
       await runAskCore(
-        { prompt: "旧问题", session: "canary-1", noWait: true, timeoutMs: 60_000 },
+        { prompt: "旧问题", session: "canary-1", noWait: true, raw: true, timeoutMs: 60_000 },
         { db, channel, resolveTarget: () => DEFAULT_TARGET, isDaemonRunning: () => true, now: () => now },
       );
       now += 1_000;
       const replaced = await runAskCore(
-        { prompt: "新问题", session: "canary-1", replace: true, noWait: true, timeoutMs: 60_000 },
+        { prompt: "新问题", session: "canary-1", replace: true, noWait: true, raw: true, timeoutMs: 60_000 },
         { db, channel, resolveTarget: () => DEFAULT_TARGET, isDaemonRunning: () => true, now: () => now },
       );
       expect(replaced.status).toBe("waiting");
@@ -444,6 +448,7 @@ describe("overload ask core & session re-entry", () => {
         {
           prompt: "超时测试",
           session: "timeout-1",
+          raw: true,
           timeoutMs: 5_000,
           pollIntervalMs: 10,
         },
@@ -469,6 +474,7 @@ describe("overload ask core & session re-entry", () => {
         {
           prompt: "取消测试",
           session: "cancel-1",
+          raw: true,
           timeoutMs: 60_000,
           pollIntervalMs: 10,
         },
@@ -641,6 +647,7 @@ describe("overload ask core & session re-entry", () => {
           prompt: "确认回滚窗口（分钟）",
           session: "form-fallback-1",
           noWait: true,
+          raw: true,
           timeoutMs: 60_000,
         },
         {
@@ -691,7 +698,7 @@ describe("overload ask core & session re-entry", () => {
     try {
       // Turn 1 without --session
       const turn1 = await runAskCore(
-        { prompt: "单轮自由提问", timeoutMs: 60_000, pollIntervalMs: 10 },
+        { prompt: "单轮自由提问", raw: true, timeoutMs: 60_000, pollIntervalMs: 10 },
         {
           db,
           channel,
@@ -724,7 +731,7 @@ describe("overload ask core & session re-entry", () => {
       // Continue using returned session 23h later -> succeeds in same thread!
       now += 23 * 60 * 60_000;
       const turn2 = await runAskCore(
-        { prompt: "23小时后追问", session: turn1.session, noWait: true, timeoutMs: 60_000 },
+        { prompt: "23小时后追问", session: turn1.session, noWait: true, raw: true, timeoutMs: 60_000 },
         {
           db,
           channel,

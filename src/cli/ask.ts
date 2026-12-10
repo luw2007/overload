@@ -5,7 +5,7 @@ import { basename } from "node:path";
 import { FeishuChannel } from "../adapters/feishu";
 import { flushDeliveriesOp, projectCardsOp } from "../adapters/service-decisions";
 import { ensureAdapterSchema } from "../adapters/store";
-import type { ChannelAdapter, DecisionFormField } from "../adapters/types";
+import type { ChannelAdapter } from "../adapters/types";
 import {
   getAttention,
   supersedeAttentionById,
@@ -13,7 +13,6 @@ import {
 } from "../control/store";
 import type { AttentionItem } from "../control/types";
 import {
-  FREEFORM_OPTION,
   cancelTarget,
   consumeDecisionResult,
   getTarget,
@@ -23,6 +22,12 @@ import {
   registerTarget,
 } from "../decision-bot/mailbox";
 import { closeTarget } from "../decision-bot/mailbox-effects";
+import {
+  composeAskCardWithModel,
+  loadAskModelConfig,
+  resolveAskCardLayout,
+  type AskComposerRunner,
+} from "./ask-composer";
 import {
   CLI_ASK_PREFIX,
   DEFAULT_SESSION_TTL_MS,
@@ -64,11 +69,13 @@ export interface CliAskOptions {
   readonly sessionTtlMs?: number;
   readonly noWait?: boolean;
   readonly replace?: boolean;
+  readonly raw?: boolean;
   readonly json?: boolean;
   readonly noDaemonCheck?: boolean;
   readonly actor?: string;
   readonly cwd?: string;
   readonly stateDir?: string;
+  readonly configPath?: string;
   readonly controlPath?: string;
   readonly pollIntervalMs?: number;
 }
@@ -78,6 +85,7 @@ export interface CliAskDeps {
   readonly channel?: ChannelAdapter;
   readonly resolveTarget?: () => CliAskResolvedTarget;
   readonly isDaemonRunning?: (appId: string) => boolean;
+  readonly composeModel?: AskComposerRunner;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly signal?: AbortSignal;
@@ -371,7 +379,7 @@ export async function runAskCore(options: CliAskOptions, deps: CliAskDeps = {}):
         reattached = true;
       } else if (options.replace) {
         await closeOpenAskItem(db, channel, openItem, "cancelled", now);
-        activeItem = createNewAskTurn();
+        activeItem = await createNewAskTurn();
       } else {
         throw new Error(
           `Session "${sessionId}" already has an open ask (${openItem.item_id}). Run "overload ask --session ${sessionId}" to resume waiting, or pass --replace to cancel it and ask a new question.`,
@@ -403,39 +411,36 @@ export async function runAskCore(options: CliAskOptions, deps: CliAskDeps = {}):
         `Session "${sessionId}" has no open or answered ask. Provide -p "<prompt>" to ask a new question.`,
       );
     } else {
-      activeItem = createNewAskTurn();
+      activeItem = await createNewAskTurn();
     }
 
-    function createNewAskTurn(): AttentionItem {
+    async function createNewAskTurn(): Promise<AttentionItem> {
       const turn = maxTurn + 1;
       const itemId = buildAskItemId(sessionId, turn);
-      const shortTitle = deriveShortTitle(prompt!, options.title);
+      const composed =
+        choiceOptions.length === 0 && !options.raw
+          ? await composeAskCardWithModel({
+              prompt: prompt!,
+              context,
+              config: loadAskModelConfig({ stateDir: options.stateDir, configPath: options.configPath }),
+              runModel: deps.composeModel,
+            })
+          : null;
+      const layout = resolveAskCardLayout({
+        rawPrompt: prompt!,
+        explicitTitle: options.title,
+        explicitOptions: choiceOptions,
+        composed,
+      });
       const detail = buildCardDetail({
-        prompt: prompt!,
-        title: shortTitle,
+        prompt: layout.prompt,
+        title: layout.title,
         context,
         from,
         sessionId,
         turn,
       });
       const expiresAt = now + timeoutMs;
-      const hasChoices = choiceOptions.length > 0;
-      const useDropdownForm = hasChoices && (choiceOptions.length > 4 || choiceOptions.length === 1);
-      const requestMethod: "input" | "select" = !hasChoices ? "input" : "select";
-      const formFields: DecisionFormField[] | undefined = useDropdownForm
-        ? [
-            {
-              name: "answer",
-              label: "请选择",
-              kind: "select",
-              options: [...choiceOptions],
-              required: true,
-            },
-          ]
-        : undefined;
-      // Allow both exact choice button/dropdown values and freeform Feishu quote-replies.
-      const targetOptions = hasChoices ? [...choiceOptions, FREEFORM_OPTION] : [FREEFORM_OPTION];
-      const cardOptions = hasChoices ? [...choiceOptions] : [FREEFORM_OPTION];
 
       const convId = ensureAskConversation(
         db,
@@ -450,8 +455,8 @@ export async function runAskCore(options: CliAskOptions, deps: CliAskDeps = {}):
       const target = registerTarget(db, {
         consumerOwner: "extension",
         approvalId: itemId,
-        question: prompt!,
-        options: targetOptions,
+        question: layout.prompt,
+        options: layout.targetOptions,
         effect: "cli_ask_answer",
         scope: {
           gate: "cli_ask",
@@ -463,12 +468,12 @@ export async function runAskCore(options: CliAskOptions, deps: CliAskDeps = {}):
         evidence: {
           session_id: sessionId,
           turn,
-          prompt: prompt!,
+          prompt: layout.prompt,
           prompt_hash: promptHash,
           from,
           ...(context ? { context } : {}),
-          request_method: requestMethod,
-          ...(formFields ? { form_fields: formFields } : {}),
+          request_method: layout.requestMethod,
+          ...(layout.formFields ? { form_fields: layout.formFields } : {}),
           toolCallId: itemId,
         },
         expiresAt,
@@ -487,11 +492,11 @@ export async function runAskCore(options: CliAskOptions, deps: CliAskDeps = {}):
           state: "open",
           effect_state: "not_started",
           urgency: "now",
-          conclusion: shortTitle,
+          conclusion: layout.title,
           trigger: `CLI ask (${from}) · session ${sessionId} #${turn}`,
           impact: detail,
-          recommendation: choiceOptions[0] ?? null,
-          options: cardOptions,
+          recommendation: layout.recommendation,
+          options: layout.cardOptions,
           owner: targetInfo.owner,
           expires_at: expiresAt,
           source_link: null,
@@ -502,12 +507,12 @@ export async function runAskCore(options: CliAskOptions, deps: CliAskDeps = {}):
           evidence: {
             session_id: sessionId,
             turn,
-            prompt: prompt!,
+            prompt: layout.prompt,
             prompt_hash: promptHash,
             from,
             ...(context ? { context } : {}),
-            request_method: requestMethod,
-            ...(formFields ? { form_fields: formFields } : {}),
+            request_method: layout.requestMethod,
+            ...(layout.formFields ? { form_fields: layout.formFields } : {}),
             session_expires_at: sessionExpiresAt,
             target_version: target.targetVersion,
             gate_epoch: target.gateEpoch,
@@ -684,7 +689,7 @@ export function askUsage(): string {
   return [
     "usage: overload ask [-p <prompt>] [--session <id>] [--options <a,b,c>] [--context <text>]",
     "                    [--title <text>] [--from <label>] [--timeout <dur>] [--session-ttl <dur>]",
-    "                    [--no-wait] [--replace] [--json] [--no-daemon-check]",
+    "                    [--no-wait] [--replace] [--raw] [--json] [--no-daemon-check]",
     "",
     "Defaults: --timeout 10m, --session-ttl 24h (auto-generated session returned on completion).",
     "",
@@ -707,6 +712,7 @@ export function parseAskCliArgs(argv: readonly string[]): CliAskOptions & { help
   let sessionTtlMs: number | undefined;
   let noWait = false;
   let replace = false;
+  let raw = false;
   let json = false;
   let noDaemonCheck = false;
   let actor: string | undefined;
@@ -749,6 +755,8 @@ export function parseAskCliArgs(argv: readonly string[]): CliAskOptions & { help
       noWait = true;
     } else if (arg === "--replace") {
       replace = true;
+    } else if (arg === "--raw") {
+      raw = true;
     } else if (arg === "--json") {
       json = true;
     } else if (arg === "--no-daemon-check") {
@@ -776,6 +784,7 @@ export function parseAskCliArgs(argv: readonly string[]): CliAskOptions & { help
     ...(actor ? { actor } : {}),
     noWait,
     replace,
+    raw,
     json,
     noDaemonCheck,
   };

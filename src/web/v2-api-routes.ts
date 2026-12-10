@@ -4,6 +4,7 @@ import {
   type RecallExternalMessageResult,
   type RecallMessageTransport,
 } from "../adapters/message-recaller";
+import { loadAskModelConfig, saveAskModelConfig } from "../cli/ask-composer";
 import type { ConsumerOwner } from "../decision-bot/schema";
 import { DEFAULT_ATTENTION_BREAKER_CONFIG, evaluateQuietHours } from "../proactive/attention-breaker";
 import { tableExists } from "../shared/sqlite-helpers";
@@ -76,6 +77,7 @@ export interface V2ApiRouteContext {
   readonly db: Database;
   readonly auth: OperatorAuthOptions;
   readonly stateDir?: string;
+  readonly configPath?: string;
   readonly ledgerPath?: string;
   readonly takeoverPool?: TakeoverProxyPool;
   readonly onFocusCardPatch?: OnFocusCardPatch;
@@ -317,7 +319,35 @@ function handleGovernanceState(req: Request, ctx: V2ApiRouteContext): Response {
   const takeoverSessions = ctx.takeoverPool?.listPublicSessions() ?? [];
   const metrics = collectV2HealthMetrics(ctx.db, ctx.nowIso?.());
   const executionFabric = createWorkRepo(toWorkRouteDeps(ctx)).getExecutionFabric();
-  return jsonRes({ ok: true, receipts, breaker, takeoverSessions, metrics, executionFabric }, 200);
+  const askConfig = loadAskModelConfig({ stateDir: ctx.stateDir, configPath: ctx.configPath });
+  return jsonRes({ ok: true, receipts, breaker, takeoverSessions, metrics, executionFabric, askConfig }, 200);
+}
+
+async function handleSaveAskConfig(req: Request, ctx: V2ApiRouteContext): Promise<Response> {
+  const auth = requireOperatorMutationAuth(req, ctx.auth);
+  if (!auth.ok) return auth.response;
+  const body = await readJsonObject(req);
+  if (!body) return jsonRes({ ok: false, error: "invalid_json_body" }, 400);
+  const update: { enabled?: boolean; model?: string; timeoutMs?: number } = {};
+  if (body.enabled !== undefined) {
+    if (typeof body.enabled !== "boolean") return jsonRes({ ok: false, error: "invalid_enabled" }, 400);
+    update.enabled = body.enabled;
+  }
+  if (body.model !== undefined) {
+    if (typeof body.model !== "string") return jsonRes({ ok: false, error: "invalid_model" }, 400);
+    update.model = body.model;
+  }
+  if (body.timeoutMs !== undefined) {
+    const num = Number(body.timeoutMs);
+    if (!Number.isInteger(num)) return jsonRes({ ok: false, error: "invalid_timeout_ms" }, 400);
+    update.timeoutMs = num;
+  }
+  try {
+    const askConfig = saveAskModelConfig(update, { stateDir: ctx.stateDir, configPath: ctx.configPath });
+    return jsonRes({ ok: true, askConfig }, 200);
+  } catch (err) {
+    return jsonRes({ ok: false, error: err instanceof Error ? err.message : "save_failed" }, 400);
+  }
 }
 
 function handleHealthMetrics(req: Request, ctx: V2ApiRouteContext): Response {
@@ -397,6 +427,9 @@ export async function handleV2ApiRoute(req: Request, ctx: V2ApiRouteContext): Pr
   }
   if (pathname === "/api/v2/governance") {
     return req.method === "GET" ? handleGovernanceState(req, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+  }
+  if (pathname === "/api/v2/governance/ask-config") {
+    return req.method === "POST" ? handleSaveAskConfig(req, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
   }
   if (pathname === "/api/v2/metrics") {
     return req.method === "GET" ? handleHealthMetrics(req, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);

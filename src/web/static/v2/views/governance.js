@@ -365,12 +365,59 @@ function renderHealthMetricsSectionVNode(metrics) {
   );
 }
 
-function renderExecutionFabricSectionVNode(fabric) {
-  if (!fabric || typeof fabric !== "object") return null;
-  const harnesses = Array.isArray(fabric.harnesses) ? fabric.harnesses : [];
-  const routing = fabric.modelRouting && typeof fabric.modelRouting === "object" ? fabric.modelRouting : null;
-  const workspaces = Array.isArray(fabric.workspaces) ? fabric.workspaces : [];
-  const liveSessions = Array.isArray(fabric.liveSessions) ? fabric.liveSessions : [];
+function renderAskModelConfigVNode(askConfig) {
+  if (!askConfig || typeof askConfig !== "object") return null;
+  const enabled = askConfig.enabled !== false;
+  const model = typeof askConfig.model === "string" ? askConfig.model : "";
+  const timeoutMs = Number.isInteger(askConfig.timeoutMs) ? askConfig.timeoutMs : 12000;
+  return h(
+    "form",
+    { class: "v2-fabric-row", "data-form": "ask-config", style: "margin-top:10px;padding-top:10px;border-top:1px solid var(--border-subtle,rgba(128,128,128,.2));display:flex;flex-direction:column;gap:8px" },
+    h(
+      "div",
+      { class: "v2-fabric-row__head" },
+      h("strong", null, "CLI Ask 轻量模型（pi）"),
+      h("span", { class: `v2-badge v2-badge--${enabled ? "ok" : "muted"}` }, enabled ? "已启用" : "已停用"),
+    ),
+    h(
+      "label",
+      { style: "display:flex;align-items:center;gap:6px;font-size:12px" },
+      h("input", { type: "checkbox", name: "enabled", checked: enabled }),
+      "自然语言自动组装飞书卡片（按钮 / 下拉 / 表单）",
+    ),
+    h(
+      "div",
+      { style: "display:flex;gap:6px;flex-wrap:wrap;align-items:center" },
+      h("input", {
+        type: "text",
+        name: "model",
+        value: model,
+        placeholder: "如 magpie/group/deepseek-v4.1-flash（留空用 pi 默认模型）",
+        style: "flex:1;min-width:180px;padding:4px 8px;font-size:12px",
+      }),
+      h("input", {
+        type: "number",
+        name: "timeoutMs",
+        min: "2000",
+        max: "60000",
+        step: "1000",
+        value: String(timeoutMs),
+        title: "模型超时（毫秒）",
+        style: "width:84px;padding:4px 6px;font-size:12px",
+      }),
+      h("button", { type: "submit" }, "保存"),
+    ),
+    h("div", { class: "v2-fabric-row__sub" }, "持久化到 ~/.overload/config.json（ask.model），环境变量 OVERLOAD_ASK_MODEL 优先级更高"),
+  );
+}
+
+function renderExecutionFabricSectionVNode(fabric, askConfig = null) {
+  if ((!fabric || typeof fabric !== "object") && !askConfig) return null;
+  const f = fabric && typeof fabric === "object" ? fabric : {};
+  const harnesses = Array.isArray(f.harnesses) ? f.harnesses : [];
+  const routing = f.modelRouting && typeof f.modelRouting === "object" ? f.modelRouting : null;
+  const workspaces = Array.isArray(f.workspaces) ? f.workspaces : [];
+  const liveSessions = Array.isArray(f.liveSessions) ? f.liveSessions : [];
 
   return h(
     "section",
@@ -441,6 +488,7 @@ function renderExecutionFabricSectionVNode(fabric) {
               ),
             ]
           : h("p", { class: "v2-empty" }, "暂无路由账本数据"),
+        renderAskModelConfigVNode(askConfig),
       ),
       h(
         "div",
@@ -494,10 +542,26 @@ export function GovernanceViewVNode(state = {}) {
         h("button", { type: "button", class: "v2-btn-inline", "data-tab": "plugins" }, "打开 Plugins 平台 →")),
     ),
     show("health") ? h("div", { class: "v2-health-layout" }, renderHealthMetricsSectionVNode(state.metrics), renderBreakerSectionVNode(state.breaker)) : null,
-    show("fabric") ? renderExecutionFabricSectionVNode(state.executionFabric) : null,
+    show("fabric") ? renderExecutionFabricSectionVNode(state.executionFabric, state.askConfig ?? null) : null,
     show("sessions") ? renderReceiptsSectionVNode(state.receipts) : null,
     show("sessions") ? renderTakeoverSectionVNode(state.takeoverSessions, state.expandedTakeoverId ?? null) : null,
   );
+}
+
+/** Handles submit on the CLI Ask lightweight model config form in Governance view. */
+export function handleAskConfigSubmit(form, { api, showToast, refreshPane, errorText }) {
+  if (form?.dataset?.form !== "ask-config") return false;
+  const enabled = Boolean(form.elements?.enabled?.checked);
+  const model = String(form.elements?.model?.value ?? "").trim();
+  const timeoutMs = Number(form.elements?.timeoutMs?.value || 12000);
+  api
+    .saveAskConfig({ enabled, model, ...(Number.isInteger(timeoutMs) ? { timeoutMs } : {}) })
+    .then(() => {
+      showToast("已保存 CLI Ask 模型配置", { tone: "ok" });
+      return refreshPane("governance");
+    })
+    .catch((err) => showToast(`保存配置失败：${errorText(err, "请求异常")}`));
+  return true;
 }
 
 /** Renders the Governance view: outbound recall table, 5-stage attention breaker, and local noVNC takeover handles. */

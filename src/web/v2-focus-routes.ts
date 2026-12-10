@@ -569,11 +569,12 @@ export function handleFocusList(req: Request, deps: FocusRouteDeps): Response {
         typeof evidenceObj?.preview === "string" ? `拟外发预览：${evidenceObj.preview}` : "",
         row.effect_detail ? String(row.effect_detail) : "",
       ].filter(Boolean);
-      const whyOwner = deriveWhyOwner(row, evidenceObj);
+      const isCliAsk = itemId.startsWith("cli-ask:");
+      const whyOwner = isCliAsk ? "direction" : deriveWhyOwner(row, evidenceObj);
       const stillBlockedForJump = evidenceObj?.still_blocked_after_decision === true || row.effect_detail === "still_blocked_after_decision";
-      const isHighRiskGate = !stillBlockedForJump && (Boolean(row.approval_id) || requiresTwoStepArmForClass(whyOwner));
-      const category = isHighRiskGate ? "gate" : rawUrgency === "now" || rawUrgency === "urgent" || stillBlockedForJump ? "now" : "gate";
-      const riskLevel = requiresTwoStepArmForClass(whyOwner) || Boolean(row.approval_id) ? "high" : "medium";
+      const isHighRiskGate = !isCliAsk && !stillBlockedForJump && (Boolean(row.approval_id) || requiresTwoStepArmForClass(whyOwner));
+      const category = isHighRiskGate ? "gate" : rawUrgency === "now" || rawUrgency === "urgent" || stillBlockedForJump || isCliAsk ? "now" : "gate";
+      const riskLevel = isCliAsk ? "low" : (requiresTwoStepArmForClass(whyOwner) || Boolean(row.approval_id) ? "high" : "medium");
       const externalMessageId =
         typeof evidenceObj?.external_message_id === "string" ? evidenceObj.external_message_id : undefined;
       const livenessCheckedAt =
@@ -607,6 +608,7 @@ export function handleFocusList(req: Request, deps: FocusRouteDeps): Response {
         targetDigest,
         revision: Number(row.revision ?? 1),
         ...(clarifications.length > 0 ? { clarifications } : {}),
+        ...(isCliAsk && typeof evidenceObj?.session_id === "string" ? { sessionId: evidenceObj.session_id } : {}),
         ...(unknownAttemptId ? { unknownAttemptId } : {}),
         ...(expiresAtIso ? { expiresAt: expiresAtIso } : {}),
         ...(isDeferred ? { deferUntil } : {}),

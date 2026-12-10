@@ -91,6 +91,7 @@ export async function runDecisionModel(options: {
   systemPrompt: string;
   timeoutMs: number;
   maxOutputBytes: number;
+  thinking?: "off" | "minimal" | "low" | "medium" | "high";
 }): Promise<DecisionModelResult> {
   if (options.timeoutMs <= 0 || options.maxOutputBytes <= 0) {
     return { ok: false, reason: "invalid_limits" };
@@ -113,23 +114,26 @@ export async function runDecisionModel(options: {
 
   try {
     await writeFile(promptPath, options.prompt, { mode: 0o600 });
-    proc = Bun.spawn([
+    const piArgs = [
       "pi",
       "--no-tools",
       "--no-extensions",
+      "--no-mcp",
       "--no-context-files",
       "--no-skills",
       "--no-prompt-templates",
+      "--no-themes",
       "--no-session",
       "--print",
       "--mode",
       "json",
-      "--model",
-      options.model,
+      ...(options.thinking ? ["--thinking", options.thinking] : []),
+      ...(options.model.trim() ? ["--model", options.model.trim()] : []),
       "--system-prompt",
       options.systemPrompt,
       `@${promptPath}`,
-    ], {
+    ];
+    proc = Bun.spawn(piArgs, {
       cwd,
       env: childEnv(),
       stdout: "pipe",

@@ -8,7 +8,7 @@ import {
 import { isRealDomElement, render as vdomRender, renderToString } from "./vendor/preact-lite.js";
 import { FocusViewVNode } from "./views/focus.js";
 import { createFocusController } from "./focus-controller.js";
-import { GovernanceViewVNode } from "./views/governance.js";
+import { GovernanceViewVNode, handleAskConfigSubmit } from "./views/governance.js";
 import { MemoryViewVNode } from "./views/memory.js";
 import { PluginsViewVNode } from "./views/plugins.js";
 import { createPluginsController } from "./plugins-controller.js";
@@ -352,6 +352,7 @@ export function bootWorkbench({
             takeoverSessions: Array.isArray(res.takeoverSessions) ? res.takeoverSessions : [],
             metrics: res.metrics ?? null,
             executionFabric: res.executionFabric ?? null,
+            askConfig: res.askConfig ?? null,
           };
           updateShell();
           render();
@@ -527,6 +528,7 @@ export function bootWorkbench({
           }
         });
       }
+      if (handleAskConfigSubmit(form, { api, showToast, refreshPane, errorText })) return;
       if (await pluginsCtrl.handleSubmit(form, ev)) return;
     });
 
