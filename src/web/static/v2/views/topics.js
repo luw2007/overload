@@ -598,6 +598,9 @@ function renderEvidenceLinksVNode(links = []) {
 function renderWorkSummaryCardVNode(activeTopic, workDetail) {
   if (!activeTopic) return null;
   const contract = workDetail?.contract || null;
+  const objective = contract?.objective || contract?.goal || "";
+  const acceptance = Array.isArray(contract?.acceptance) ? contract.acceptance : [];
+  const nonGoals = Array.isArray(contract?.non_goals) ? contract.non_goals : [];
   const firstSession = workDetail?.sessions?.[0] || activeTopic.activeSession || null;
   const attentionItems = Array.isArray(workDetail?.attentionItems) ? workDetail.attentionItems : [];
   if (!contract && !firstSession && attentionItems.length === 0 && !activeTopic.contractRevision) {
@@ -613,7 +616,17 @@ function renderWorkSummaryCardVNode(activeTopic, workDetail) {
       activeTopic.contractRevision ? h("span", { class: "v2-badge" }, `r${activeTopic.contractRevision}`) : null,
       activeTopic.state ? h("span", { class: "v2-badge v2-badge--muted" }, activeTopic.state) : null,
     ),
-    contract?.goal ? h("p", { class: "v2-work-meta-card__goal" }, contract.goal) : null,
+    objective ? h("p", { class: "v2-work-meta-card__goal" }, objective) : null,
+    acceptance.length > 0
+      ? h(
+          "dl",
+          { class: "v2-evidence-meta" },
+          h("dt", null, "验收标准"),
+          h("dd", null, acceptance.map((a) => a?.description || a?.id).filter(Boolean).join("；")),
+          nonGoals.length > 0 ? [h("dt", { key: "ng-dt" }, "非目标"), h("dd", { key: "ng-dd" }, nonGoals.join("；"))] : null,
+          contract?.decision_owner ? [h("dt", { key: "do-dt" }, "责任人"), h("dd", { key: "do-dd" }, contract.decision_owner)] : null,
+        )
+      : null,
     firstSession
       ? h(
           "dl",
@@ -629,6 +642,29 @@ function renderWorkSummaryCardVNode(activeTopic, workDetail) {
           "div",
           { class: "v2-work-meta-card__attn" },
           h("span", { class: "v2-badge v2-badge--warning" }, `${attentionItems.length} 项待决卡在 Focus`),
+          h(
+            "ul",
+            { class: "v2-subview-list" },
+            attentionItems.map((item) =>
+              h(
+                "li",
+                { key: item.itemId, class: "v2-subview-card", "data-attention-item-id": item.itemId },
+                h("strong", null, item.conclusion || item.itemId),
+                item.trigger ? h("p", { class: "v2-topic-row__summary" }, item.trigger) : null,
+                item.impact ? h("p", { class: "v2-topic-row__summary" }, item.impact) : null,
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "v2-btn--subtle",
+                    "data-action": "jump-focus",
+                    "data-item-id": item.itemId,
+                  },
+                  "前往 Focus 处理 →",
+                ),
+              ),
+            ),
+          ),
         )
       : null,
   );

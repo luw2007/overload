@@ -185,13 +185,14 @@ export function handleTopicsList(req: Request, url: URL, deps: WorkRouteDeps): R
       }
     }
   }
-  const activeWorkId = (requestedId && works.some((w) => w.id === requestedId) ? requestedId : activeTopicId) ?? null;
+  const activeWorkId = (requestedId && works.some((w) => w.id === requestedId) ? requestedId : activeTopic?.id ?? works[0]?.id) ?? null;
+  const effectiveActiveTopicId = activeTopic?.id ?? activeWorkId;
   const workDetail = activeWorkId ? repo.getWorkDetail(activeWorkId) : null;
   return jsonRes(
     {
       ok: true,
       topics,
-      activeTopicId,
+      activeTopicId: effectiveActiveTopicId,
       timeline: timeline.length > 0 ? timeline : (workDetail?.timeline ?? []),
       evidence: null,
       works,

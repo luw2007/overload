@@ -597,6 +597,7 @@ export function bootWorkbench({
         render();
         syncUrl({ push: true });
       } else if (action === "jump-topic") setTab("topics", target.dataset.topicId);
+      else if (action === "jump-focus" && target.dataset.itemId) executePaletteCommand({ action: "palette-go-focus", targetId: target.dataset.itemId });
       else if (action === "jump-governance") setTab("governance");
       else if (action === "open-topic-memory") openMemory(`topics/${target.dataset.topicId}`);
       else if (action === "dismiss-toast") {

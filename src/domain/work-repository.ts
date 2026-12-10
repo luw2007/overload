@@ -242,7 +242,7 @@ export class UnifiedWorkRepository {
     if (!tableExists(this.db, "control_attention")) return map;
     const rows = this.db
       .query<Record<string, unknown>, []>(
-        "SELECT item_id, work_id, urgency, state, conclusion, trigger, revision FROM control_attention WHERE state = 'open' ORDER BY updated_at DESC LIMIT 100",
+        "SELECT item_id, work_id, urgency, state, conclusion, trigger, impact, recommendation, updated_at, revision FROM control_attention WHERE state = 'open' ORDER BY updated_at DESC LIMIT 100",
       )
       .all();
     for (const r of rows) {
@@ -255,6 +255,9 @@ export class UnifiedWorkRepository {
         state: String(r.state),
         conclusion: String(r.conclusion || r.item_id),
         trigger: String(r.trigger || ""),
+        ...(r.impact ? { impact: String(r.impact) } : {}),
+        ...(r.recommendation ? { recommendation: String(r.recommendation) } : {}),
+        ...(r.updated_at ? { updatedAt: isoTime(r.updated_at) } : {}),
         revision: Number(r.revision ?? 1),
       });
       map.set(wid, list);
@@ -484,7 +487,7 @@ export class UnifiedWorkRepository {
         workId: cw.work_id,
         kind: "work",
         title: cw.title || cw.work_id,
-        summary: cw.contract?.goal || `来源：${cw.source} · 状态：${cw.state}`,
+        summary: cw.contract?.objective || (cw.contract as { goal?: string } | null)?.goal || `来源：${cw.source} · 状态：${cw.state}`,
         state: cw.state,
         archived: locked,
         allowAgentWrites: !locked,
@@ -641,6 +644,48 @@ export class UnifiedWorkRepository {
           body: String(ev.message || ""),
           ...(ev.created_at ? { at: String(ev.created_at) } : {}),
           ...(ev.entity_id ? { entityId: String(ev.entity_id) } : {}),
+        });
+      }
+    }
+    if (entityIds.length > 0 && tableExists(this.db, "control_attention")) {
+      const attnRows = this.db
+        .query<Record<string, unknown>, SQLQueryBindings[]>(
+          `SELECT item_id, state, effect_state, urgency, conclusion, trigger, impact, evidence, updated_at, created_at
+           FROM control_attention
+           WHERE work_id IN (${entityIds.map(() => "?").join(",")})
+           ORDER BY updated_at DESC LIMIT 30`,
+        )
+        .all(...entityIds);
+      for (const ar of attnRows) {
+        let selectedOption = "";
+        let decisionActor = "";
+        if (typeof ar.evidence === "string" && ar.evidence.trim()) {
+          try {
+            const ev = JSON.parse(ar.evidence) as Record<string, unknown>;
+            if (typeof ev.selected_option === "string") selectedOption = ev.selected_option;
+            if (typeof ev.decision_actor === "string") decisionActor = ev.decision_actor;
+          } catch {}
+        }
+        const st = String(ar.state || "open");
+        const statusTag =
+          st === "open"
+            ? "[待决]"
+            : st === "resolved"
+              ? selectedOption
+                ? `[已决策: ${selectedOption}]`
+                : "[已处理]"
+              : `[${st}]`;
+        const parts = [
+          `${statusTag} ${String(ar.conclusion || ar.item_id)}`,
+          ar.trigger ? `触发：${String(ar.trigger)}` : "",
+          ar.impact ? `影响：${String(ar.impact)}` : "",
+        ].filter(Boolean);
+        timeline.push({
+          kind: "decision",
+          body: parts.join(" · "),
+          at: isoTime(ar.updated_at ?? ar.created_at),
+          ...(decisionActor ? { actor: decisionActor } : { actor: String(ar.urgency || "inbox").toUpperCase() }),
+          entityId: String(ar.item_id),
         });
       }
     }

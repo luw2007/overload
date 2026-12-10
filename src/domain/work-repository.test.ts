@@ -206,4 +206,96 @@ describe("domain/UnifiedWorkRepository & ExecutionFabricPorts", () => {
       db.close();
     }
   });
+
+  test("projects control_attention history and contract.objective for control-only works in /api/v2/topics", async () => {
+    const dir = makeTempDir();
+    const { db, ledgerPath } = setupDb(dir);
+    try {
+      const workId = "distill:governance:tester";
+      const now = Date.now();
+      const contract = JSON.stringify({
+        objective: "将重复拒绝模式提炼为待确认规则",
+        acceptance: [{ id: "human", kind: "human", description: "责任人确认采纳" }],
+        non_goals: ["静默启用屏蔽规则"],
+        scope: {},
+        budget: {},
+        stop_conditions: [],
+        decision_owner: "tester",
+      });
+      db.query(
+        `INSERT INTO control_works(work_id,title,source,source_id,state,revision,contract,created_at,updated_at)
+         VALUES(?,?,?,?,?,?,?,?,?)`,
+      ).run(workId, "受监督规则摩擦蒸馏建议", "proactive_distill", workId, "active", 1, contract, now, now);
+      db.query(
+        `INSERT INTO control_attention(item_id,work_id,revision,state,effect_state,urgency,conclusion,trigger,impact,recommendation,options,owner,contract_revision,decision_mode,evidence,created_at,updated_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ).run(
+        "distill:proposal:open1",
+        workId,
+        1,
+        "open",
+        "not_started",
+        "inbox",
+        "[规则蒸馏建议] 连续 2 次取消同类任务",
+        "模式键 analyze:demo 满足摩擦阈值 (n=2)",
+        "确认后写入降噪规则",
+        "approve_rule",
+        '["approve_rule","dismiss"]',
+        "tester",
+        1,
+        "human_only",
+        '{"kind":"distill_proposal"}',
+        now,
+        now,
+      );
+      db.query(
+        `INSERT INTO control_attention(item_id,work_id,revision,state,effect_state,urgency,conclusion,trigger,impact,recommendation,options,owner,contract_revision,decision_mode,evidence,created_at,updated_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ).run(
+        "distill:proposal:done1",
+        workId,
+        1,
+        "resolved",
+        "succeeded",
+        "inbox",
+        "[规则蒸馏建议] 已处理历史提案",
+        "模式键 discovery:old (n=10)",
+        "已写入规则",
+        "approve_rule",
+        '["approve_rule","dismiss"]',
+        "tester",
+        1,
+        "human_only",
+        '{"selected_option":"approve","decision_actor":"tester"}',
+        now - 1000,
+        now - 1000,
+      );
+
+      const auth = { operatorToken: "op-secret-test" };
+      const res = await handleV2ApiRoute(
+        new Request(`http://127.0.0.1:4173/api/v2/topics?topicId=${encodeURIComponent(workId)}`, {
+          method: "GET",
+          headers: { cookie: `${WEB_OPERATOR_COOKIE}=${auth.operatorToken}` },
+        }),
+        { db, auth, stateDir: dir, ledgerPath },
+      );
+      expect(res?.status).toBe(200);
+      const body = (await res!.json()) as {
+        activeTopicId: string;
+        activeWorkId: string;
+        timeline: Array<{ kind: string; body: string }>;
+        workDetail: { work: { summary: string }; attentionItems: Array<{ itemId: string; impact?: string }> };
+      };
+      expect(body.activeWorkId).toBe(workId);
+      expect(body.activeTopicId).toBe(workId);
+      expect(body.workDetail.work.summary).toContain("将重复拒绝模式提炼为待确认规则");
+      expect(body.timeline.length).toBe(2);
+      expect(body.timeline.some((e) => e.kind === "decision" && e.body.includes("[待决]"))).toBe(true);
+      expect(body.timeline.some((e) => e.kind === "decision" && e.body.includes("[已决策: approve]"))).toBe(true);
+      expect(body.workDetail.attentionItems[0]?.itemId).toBe("distill:proposal:open1");
+      expect(body.workDetail.attentionItems[0]?.impact).toBe("确认后写入降噪规则");
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -135,6 +135,9 @@ export interface WorkAttentionSummary {
   readonly state: string;
   readonly conclusion: string;
   readonly trigger: string;
+  readonly impact?: string;
+  readonly recommendation?: string | null;
+  readonly updatedAt?: string;
   readonly revision: number;
 }
 
