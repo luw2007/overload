@@ -446,6 +446,17 @@ export function MemoryViewVNode(state = {}) {
       h("h2", null, "Memory 记忆文档 · ", h("code", null, docKey)),
       docKey.startsWith("topics/") ? h("button", { type: "button", class: "v2-btn--ghost", "data-action": "jump-topic", "data-topic-id": docKey.slice(7) }, "查看专题 →") : null,
       h("span", { class: "v2-rev-badge", "data-current-revision": formatRev(revision) }, formatRev(revision)),
+      state.verifiedAt
+        ? h(
+            "span",
+            {
+              class: "v2-rev-badge v2-verified-badge",
+              "data-verified-at": String(state.verifiedAt),
+              title: `已人工验收 · ${state.verifiedBy || "owner"} · ${formatTimestamp(state.verifiedAt)}`,
+            },
+            `✓ 已人工验收${state.verifiedBy ? ` (${state.verifiedBy})` : ""}`,
+          )
+        : null,
       h(
         "div",
         {

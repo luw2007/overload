@@ -33,6 +33,10 @@ import {
   stripPrivateLinesForOutbound,
   stripPrivateLinesOrThrow,
 } from "./privacy-strip";
+import { WEB_OPERATOR_COOKIE } from "../web/auth-middleware";
+import { handleV2ApiRoute, type V2ApiRouteContext } from "../web/v2-api-routes";
+import { ProactiveScheduler } from "./scheduler";
+import { loadProactiveConfig } from "./types";
 import { ProactiveStore } from "./store";
 
 function withTempStateDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
@@ -363,5 +367,75 @@ describe("P2-4: unified outbound [private]/[inference] line-level privacy stripp
     };
     const blocked = sanitizeOutboundCardPayload(allPrivate);
     expect(blocked.ok).toBe(false);
+  });
+});
+
+describe("Review wiring: scheduler P1 retry-classifier & Web Focus backpressure surfacing", () => {
+  test("ProactiveScheduler fails fast on permanent/account_exhausted errors and retries transient errors", async () => {
+    await withTempStateDir(async (dir) => {
+      const store = new ProactiveStore(dir);
+      try {
+        const cfg = { ...loadProactiveConfig(dir), maxAttempts: 3 };
+        const permTask = store.createTask({ title: "Perm fail", description: "401 check" });
+        const transTask = store.createTask({ title: "Transient fail", description: "503 check" });
+
+        const scheduler = new ProactiveScheduler(store, cfg, async (task) => {
+          if (task.id === permTask.id) throw new Error("HTTP 401 unauthorized: invalid api key");
+          throw new Error("503 service unavailable ECONNRESET");
+        });
+
+        await scheduler.tick({ allowWhenStopped: true, waitForCompletion: true });
+
+        const afterPerm = store.getTask(permTask.id);
+        expect(afterPerm?.status).toBe("failed");
+        expect(afterPerm?.attempts).toBe(1);
+
+        const afterTrans = store.getTask(transTask.id);
+        expect(afterTrans?.status).toBe("retry_wait");
+        expect(afterTrans?.attempts).toBe(1);
+      } finally {
+        store.close();
+      }
+    });
+  });
+
+  test("GET /api/v2/focus surfaces pre-admission heldCount and staleSources backpressure", async () => {
+    await withTempStateDir(async (dir) => {
+      const store = new ProactiveStore(dir);
+      try {
+        ensureControlSchema(store.database);
+        store.setSetting(PRE_ADMISSION_HELD_SETTING_KEY, {
+          heldCount: 3,
+          heldReason: "triage_timeout_5000ms",
+          heldBySource: { messages: { count: 3, reason: "triage_timeout_5000ms" } },
+        });
+        store.recordSourceError("github", "ETIMEDOUT");
+
+        const token = "review-focus-token";
+        const ctx: V2ApiRouteContext = {
+          db: store.database,
+          auth: { operatorToken: token, actor: "owner", cookieName: WEB_OPERATOR_COOKIE, strictOriginForCookie: false },
+        };
+        const res = await handleV2ApiRoute(
+          new Request("http://127.0.0.1:4173/api/v2/focus", {
+            headers: { authorization: `Bearer ${token}` },
+          }),
+          ctx,
+        );
+        expect(res?.status).toBe(200);
+        const body = (await res!.json()) as {
+          ok: boolean;
+          backpressure?: { heldCount: number; heldReason?: string; staleSources: string[] };
+        };
+        expect(body.ok).toBe(true);
+        expect(body.backpressure).toEqual({
+          heldCount: 3,
+          heldReason: "triage_timeout_5000ms",
+          staleSources: ["github"],
+        });
+      } finally {
+        store.close();
+      }
+    });
   });
 });

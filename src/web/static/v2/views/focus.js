@@ -722,6 +722,22 @@ export function FocusViewVNode(state) {
     safeState.errorMessage
       ? h("div", { class: "v2-alert v2-alert--danger", role: "alert", "data-focus-error": "true" }, safeState.errorMessage)
       : null,
+    safeState.backpressure && (safeState.backpressure.heldCount > 0 || (safeState.backpressure.staleSources?.length ?? 0) > 0)
+      ? h(
+          "div",
+          { class: "v2-alert v2-alert--warn", role: "status", "data-focus-backpressure": "true" },
+          [
+            safeState.backpressure.heldCount > 0
+              ? `准入暂留 ${safeState.backpressure.heldCount} 条（${safeState.backpressure.heldReason || "triage_held"}，未丢弃且未写隐藏行）`
+              : "",
+            safeState.backpressure.staleSources?.length > 0
+              ? `源不可达（已保留原状态）：${safeState.backpressure.staleSources.join(", ")}`
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        )
+      : null,
     h("div", { class: "v2-focus-layout" },
       h("div", { class: "v2-focus-sections" }, listContent),
       h("div", { class: "v2-inspector" }, renderDetailDrawerVNode(safeState, SECTION_META) || renderInspectorPreviewVNode(activeItem, SECTION_META)),

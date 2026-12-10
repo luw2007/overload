@@ -56,6 +56,7 @@ export function createFocusController({
     state = Object.freeze({
       ...next,
       armedAction,
+      backpressure: res.backpressure || null,
       activeIndex: idx < 0 ? next.activeIndex : idx,
       openedItemId: opened || (idx >= 0 ? targetId : null),
     });

@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { RecallMessageTransport } from "../adapters/message-recaller";
+import { recoverStaleApplyingAttempts } from "../control/dispatch-attempts";
 import { openStore } from "../control/store";
 import { publishControlEvents } from "../control/outbox";
 import { ingestContextSpool } from "../control/context-ingest";
@@ -478,6 +479,7 @@ export function startWebServer(options: StartWebServerOptions = {}) {
       const orchestrator = openStore(orchestratorPath);
       const spool = new SpoolWriter(orchestrator, spoolRoot);
       try {
+        recoverStaleApplyingAttempts(control, Date.now() - 60_000);
         reconcileEffectEvents(control, ledgerPath);
         reconcileExtensionGateClosures(control);
         publishControlEvents(control, ledgerPath, (detail) => spool.emit(`control:${String(detail.event_id)}`, "control_event", detail));
@@ -514,6 +516,8 @@ export function startWebServer(options: StartWebServerOptions = {}) {
       ingestTimer.unref?.();
     }
   }
+
+  try { recoverStaleApplyingAttempts(db, Date.now() - 60_000); } catch {}
 
   const pluginSidecars = options.pluginSidecars ?? new PluginSidecarManager();
   const takeoverPool = options.takeoverPool ?? new TakeoverProxyPool();

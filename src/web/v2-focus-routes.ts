@@ -647,7 +647,37 @@ export function handleFocusList(req: Request, deps: FocusRouteDeps): Response {
       });
     }
   }
-  return jsonRes({ ok: true, items, doneItems }, 200);
+  let backpressure: { heldCount: number; heldReason?: string; staleSources: string[] } | undefined;
+  if (tableExists(deps.db, "proactive_settings") || tableExists(deps.db, "proactive_source_health")) {
+    let heldCount = 0;
+    let heldReason: string | undefined;
+    const staleSources: string[] = [];
+    if (tableExists(deps.db, "proactive_settings")) {
+      try {
+        const settingRow = deps.db
+          .query<{ value: string }, []>("SELECT value FROM proactive_settings WHERE key='pre_admission:held_summary'")
+          .get();
+        const parsed = safeJsonParse(settingRow?.value);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const rec = parsed as Record<string, unknown>;
+          heldCount = Number(rec.heldCount ?? 0) || 0;
+          if (typeof rec.heldReason === "string" && rec.heldReason.trim()) heldReason = rec.heldReason.trim();
+        }
+      } catch {}
+    }
+    if (tableExists(deps.db, "proactive_source_health")) {
+      try {
+        const errRows = deps.db
+          .query<{ source: string }, []>("SELECT source FROM proactive_source_health WHERE status='error' ORDER BY source")
+          .all();
+        for (const r of errRows) staleSources.push(String(r.source));
+      } catch {}
+    }
+    if (heldCount > 0 || staleSources.length > 0) {
+      backpressure = { heldCount, ...(heldReason ? { heldReason } : {}), staleSources };
+    }
+  }
+  return jsonRes({ ok: true, items, doneItems, ...(backpressure ? { backpressure } : {}) }, 200);
 }
 
 const CLARIFY_WINDOW_MS = 24 * 60 * 60 * 1000;

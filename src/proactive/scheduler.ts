@@ -1,3 +1,4 @@
+import { evaluateRetryBudget } from "../control/retry-classifier";
 import { ModelWaitError, rememberTaskRoute, routeAdmission, routingStatus } from "./model-routing";
 import { cancelTaskOutboxApprovals, projectOutboxApproval } from "./outbox-bridge";
 import { POLICY_BLOCKED_PREFIX, policyBlockedMessage } from "./runtime-state";
@@ -245,24 +246,44 @@ export class ProactiveScheduler {
       if (current.parentId) this.store.refreshParent(current.parentId);
       return;
     }
-    const previousFailure = this.store
+    const priorRuns = this.store
       .listRuns(task.id)
-      .find(prev => prev.id !== runId && ["failed_retryable", "failed"].includes(prev.status));
-    const transient = /timeout|timed out|temporar|ECONNRESET|ETIMEDOUT|EAI_AGAIN|429|rate.?limit|502|503|504/i.test(message);
-    const repeatedFailure = !transient && previousFailure?.error === message;
-    const retryable = current.attempts < this.config.maxAttempts && !repeatedFailure;
-    if (repeatedFailure) {
-      this.store.addEvent("retry_stopped", "相同错误重复出现，停止自动重试，等待人工检查。", task.id, {
-        error: message,
-        attempts: current.attempts,
-      });
+      .filter(prev => prev.id !== runId && ["failed_retryable", "failed"].includes(prev.status));
+    let consecutiveSameError = 0;
+    for (const prev of priorRuns) {
+      if (prev.error === message) consecutiveSameError += 1;
+      else break;
     }
-    const delay = Math.min(3600, 30 * 2 ** Math.max(0, current.attempts - 1));
+    const maxRetries = Math.max(0, this.config.maxAttempts - 1);
+    const decision = evaluateRetryBudget({
+      errText: message,
+      attempts: Math.max(0, current.attempts - 1),
+      consecutiveNoOpRounds: consecutiveSameError > 0 ? consecutiveSameError + 1 : 0,
+      policy: {
+        maxTransientRetries: Math.min(4, maxRetries),
+        maxRateLimitRetries: Math.min(2, maxRetries),
+        maxUnknownRetries: Math.min(1, maxRetries),
+        baseDelayMs: 30_000,
+        maxDelayMs: 3_600_000,
+      },
+    });
+    const retryable = decision.shouldRetry && current.attempts < this.config.maxAttempts;
+    if (!retryable && (decision.reason === "no_op_circuit_breaker" || decision.category === "permanent" || decision.category === "account_exhausted")) {
+      this.store.addEvent(
+        "retry_stopped",
+        decision.reason === "no_op_circuit_breaker"
+          ? "相同错误连续触发熔断，停止自动重试，等待人工检查。"
+          : `错误分类为 ${decision.category}（${decision.reason}），停止自动重试，等待人工检查。`,
+        task.id,
+        { error: message, attempts: current.attempts, category: decision.category, reason: decision.reason },
+      );
+    }
+    const delayMs = decision.delayMs > 0 ? decision.delayMs : Math.min(3_600_000, 30_000 * 2 ** Math.max(0, current.attempts - 1));
     this.store.finishRun(runId, { status: retryable ? "failed_retryable" : "failed", error: message });
     this.store.updateTask(
       task.id,
       retryable
-        ? { status: "retry_wait", nextRunAt: new Date(Date.now() + delay * 1000).toISOString(), error: message }
+        ? { status: "retry_wait", nextRunAt: new Date(Date.now() + delayMs).toISOString(), error: message }
         : { status: "failed", error: message },
     );
     if (current.parentId) this.store.refreshParent(current.parentId);
