@@ -237,7 +237,7 @@ function findPendingFiles(spoolDir: string): string[] {
       pending.push({ path: full, mtime: st.mtimeMs });
     } catch { /* 文件已被移动，跳过 */ }
   }
-  pending.sort((a, b) => a.mtime - b.mtime);
+  pending.sort((a, b) => a.mtime - b.mtime || a.path.localeCompare(b.path));
   return pending.map((p) => p.path);
 }
 
