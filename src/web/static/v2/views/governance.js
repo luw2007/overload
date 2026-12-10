@@ -365,7 +365,114 @@ function renderHealthMetricsSectionVNode(metrics) {
   );
 }
 
-/** Builds the Governance VNode tree: health metrics, outbound recall, 5-stage breaker, and inline noVNC takeover. */
+function renderExecutionFabricSectionVNode(fabric) {
+  if (!fabric || typeof fabric !== "object") return null;
+  const harnesses = Array.isArray(fabric.harnesses) ? fabric.harnesses : [];
+  const routing = fabric.modelRouting && typeof fabric.modelRouting === "object" ? fabric.modelRouting : null;
+  const workspaces = Array.isArray(fabric.workspaces) ? fabric.workspaces : [];
+  const liveSessions = Array.isArray(fabric.liveSessions) ? fabric.liveSessions : [];
+
+  return h(
+    "section",
+    { class: "v2-gov-section", "data-section": "execution-fabric" },
+    h(
+      "header",
+      { class: "v2-gov-section__head" },
+      h("h3", null, "执行底座三正交支柱（Agent Harness · Model 路由 · 本地工地）"),
+      h("span", { class: "v2-badge" }, `${harnesses.filter((x) => x.installed).length}/${harnesses.length} Harness 已装`),
+      h("span", { class: "v2-badge v2-badge--muted" }, `${workspaces.length} 本地工作区`),
+      h("span", { class: "v2-badge v2-badge--muted" }, `${liveSessions.length} 会话`),
+    ),
+    h(
+      "div",
+      { class: "v2-fabric-grid" },
+      h(
+        "div",
+        { class: "v2-fabric-card" },
+        h("h4", null, "Code Agent / Harness"),
+        h(
+          "ul",
+          { class: "v2-fabric-list" },
+          harnesses.map((item) =>
+            h(
+              "li",
+              { key: item.harnessId, class: "v2-fabric-row", "data-harness-id": item.harnessId },
+              h(
+                "div",
+                { class: "v2-fabric-row__head" },
+                h("strong", null, item.harnessId),
+                h("span", { class: `v2-badge v2-badge--${item.installed ? "ok" : "muted"}` }, item.installed ? "已就绪" : "未安装"),
+                item.activeBrokers > 0 ? h("span", { class: "v2-badge" }, `${item.activeBrokers} broker`) : null,
+              ),
+              h("div", { class: "v2-fabric-row__sub" }, item.defaultToolsPolicy || item.adapterKind),
+            ),
+          ),
+        ),
+      ),
+      h(
+        "div",
+        { class: "v2-fabric-card" },
+        h("h4", null, "Model 路由与配额账本"),
+        routing
+          ? [
+              h(
+                "div",
+                { key: "meta", class: "v2-fabric-kpis" },
+                h("span", { class: "v2-badge" }, `今日预约 ${routing.dailyReservations ?? 0}`),
+                h("span", { class: "v2-badge v2-badge--muted" }, `高配额 ${routing.dailyHighReservations ?? 0}`),
+                h(
+                  "span",
+                  { class: `v2-badge v2-badge--${routing.highLock?.active ? "warning" : "ok"}` },
+                  routing.highLock?.active ? `高锁占用中 (${routing.highLock.runId || "active"})` : "High-Lock 空闲",
+                ),
+              ),
+              h(
+                "ul",
+                { key: "tiers", class: "v2-fabric-list" },
+                (routing.profiles || []).map((p) =>
+                  h(
+                    "li",
+                    { key: p.tier, class: "v2-fabric-row" },
+                    h("strong", null, p.tier),
+                    h("span", { class: "v2-mono" }, `${p.provider}/${p.modelId}`),
+                    p.requiresHighLock ? h("span", { class: "v2-badge v2-badge--muted" }, "high-lock") : null,
+                  ),
+                ),
+              ),
+            ]
+          : h("p", { class: "v2-empty" }, "暂无路由账本数据"),
+      ),
+      h(
+        "div",
+        { class: "v2-fabric-card" },
+        h("h4", null, "本地运行与 Worktree 工地"),
+        workspaces.length > 0
+          ? h(
+              "ul",
+              { class: "v2-fabric-list" },
+              workspaces.slice(0, 8).map((ws) =>
+                h(
+                  "li",
+                  { key: ws.workspaceId, class: "v2-fabric-row", "data-workspace-id": ws.workspaceId },
+                  h(
+                    "div",
+                    { class: "v2-fabric-row__head" },
+                    h("span", { class: `v2-badge v2-badge--${ws.liveness === "alive" ? "ok" : ws.liveness === "blocked" ? "warning" : "muted"}` }, ws.liveness),
+                    ws.harnessId ? h("span", { class: "v2-badge v2-badge--muted" }, ws.harnessId) : null,
+                    ws.terminalApp ? h("span", { class: "v2-mono" }, ws.terminalApp) : null,
+                    ws.pid ? h("span", { class: "v2-mono" }, `pid:${ws.pid}`) : null,
+                  ),
+                  h("div", { class: "v2-fabric-row__sub v2-mono" }, ws.worktreePath),
+                ),
+              ),
+            )
+          : h("p", { class: "v2-empty" }, "当前无活跃本地 Worktree"),
+      ),
+    ),
+  );
+}
+
+/** Builds the Governance VNode tree: health metrics, outbound recall, 5-stage breaker, execution fabric, and inline noVNC takeover. */
 export function GovernanceViewVNode(state = {}) {
   const filter = state.filter || "all";
   const show = (group) => filter === "all" || filter === group;
@@ -380,12 +487,14 @@ export function GovernanceViewVNode(state = {}) {
         Object.entries({
           all: "全部",
           health: "健康与熔断",
+          fabric: "执行底座",
           sessions: "回执与接管",
         }).map(([id, label]) =>
           h("button", { key: id, type: "button", "data-action": "filter-governance", "data-filter": id, "aria-pressed": String(filter === id) }, label)),
         h("button", { type: "button", class: "v2-btn-inline", "data-tab": "plugins" }, "打开 Plugins 平台 →")),
     ),
     show("health") ? h("div", { class: "v2-health-layout" }, renderHealthMetricsSectionVNode(state.metrics), renderBreakerSectionVNode(state.breaker)) : null,
+    show("fabric") ? renderExecutionFabricSectionVNode(state.executionFabric) : null,
     show("sessions") ? renderReceiptsSectionVNode(state.receipts) : null,
     show("sessions") ? renderTakeoverSectionVNode(state.takeoverSessions, state.expandedTakeoverId ?? null) : null,
   );

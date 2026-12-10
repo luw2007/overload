@@ -15,7 +15,7 @@ export const CHIP_LABEL_MAX_CHARS = 16;
 
 export const WORKBENCH_TAB_META = Object.freeze({
   focus: Object.freeze({ id: "focus", label: "Focus", subtitle: "键盘批处理" }),
-  topics: Object.freeze({ id: "topics", label: "Topics", subtitle: "三栏专题现场" }),
+  topics: Object.freeze({ id: "topics", label: "Topics", subtitle: "工作现场 · 专题·任务·会话" }),
   memory: Object.freeze({ id: "memory", label: "Memory", subtitle: "版本对比与回滚" }),
   governance: Object.freeze({ id: "governance", label: "Governance", subtitle: "撤回·熔断·接管" }),
   plugins: Object.freeze({ id: "plugins", label: "Plugins", subtitle: "页面·进程·任务·配置" }),
@@ -37,6 +37,11 @@ const FOCUS_ALIASES = Object.freeze({
   upcoming: "focus",
   topics: "topics",
   topic: "topics",
+  work: "topics",
+  works: "topics",
+  tasks: "topics",
+  conversations: "topics",
+  sessions: "topics",
   evidence: "topics",
   memory: "memory",
   revisions: "memory",

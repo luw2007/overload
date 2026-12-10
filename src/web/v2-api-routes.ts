@@ -1,6 +1,4 @@
-import type { Database, SQLQueryBindings } from "bun:sqlite";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import type { Database } from "bun:sqlite";
 import {
   recallExternalMessage,
   type RecallExternalMessageResult,
@@ -9,24 +7,7 @@ import {
 import { actOnAttention, getAttention } from "../control/store";
 import { writeHumanAnswer } from "../decision-bot/mailbox";
 import type { ConsumerOwner } from "../decision-bot/schema";
-import {
-  listMemoryRevisions,
-  patchMemoryDoc,
-  PersonalMemoryStore,
-  rollbackMemoryDoc,
-  TopicWriteLockedError,
-  type MemoryActor,
-  type MemoryPatchOperation,
-  type MemoryResource,
-} from "../personal-agent/memory";
-import {
-  parseMemoryDocKey,
-  RESOURCE_MAX_BYTES,
-  type MemoryDocument,
-} from "../personal-agent/memory-markdown";
-import { PersonalTopicService } from "../personal-agent/topics";
 import { DEFAULT_ATTENTION_BREAKER_CONFIG, evaluateQuietHours } from "../proactive/attention-breaker";
-import { ProactiveStore } from "../proactive/store";
 import { tableExists } from "../shared/sqlite-helpers";
 import {
   requireOperatorMutationAuth,
@@ -41,6 +22,17 @@ import {
   handleMemoryRevisions,
   handleMemoryRollback,
 } from "./v2-memory-routes";
+import {
+  createWorkRepo,
+  handleTopicContinue,
+  handleTopicsList,
+  handleWorkArchive,
+  handleWorkContinue,
+  handleWorkCreate,
+  handleWorksList,
+  handleWorkStop,
+  type WorkRouteDeps,
+} from "./v2-work-routes";
 
 export type V2EventCategory = "focus" | "topic" | "memory" | "governance";
 const VALID_CATEGORIES = new Set<V2EventCategory>(["focus", "topic", "memory", "governance"]);
@@ -81,6 +73,7 @@ export interface V2ApiRouteContext {
   readonly db: Database;
   readonly auth: OperatorAuthOptions;
   readonly stateDir?: string;
+  readonly ledgerPath?: string;
   readonly takeoverPool?: TakeoverProxyPool;
   readonly onFocusCardPatch?: OnFocusCardPatch;
   readonly recallTransport?: RecallMessageTransport;
@@ -624,76 +617,20 @@ function handleFocusList(req: Request, ctx: V2ApiRouteContext): Response {
   return jsonRes({ ok: true, items }, 200);
 }
 
-function handleTopicsList(req: Request, url: URL, ctx: V2ApiRouteContext): Response {
-  const session = verifyOperatorSession(req, ctx.auth);
-  if (!session.ok) return jsonRes({ ok: false, error: "unauthorized", reason: session.reason }, 401);
-
-  if (!tableExists(ctx.db, "personal_memory_docs")) {
-    return jsonRes({ ok: true, topics: [], activeTopicId: null, timeline: [], evidence: null }, 200);
-  }
-  const store = new ProactiveStore(ctx.stateDir ?? join(homedir(), ".overload"), { db: ctx.db });
-  const service = new PersonalTopicService(store);
-  const topics = service.listTopics();
-  const requestedId = url.searchParams.get("topicId")?.trim() || null;
-  const activeTopic = (requestedId ? topics.find((t) => t.id === requestedId) : null) ?? topics[0] ?? null;
-  const activeTopicId = activeTopic?.id ?? null;
-
-  const timeline: Array<Record<string, unknown>> = [];
-  if (activeTopicId && tableExists(ctx.db, "proactive_events")) {
-    const detail = service.getTopicDetail(activeTopicId);
-    const entityIds = Array.from(
-      new Set(
-        [activeTopicId, detail?.topic.currentTaskId, ...(detail?.topic.previousTaskIds ?? [])].filter(
-          (id): id is string => Boolean(id),
-        ),
-      ),
-    );
-    if (entityIds.length > 0) {
-      const placeholders = entityIds.map(() => "?").join(",");
-      const events = ctx.db.query<Record<string, unknown>, SQLQueryBindings[]>(
-        `SELECT kind, message, entity_id, created_at FROM proactive_events WHERE entity_id IN (${placeholders}) ORDER BY created_at DESC, id DESC LIMIT 30`,
-      ).all(...entityIds);
-      for (const ev of events) {
-        timeline.push({
-          kind: String(ev.kind || "progress"),
-          body: String(ev.message || ""),
-          at: ev.created_at ? String(ev.created_at) : undefined,
-        });
+function toWorkRouteDeps(ctx: V2ApiRouteContext): WorkRouteDeps {
+  return {
+    db: ctx.db,
+    auth: ctx.auth,
+    stateDir: ctx.stateDir,
+    ledgerPath: ctx.ledgerPath,
+    nowIso: ctx.nowIso,
+    publishEvent: (event, payload) => {
+      const bus = ctx.eventSource as V2EventBus | undefined;
+      if (bus && typeof bus.publish === "function") {
+        bus.publish({ category: "topic", event, payload });
       }
-    }
-  }
-  return jsonRes({ ok: true, topics, activeTopicId, timeline, evidence: null }, 200);
-}
-
-async function handleTopicContinue(req: Request, topicId: string, ctx: V2ApiRouteContext): Promise<Response> {
-  const auth = requireOperatorMutationAuth(req, ctx.auth);
-  if (!auth.ok) return auth.response;
-  const body = (await readJsonObject(req)) ?? {};
-
-  const store = new ProactiveStore(ctx.stateDir ?? join(homedir(), ".overload"), { db: ctx.db });
-  const service = new PersonalTopicService(store);
-  const detail = service.getTopicDetail(topicId);
-  if (!detail) return jsonRes({ ok: false, error: "topic_not_found", topicId }, 404);
-  if (!detail.topic.allowAgentWrites) {
-    return jsonRes({ ok: false, error: "topic_write_locked", topicId }, 403);
-  }
-
-  const prompt = typeof body.prompt === "string" && body.prompt.trim()
-    ? body.prompt.trim()
-    : `Continue topic ${detail.topic.title}`;
-  const invocationId = typeof body.invocationId === "string" && body.invocationId.trim()
-    ? body.invocationId.trim()
-    : `web-continue-${topicId}-${Date.now()}`;
-
-  const result = service.startTopic({ topicId, task: prompt, invocationId });
-  if (result.status === "refused") {
-    return jsonRes({ ok: false, error: result.reason, topicId }, result.reason === "write_locked" ? 403 : 400);
-  }
-  const bus = ctx.eventSource as V2EventBus | undefined;
-  if (bus && typeof bus.publish === "function") {
-    bus.publish({ category: "topic", event: "topic_continued", payload: { topicId, taskId: result.taskId } });
-  }
-  return jsonRes({ ok: true, ...result }, 200);
+    },
+  };
 }
 
 function handleGovernanceState(req: Request, ctx: V2ApiRouteContext): Response {
@@ -743,7 +680,8 @@ function handleGovernanceState(req: Request, ctx: V2ApiRouteContext): Response {
 
   const takeoverSessions = ctx.takeoverPool?.listPublicSessions() ?? [];
   const metrics = collectV2HealthMetrics(ctx.db, ctx.nowIso?.());
-  return jsonRes({ ok: true, receipts, breaker, takeoverSessions, metrics }, 200);
+  const executionFabric = createWorkRepo(toWorkRouteDeps(ctx)).getExecutionFabric();
+  return jsonRes({ ok: true, receipts, breaker, takeoverSessions, metrics, executionFabric }, 200);
 }
 
 function handleHealthMetrics(req: Request, ctx: V2ApiRouteContext): Response {
@@ -766,13 +704,29 @@ export async function handleV2ApiRoute(req: Request, ctx: V2ApiRouteContext): Pr
   if (pathname === "/api/v2/focus/decide") {
     return req.method === "POST" ? handleFocusDecision(req, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
   }
+  if (pathname === "/api/v2/works") {
+    const workDeps = toWorkRouteDeps(ctx);
+    if (req.method === "GET") return handleWorksList(req, url, workDeps);
+    if (req.method === "POST") return handleWorkCreate(req, workDeps);
+    return jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+  }
+  const workActionMatch = pathname.match(/^\/api\/v2\/works\/([^/]+)\/(continue|archive|stop)$/);
+  if (workActionMatch) {
+    if (req.method !== "POST") return jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+    const workDeps = toWorkRouteDeps(ctx);
+    const targetId = decodeURIComponent(workActionMatch[1]);
+    const action = workActionMatch[2];
+    if (action === "continue") return handleWorkContinue(req, targetId, workDeps);
+    if (action === "archive") return handleWorkArchive(req, targetId, workDeps);
+    return handleWorkStop(req, targetId, workDeps);
+  }
   if (pathname === "/api/v2/topics") {
-    return req.method === "GET" ? handleTopicsList(req, url, ctx) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+    return req.method === "GET" ? handleTopicsList(req, url, toWorkRouteDeps(ctx)) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
   }
   const topicContinueMatch = pathname.match(/^\/api\/v2\/topics\/([^/]+)\/continue$/);
   if (topicContinueMatch) {
     return req.method === "POST"
-      ? handleTopicContinue(req, decodeURIComponent(topicContinueMatch[1]), ctx)
+      ? handleTopicContinue(req, decodeURIComponent(topicContinueMatch[1]), toWorkRouteDeps(ctx))
       : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
   }
   if (pathname === "/api/v2/memory/doc") {

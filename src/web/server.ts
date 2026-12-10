@@ -23,6 +23,7 @@ import {
   buildStaticPageHeaders,
   DEFAULT_EXCHANGE_ENDPOINT,
   handleAuthExchange,
+  handleAuthSession,
   requireOperatorMutationAuth,
   verifyOperatorSession,
   verifySameOrigin,
@@ -341,6 +342,10 @@ export function createOverloadV2WebHandler(
         });
       }
 
+      if (pathname === "/auth/session") {
+        return await handleAuthSession(request, { ...authOptions, maxAgeSec: 604800 });
+      }
+
       // 5. Internal extension capability probe
       if (request.method === "GET" && pathname === "/api/capabilities") {
         return jsonResponse({
@@ -349,11 +354,12 @@ export function createOverloadV2WebHandler(
         });
       }
 
-      // 6. Modular v2 API routes (410 /api/proactive/context, focus/topics/memory/governance, recall, SSE)
+      // 6. Modular v2 API routes (410 /api/proactive/context, focus/works/topics/memory/governance, recall, SSE)
       const v2Response = await handleV2ApiRoute(request, {
         db: deps.db,
         auth: authOptions,
         stateDir: deps.spoolRoot,
+        ledgerPath: deps.ledgerPath,
         takeoverPool,
         onFocusCardPatch: deps.onFocusCardPatch,
         recallTransport: deps.recallTransport,

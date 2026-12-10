@@ -19,6 +19,11 @@ export interface OperatorAuthOptions {
   readonly verifySessionToken?: (token: string) => boolean;
 }
 
+export interface AuthSessionOptions extends OperatorAuthOptions {
+  readonly maxAgeSec?: number;
+  readonly secure?: boolean;
+}
+
 export interface AuthExchangeOptions {
   readonly operatorToken: string;
   readonly cookieName?: string;
@@ -185,6 +190,39 @@ export function requireOperatorMutationAuth(
     };
   }
   return { ok: true, session };
+}
+
+export async function handleAuthSession(req: Request, options: AuthSessionOptions): Promise<Response> {
+  if (req.method !== "POST") return jsonNoStore({ ok: false, error: "method_not_allowed" }, 405);
+  const originCheck = verifySameOrigin(
+    req,
+    { ...options, strictOriginForCookie: options.strictOriginForCookie ?? true },
+    "cookie",
+  );
+  if (!originCheck.ok) {
+    return jsonNoStore({ ok: false, error: "forbidden_origin", reason: originCheck.reason }, 403);
+  }
+
+  const type = req.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+  let token = "";
+  if (type === "application/json") {
+    const body = await req.json().catch(() => null);
+    if (typeof body?.token === "string") token = body.token.trim();
+  } else if (type === "application/x-www-form-urlencoded") {
+    token = new URLSearchParams(await req.text().catch(() => "")).get("token")?.trim() || "";
+  }
+  if (!token || !(options.verifySessionToken ? options.verifySessionToken(token) : constantTimeEquals(token, options.operatorToken))) {
+    return jsonNoStore({ ok: false, error: "invalid_credentials" }, 401);
+  }
+
+  const name = options.cookieName?.trim() || WEB_OPERATOR_COOKIE;
+  const maxAge = options.maxAgeSec !== undefined && Number.isFinite(options.maxAgeSec) && options.maxAgeSec > 0
+    ? Math.floor(options.maxAgeSec)
+    : 604800;
+  const secure = options.secure ?? new URL(req.url).protocol === "https:";
+  const response = jsonNoStore({ ok: true }, 200);
+  response.headers.set("set-cookie", `${name}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${secure ? "; Secure" : ""}`);
+  return response;
 }
 
 /** INV-08 Guard: Builds headers for static page responses (`GET /`) with NO `Set-Cookie`. */

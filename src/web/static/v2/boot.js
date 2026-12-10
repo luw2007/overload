@@ -13,6 +13,7 @@ import { GovernanceViewVNode } from "./views/governance.js";
 import { MemoryViewVNode } from "./views/memory.js";
 import { PluginsViewVNode } from "./views/plugins.js";
 import { createPluginsController } from "./plugins-controller.js";
+import { createWorkstreamController, filterWorkstreamItems } from "./workstream-controller.js";
 import { captureTopicSelectionChip, TopicsViewVNode } from "./views/topics.js";
 
 function mapServerChip(c) {
@@ -65,6 +66,11 @@ export function bootWorkbench({
 
   const paneData = {
     topics: [],
+    works: [],
+    workDetail: null,
+    workFilter: "all",
+    activeSubView: "timeline",
+    createFormOpen: false,
     timeline: [],
     evidence: null,
     selectionPopover: null,
@@ -92,7 +98,7 @@ export function bootWorkbench({
     shellState = createWorkbenchShellState(patch.activeTab ?? shellState.activeTab, {
       ...shellState, ...patch, chips: chipBus.getChips(),
       paletteSources: {
-        topics: paneData.topics,
+        topics: paneData.works.length > 0 ? paneData.works : paneData.topics,
         focusItems: focusState.items,
         memoryDocs: paneData.memory.documents,
         plugins: paneData.plugins.plugins,
@@ -147,6 +153,11 @@ export function bootWorkbench({
       case "topics":
         return TopicsViewVNode({
           topics: paneData.topics,
+          works: filterWorkstreamItems(paneData),
+          workDetail: paneData.workDetail,
+          workFilter: paneData.workFilter,
+          activeSubView: paneData.activeSubView,
+          createFormOpen: paneData.createFormOpen,
           activeTopicId: shellState.activeTargetId,
           timeline: paneData.timeline,
           evidence: paneData.evidence,
@@ -246,6 +257,17 @@ export function bootWorkbench({
     enterAuthGate,
     errorText,
   });
+  const workstreamCtrl = createWorkstreamController({
+    api,
+    paneData,
+    chipBus,
+    root,
+    setTab: (tab, id) => setTab(tab, id),
+    refreshTopics: () => refreshPane("topics"),
+    render,
+    showToast,
+    errorText,
+  });
   const refreshPlugins = (opts) => pluginsCtrl.refresh(opts);
 
   async function refreshPane(tab = shellState.activeTab) {
@@ -270,11 +292,13 @@ export function bootWorkbench({
         }
       } else if (tab === "topics") {
         const res = await api.getTopics(requestedId ? { topicId: requestedId } : undefined);
-        if (stillSelected() && Array.isArray(res?.topics)) {
-          paneData.topics = res.topics;
+        if (stillSelected() && res && typeof res === "object") {
+          paneData.topics = Array.isArray(res.topics) ? res.topics : [];
+          paneData.works = Array.isArray(res.works) ? res.works : [];
+          paneData.workDetail = res.workDetail ?? null;
           paneData.timeline = Array.isArray(res.timeline) ? res.timeline : [];
           paneData.evidence = res.evidence ?? null;
-          updateShell({ activeTargetId: shellState.activeTargetId || res.activeTopicId });
+          updateShell({ activeTargetId: shellState.activeTargetId || res.activeWorkId || res.activeTopicId });
           render();
         }
       } else if (tab === "memory") {
@@ -301,6 +325,7 @@ export function bootWorkbench({
             breaker: res.breaker ?? {},
             takeoverSessions: Array.isArray(res.takeoverSessions) ? res.takeoverSessions : [],
             metrics: res.metrics ?? null,
+            executionFabric: res.executionFabric ?? null,
           };
           updateShell();
           render();
@@ -581,6 +606,7 @@ export function bootWorkbench({
         startSession();
         return render();
       }
+      if (await workstreamCtrl.handleSubmit(form, ev)) return;
       if (form?.dataset?.form === "memory-patch") {
         ev.preventDefault();
         const docKey = form.dataset.docKey || paneData.memory.docKey || "profile/owner";
@@ -650,19 +676,8 @@ export function bootWorkbench({
         api.deleteSelectionChip(chipId).catch((err) => {
           showToast(`移除芯片同步失败：${errorText(err, "请求异常")}`);
         });
-      } else if (action === "continue-topic" && target.dataset.topicId) {
-        const topicId = target.dataset.topicId;
-        const chips = chipBus.getChips();
-        const input = root.querySelector?.('[data-field="topic-continue-prompt"]');
-        const text = input?.value || "";
-        const prompt = [text.trim(), ...chips.map((c) => c.mention)].filter(Boolean).join("\n") || undefined;
-        api.continueTopic(topicId, { prompt })
-          .then(() => { if (input?.value === text) input.value = ""; return refreshPane("topics"); })
-          .catch((err) => {
-            showToast(`继续推进专题失败：${errorText(err, "请求异常")}`, {
-              retry: () => void api.continueTopic(topicId, { prompt }).then(() => refreshPane("topics")),
-            });
-          });
+      } else if (workstreamCtrl.handleClick(action, target)) {
+        return;
       } else if (action === "open" || action === "select-focus") {
         const idx = focusState.items.findIndex((i) => i.id === target.dataset.itemId);
         if (idx < 0) return;

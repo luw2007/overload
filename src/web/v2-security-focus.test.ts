@@ -588,3 +588,145 @@ describe("P1-3 & P2: Topics SQL fix, Memory 6-resource UI + form payload, Focus 
     }
   });
 });
+
+describe("Operator Auth Session (POST /auth/session) & Workbench 401 Unlock Flow", () => {
+  test("POST /auth/session enforces method, same-origin, constant-time token check, sets HttpOnly cookie, and keeps GET / cookie-free", async () => {
+    const db = new Database(":memory:");
+    try {
+      const handle = createOverloadV2WebHandler({ db, operatorToken: OPERATOR_TOKEN });
+
+      const rootRes = await handle(new Request(`${ORIGIN}/`, { method: "GET" }));
+      expect(rootRes.status).toBe(200);
+      expect(rootRes.headers.get("set-cookie")).toBeNull();
+
+      expect((await handle(new Request(`${ORIGIN}/auth/session`, { method: "GET" }))).status).toBe(405);
+
+      const noOrigin = await handle(
+        new Request(`${ORIGIN}/auth/session`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: OPERATOR_TOKEN }),
+        }),
+      );
+      expect(noOrigin.status).toBe(403);
+      expect(noOrigin.headers.get("set-cookie")).toBeNull();
+
+      const badOrigin = await handle(
+        new Request(`${ORIGIN}/auth/session`, {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "https://evil.example" },
+          body: JSON.stringify({ token: OPERATOR_TOKEN }),
+        }),
+      );
+      expect(badOrigin.status).toBe(403);
+      expect(badOrigin.headers.get("set-cookie")).toBeNull();
+
+      const badToken = await handle(
+        new Request(`${ORIGIN}/auth/session`, {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: ORIGIN },
+          body: JSON.stringify({ token: "wrong-token" }),
+        }),
+      );
+      expect(badToken.status).toBe(401);
+      expect(badToken.headers.get("set-cookie")).toBeNull();
+
+      const okRes = await handle(
+        new Request(`${ORIGIN}/auth/session`, {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: ORIGIN },
+          body: JSON.stringify({ token: OPERATOR_TOKEN }),
+        }),
+      );
+      expect(okRes.status).toBe(200);
+      const bodyText = await okRes.text();
+      expect(JSON.parse(bodyText)).toEqual({ ok: true });
+      expect(bodyText).not.toContain(OPERATOR_TOKEN);
+      const cookie = okRes.headers.get("set-cookie") ?? "";
+      expect(cookie).toContain(`${WEB_OPERATOR_COOKIE}=`);
+      expect(cookie).toContain("HttpOnly");
+      expect(cookie).toContain("SameSite=Lax");
+      expect(cookie).toContain("Max-Age=604800");
+
+      const govRes = await handle(
+        new Request(`${ORIGIN}/api/v2/governance`, {
+          method: "GET",
+          headers: { cookie: cookie.split(";")[0]! },
+        }),
+      );
+      expect(govRes.status).toBe(200);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("bootWorkbench enters calm auth-gate on 401 governance load and unlocks straight into governance", async () => {
+    const db = new Database(":memory:");
+    const listeners: Record<string, Array<(ev: any) => void>> = {};
+    const root = {
+      innerHTML: "",
+      addEventListener(type: string, fn: (ev: any) => void) {
+        (listeners[type] ??= []).push(fn);
+      },
+      querySelector() {
+        return null;
+      },
+    };
+    const prevWindow = (globalThis as any).window;
+    (globalThis as any).window = { addEventListener() {}, removeEventListener() {} };
+
+    try {
+      const handle = createOverloadV2WebHandler({ db, operatorToken: OPERATOR_TOKEN });
+      let sessionCookie = "";
+      const mockFetch = async (url: string, init: RequestInit = {}) => {
+        const headers = new Headers(init.headers);
+        if (sessionCookie) headers.set("cookie", sessionCookie);
+        if ((init.method ?? "GET").toUpperCase() !== "GET") headers.set("origin", ORIGIN);
+        const res = await handle(new Request(new URL(url, ORIGIN).toString(), { ...init, headers }));
+        const setCookie = res.headers.get("set-cookie");
+        if (setCookie) sessionCookie = setCookie.split(";")[0]!;
+        return res;
+      };
+
+      const app = bootWorkbench({
+        root: root as any,
+        search: "?focus=governance",
+        fetchImpl: mockFetch as unknown as typeof fetch,
+        eventSourceCtor: undefined,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(root.innerHTML).toContain('data-component="auth-gate"');
+      expect(root.innerHTML).toContain('data-sse-status="locked"');
+      expect(root.innerHTML).not.toContain('data-component="toast-bar"');
+
+      // Wrong token stays locked with inline error
+      for (const fn of listeners.submit ?? []) {
+        await fn({
+          preventDefault() {},
+          target: { dataset: { form: "operator-auth" }, elements: { token: { value: "bad-token" } } },
+        });
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      expect(root.innerHTML).toContain('data-component="auth-gate"');
+      expect(root.innerHTML).toContain('data-auth-error="true"');
+
+      // Valid token unlocks and loads Governance directly
+      for (const fn of listeners.submit ?? []) {
+        await fn({
+          preventDefault() {},
+          target: { dataset: { form: "operator-auth" }, elements: { token: { value: OPERATOR_TOKEN } } },
+        });
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      expect(root.innerHTML).not.toContain('data-component="auth-gate"');
+      expect(root.innerHTML).toContain('data-view="governance"');
+      expect(root.innerHTML).toContain('data-section="attention-breaker"');
+
+      app.destroy();
+    } finally {
+      (globalThis as any).window = prevWindow;
+      db.close();
+    }
+  });
+});
