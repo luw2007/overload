@@ -220,6 +220,7 @@ export const PROACTIVE_SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS proactive_tasks_claim_idx ON proactive_tasks(status, next_run_at, priority, created_at);
   CREATE INDEX IF NOT EXISTS proactive_runs_task_idx ON proactive_runs(task_id);
+  CREATE INDEX IF NOT EXISTS proactive_runs_task_started_idx ON proactive_runs(task_id, started_at DESC, id);
   CREATE INDEX IF NOT EXISTS proactive_approvals_status_idx ON proactive_approvals(status, created_at DESC);
   CREATE INDEX IF NOT EXISTS proactive_events_created_idx ON proactive_events(created_at);
 `;
