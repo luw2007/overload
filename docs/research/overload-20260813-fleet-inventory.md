@@ -30,21 +30,21 @@
 - devbox 的 claude（`~/.ai-devbox/bin/`）无 cmux → 盲区。选项：devbox 装 herdr integration（`~/.claude/hooks/herdr-agent-state.sh`）或直接给 claude settings 加自有 hook 指向 collector。claude hooks 是官方稳定 API（`agent_needs_input`/`agent_completed`），无需 cmux 也能接。
 
 ### devbox——orca 布局复制但 runtime 独立
-- devbox 上存在 `<remote-workspace-root>/project-repo-*` worktree 群 + `repos/`，与本机同构。
+- devbox 上存在 `<remote-workspace-root>/<project-repo>-*` worktree 群 + `repos/`，与本机同构。
 - 本机 `orca worktree ps` 实测 91 行全部 `hostId=local`——**devbox 的 orca worktree 不在本机 orca 视野内**（federation capability 存在但当前未联通/未启用）。ledger 不能假设 orca 单点全知。
 
 ## 3. 提交考古（近 7 天，"检查最近的提交"）
 
 | 仓库 | 身份 | 数量 |
 |---|---|---|
-| devbox project-repo（--all） | operator | 234 |
+| devbox `<project-repo>`（--all） | operator | 234 |
 | | dryrun@local | 44 |
-| | 同事（collaborators 等） | ~60 |
-| 本机 project-repo | operator（两种签名） | 59 |
+| | 同事（多名协作者） | ~60 |
+| 本机 `<project-repo>` | operator（两种签名） | 59 |
 | | dryrun@local | 22 |
-| 本机 internal-skill-repo | 同事 TRAE CLI（Co-Authored-By trailer） | 5 |
+| 本机 `<internal-skill-repo>` | 同事 AI CLI（Co-Authored-By trailer） | 5 |
 
-**核心问题：~340 个/周的 `operator` 提交里，人手写的和四个 agent 写的完全不可区分。** 唯一有归因的是同事的 TRAE CLI（走 Co-Authored-By trailer）和 `dryrun@local`（某自动化的独立身份）。
+**核心问题：~340 个/周的 `operator` 提交里，人手写的和四个 agent 写的完全不可区分。** 唯一有归因的是同事的 AI CLI（走 Co-Authored-By trailer）和 `dryrun@local`（某自动化的独立身份）。
 
 管理含义（直接回答"看提交应该怎么管理"）：
 1. **无归因 = 无法管理**。review 队列（Q2）需要按"哪个 agent、哪个 session 产出"分组与追责；现在连输入都没有。

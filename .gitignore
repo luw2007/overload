@@ -51,3 +51,7 @@ docs/architecture/attention-anomaly-signals-design.md
 # Local orchestrator runtime state
 .orchestrator/
 
+# Local receipts and Claude Code workspace state
+_receipts/
+.claude/
+
