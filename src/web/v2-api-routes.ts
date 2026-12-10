@@ -14,6 +14,8 @@ import {
 } from "./auth-middleware";
 import type { TakeoverProxyPool } from "./takeover-proxy";
 import {
+  handleFocusCheckUnknown,
+  handleFocusClarify,
   handleFocusDecision,
   handleFocusList,
   type FocusCardPatchEvent,
@@ -330,6 +332,12 @@ export async function handleV2ApiRoute(req: Request, ctx: V2ApiRouteContext): Pr
   }
   if (pathname === "/api/v2/focus/decide") {
     return req.method === "POST" ? handleFocusDecision(req, toFocusRouteDeps(ctx)) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+  }
+  if (pathname === "/api/v2/focus/clarify") {
+    return req.method === "POST" ? handleFocusClarify(req, toFocusRouteDeps(ctx)) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+  }
+  if (pathname === "/api/v2/focus/check-unknown") {
+    return req.method === "POST" ? handleFocusCheckUnknown(req, toFocusRouteDeps(ctx)) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
   }
   if (pathname === "/api/v2/works") {
     const workDeps = toWorkRouteDeps(ctx);

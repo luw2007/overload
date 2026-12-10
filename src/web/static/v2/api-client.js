@@ -149,6 +149,8 @@ export function createV2ApiClient(fetchImpl = globalThis.fetch, options = {}) {
     // Workbench pane state
     getFocus: () => request("GET", "/api/v2/focus"),
     decideFocusItem: (payload) => request("POST", "/api/v2/focus/decide", { body: payload }),
+    clarifyFocusItem: (payload) => request("POST", "/api/v2/focus/clarify", { body: payload }),
+    checkUnknownFocusItem: (payload) => request("POST", "/api/v2/focus/check-unknown", { body: payload }),
     getTopics: (query) => request("GET", "/api/v2/topics", { query }),
     continueTopic: (topicId, payload) =>
       request("POST", `/api/v2/topics/${encodeURIComponent(String(topicId))}/continue`, { body: payload }),

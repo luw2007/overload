@@ -2,7 +2,6 @@
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,10 +35,8 @@ import {
   checkOrigin,
   ensureCloseouts,
   ensureWebOperatorToken,
-  envPort,
   isAgentFacingWriteRoute,
-  validPort,
-  warnInvalidConfig,
+  loadWebConfig,
   type WebConfig,
 } from "./http-helpers";
 import { handleSelectionRoute, SelectionChipStore, type RouteAuthCheck } from "./selection-routes";
@@ -53,29 +50,12 @@ import {
 import { handoffRoute } from "./wait-routes";
 
 export const DEFAULT_WEB_PORT = 4173;
-export { WEB_OPERATOR_COOKIE, type WebConfig };
+export { loadWebConfig, WEB_OPERATOR_COOKIE, type WebConfig };
 
 const DEFAULT_STATIC_ROOT = fileURLToPath(new URL("./static/", import.meta.url));
 const WORKBENCH_PAGE_ROUTE_RE = /^\/(?:focus|now|inbox|done|topics|works|memory|governance|dashboard|plugins)(?:\/.*)?$/;
 const PLUGIN_SIDECAR_PATH_RE = /^\/plugins\/[^/]+\/sidecar(?:\/|$)/;
 const TAKEOVER_PATH_RE = /^\/takeover\/([^/]+)(\/.*)?$/;
-
-export async function loadWebConfig(
-  configPath = join(homedir(), ".overload", "config.json"),
-  env: { OVERLOAD_WEB_PORT?: string } = process.env,
-): Promise<WebConfig> {
-  let value: Record<string, unknown> = {};
-  try {
-    const parsed = JSON.parse(await readFile(configPath, "utf8"));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) value = parsed;
-    else warnInvalidConfig(configPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") warnInvalidConfig(configPath);
-  }
-  if (value.web_port !== undefined && !validPort(value.web_port)) warnInvalidConfig(configPath);
-  if (validPort(value.web_port)) return { web_port: value.web_port };
-  return { web_port: envPort(env.OVERLOAD_WEB_PORT) ?? DEFAULT_WEB_PORT };
-}
 
 export interface OverloadV2WebHandlerDeps {
   readonly db: Database;
@@ -84,6 +64,7 @@ export interface OverloadV2WebHandlerDeps {
   readonly cookieName?: string;
   readonly hmacSecret?: string;
   readonly allowedOrigins?: readonly string[];
+  readonly localNoAuth?: boolean;
   readonly staticRoot?: string;
   readonly selectionStore?: SelectionChipStore;
   readonly takeoverPool?: TakeoverProxyPool;
@@ -229,7 +210,7 @@ export function authorizeTakeoverUpgradeRequest(
   const url = new URL(request.url);
   const session = verifyOperatorSession(request, authOptions);
   if (session.ok) {
-    if (session.method === "cookie") {
+    if (session.method === "cookie" || session.method === "local") {
       const originCheck = verifySameOrigin(request, authOptions, session.method);
       if (!originCheck.ok) {
         return {
@@ -296,6 +277,7 @@ export function createOverloadV2WebHandler(
     cookieName: deps.cookieName ?? WEB_OPERATOR_COOKIE,
     allowedOrigins: deps.allowedOrigins,
     strictOriginForCookie: true,
+    localNoAuth: deps.localNoAuth ?? false,
   };
   const routeAuthCheck = buildRouteAuthCheck(authOptions);
 
@@ -572,6 +554,7 @@ export function startWebServer(options: StartWebServerOptions = {}) {
     cookieName: options.cookieName ?? WEB_OPERATOR_COOKIE,
     allowedOrigins: options.allowedOrigins,
     strictOriginForCookie: true,
+    localNoAuth: options.localNoAuth ?? false,
   };
 
   const server = bindOrRelease(() => Bun.serve<TakeoverWsData>({
@@ -676,6 +659,9 @@ export function startWebServer(options: StartWebServerOptions = {}) {
 
 if (import.meta.main) {
   const config = await loadWebConfig();
-  const server = startWebServer({ port: config.web_port });
+  const server = startWebServer({
+    port: config.web_port,
+    localNoAuth: config.web_local_no_auth,
+  });
   console.log(`overload web listening on http://${server.hostname}:${server.port}`);
 }

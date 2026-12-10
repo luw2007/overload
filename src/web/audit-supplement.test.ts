@@ -109,6 +109,21 @@ describe("WEB-01 loadWebConfig", () => {
     expect((await loadWebConfig(missing, {})).web_port).toBe(4173);
   });
 
+  test("web_local_no_auth defaults false and honours config.json over OVERLOAD_WEB_LOCAL_NO_AUTH", async () => {
+    const root = mkdtempSync(join(tmpdir(), "overload-webcfg-noauth-"));
+    roots.push(root);
+    const missing = join(root, "missing.json");
+    const cfgTrue = join(root, "true.json");
+    const cfgFalse = join(root, "false.json");
+    writeFileSync(cfgTrue, JSON.stringify({ web_local_no_auth: true }));
+    writeFileSync(cfgFalse, JSON.stringify({ web_local_no_auth: false }));
+
+    expect((await loadWebConfig(missing, {})).web_local_no_auth).toBe(false);
+    expect((await loadWebConfig(missing, { OVERLOAD_WEB_LOCAL_NO_AUTH: "1" })).web_local_no_auth).toBe(true);
+    expect((await loadWebConfig(cfgTrue, { OVERLOAD_WEB_LOCAL_NO_AUTH: "0" })).web_local_no_auth).toBe(true);
+    expect((await loadWebConfig(cfgFalse, { OVERLOAD_WEB_LOCAL_NO_AUTH: "1" })).web_local_no_auth).toBe(false);
+  });
+
 });
 
 describe("WEB-03/04 SPA shell + static", () => {

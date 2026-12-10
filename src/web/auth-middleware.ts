@@ -16,6 +16,7 @@ export interface OperatorAuthOptions {
   readonly actor?: string;
   readonly allowedOrigins?: readonly string[];
   readonly strictOriginForCookie?: boolean;
+  readonly localNoAuth?: boolean;
   readonly verifySessionToken?: (token: string) => boolean;
 }
 
@@ -38,7 +39,7 @@ export interface AuthExchangeOptions {
 
 export interface VerifiedOperatorSession {
   readonly ok: true;
-  readonly method: "bearer" | "cookie";
+  readonly method: "bearer" | "cookie" | "local";
   readonly actor: string;
   readonly token: string;
 }
@@ -98,7 +99,66 @@ function extractBearerToken(req: Request): string | null {
   return token || null;
 }
 
-/** Verifies operator session via `Authorization: Bearer` or `HttpOnly` session cookie. */
+const PROXY_FORWARD_HEADERS = [
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-real-ip",
+  "forwarded",
+  "cf-connecting-ip",
+] as const;
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+}
+
+function extractHostHeaderName(rawHost: string): string {
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    return closeIdx > 0 ? trimmed.slice(0, closeIdx + 1) : "";
+  }
+  const colonIdx = trimmed.indexOf(":");
+  return colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed;
+}
+
+/** Checks that a request is direct loopback (no proxy headers, no DNS rebinding, no cross-site origin). */
+export function isTrustedLoopbackRequest(
+  req: Request,
+  allowedOrigins?: readonly string[],
+): boolean {
+  let url: URL;
+  try {
+    url = new URL(req.url);
+  } catch {
+    return false;
+  }
+  if (!isLoopbackHost(url.hostname)) return false;
+
+  const hostHeader = req.headers.get("host");
+  if (hostHeader && !isLoopbackHost(extractHostHeaderName(hostHeader))) return false;
+
+  for (const h of PROXY_FORWARD_HEADERS) {
+    if (req.headers.get(h)) return false;
+  }
+  if (req.headers.get("sec-fetch-site")?.trim().toLowerCase() === "cross-site") {
+    return false;
+  }
+
+  const originHeader = req.headers.get("origin")?.trim();
+  if (originHeader) {
+    if (originHeader === "null") return false;
+    const allowed = new Set<string>([url.origin]);
+    for (const o of allowedOrigins ?? []) {
+      if (o.trim()) allowed.add(o.trim());
+    }
+    if (!allowed.has(originHeader)) return false;
+  }
+  return true;
+}
+
+/** Verifies operator session via `Authorization: Bearer`, `HttpOnly` cookie, or opt-in loopback bypass. */
 export function verifyOperatorSession(
   req: Request,
   options: OperatorAuthOptions,
@@ -118,10 +178,16 @@ export function verifyOperatorSession(
   }
 
   const cookieVal = parseCookies(req.headers.get("cookie")).get(cookieName);
+  if (cookieVal && check(cookieVal)) {
+    return { ok: true, method: "cookie", actor, token: cookieVal };
+  }
+
+  if (options.localNoAuth && isTrustedLoopbackRequest(req, options.allowedOrigins)) {
+    return { ok: true, method: "local", actor, token: options.operatorToken };
+  }
+
   if (cookieVal) {
-    return check(cookieVal)
-      ? { ok: true, method: "cookie", actor, token: cookieVal }
-      : { ok: false, reason: "invalid_credentials" };
+    return { ok: false, reason: "invalid_credentials" };
   }
   return { ok: false, reason: "missing_credentials" };
 }
@@ -130,7 +196,7 @@ export function verifyOperatorSession(
 export function verifySameOrigin(
   req: Request,
   options?: Pick<OperatorAuthOptions, "allowedOrigins" | "strictOriginForCookie">,
-  authMethod?: "bearer" | "cookie",
+  authMethod?: "bearer" | "cookie" | "local",
 ): SameOriginResult {
   if (req.headers.get("sec-fetch-site")?.trim().toLowerCase() === "cross-site") {
     return { ok: false, reason: "cross_site_fetch" };

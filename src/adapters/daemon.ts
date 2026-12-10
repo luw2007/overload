@@ -475,6 +475,7 @@ async function hostControlPlane(
   recallTransport?: RecallMessageTransport,
   onFocusCardPatch?: DaemonOnFocusCardPatch,
   onMutation?: () => void,
+  localNoAuth?: boolean,
 ) {
   if (await isPortListening(port)) {
     console.error(
@@ -487,6 +488,7 @@ async function hostControlPlane(
       controlPath,
       port,
       publishIntervalMs: 10_000,
+      ...(localNoAuth ? { localNoAuth: true } : {}),
       ...(recallTransport ? { recallTransport } : {}),
       ...(onFocusCardPatch ? { onFocusCardPatch } : {}),
       ...(onMutation ? { onMutation } : {}),
@@ -640,6 +642,7 @@ async function startLockedDaemon(
       recallTransport,
       onFocusCardPatch,
       () => wakeFn?.(),
+      webConfig.web_local_no_auth,
     );
 
     const oauthConfigOptions = {

@@ -486,6 +486,7 @@ export function bootWorkbench({
         startSession();
         return render();
       }
+      if (await focusCtrl.handleSubmit(form, ev)) return;
       if (await workstreamCtrl.handleSubmit(form, ev)) return;
       if (form?.dataset?.form === "memory-patch") {
         ev.preventDefault();

@@ -358,6 +358,64 @@ export async function sendFeishuBotMessage(params: {
   }
 }
 
+export async function sendFeishuBotCard(params: {
+  stateDir?: string;
+  receiveId: string;
+  receiveIdType: "chat_id" | "open_id";
+  card: Record<string, unknown>;
+  uuid?: string;
+  timeoutMs?: number;
+}): Promise<FeishuApiResult<{ message_id: string }>> {
+  const cfg = resolveFeishuCredentials(params.stateDir);
+  if (!cfg?.appId || !cfg.appSecret) {
+    return { ok: false, error: "Feishu bot credentials missing; configure feishu.json or feishu-app.json." };
+  }
+  const timeoutMs = params.timeoutMs ?? 20_000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const client = new Client({ appId: cfg.appId, appSecret: cfg.appSecret });
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new FeishuUncertainOutcomeError(`Feishu bot card dispatch timed out after ${timeoutMs}ms`)),
+        timeoutMs,
+      );
+    });
+    const res = await Promise.race([
+      client.im.v1.message.create({
+        params: { receive_id_type: params.receiveIdType },
+        data: {
+          receive_id: params.receiveId,
+          msg_type: "interactive",
+          content: JSON.stringify(params.card),
+          ...(params.uuid ? { uuid: params.uuid } : {}),
+        },
+      }),
+      timeoutPromise,
+    ]);
+    const sdkRes = res as { code?: number; msg?: string; data?: { message_id?: string }; message_id?: string };
+    if (typeof sdkRes?.code === "number" && sdkRes.code !== 0) {
+      return {
+        ok: false,
+        error: `Feishu SDK error (${sdkRes.code}): ${sdkRes.msg ?? "unknown error"}`,
+      };
+    }
+    const messageId = sdkRes?.data?.message_id ?? sdkRes?.message_id;
+    if (!messageId) {
+      return { ok: false, error: "Feishu SDK accepted card request but returned no message_id.", uncertain: true };
+    }
+    return { ok: true, data: { message_id: messageId } };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      error: msg,
+      ...(isFeishuUncertainError(err) ? { uncertain: true } : {}),
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function createFeishuTask(params: {
   stateDir?: string;
   summary: string;

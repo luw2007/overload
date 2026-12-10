@@ -249,7 +249,42 @@ export function createFocusController({
       void triggerDecision(target.dataset.itemId, action);
       return true;
     }
+    if (action === "check-unknown" && target.dataset.itemId && target.dataset.verdict) {
+      void api
+        .checkUnknownFocusItem({
+          itemId: target.dataset.itemId,
+          verdict: target.dataset.verdict,
+          ...(target.dataset.attemptId ? { attemptId: target.dataset.attemptId } : {}),
+        })
+        .then(() => {
+          showToast(
+            target.dataset.verdict === "seen" ? "已核实生效并归档至 Done" : "已核实未送达并解锁重试",
+            { tone: "ok" },
+          );
+          return refresh();
+        })
+        .catch((err) => showToast(`核查存疑状态失败：${errorText(err, "请求异常")}`));
+      return true;
+    }
     return false;
+  }
+
+  async function handleSubmit(form, ev) {
+    if (form?.dataset?.form !== "focus-clarify") return false;
+    ev.preventDefault();
+    const itemId = String(form.dataset.itemId || "").trim();
+    const input = form.elements?.question;
+    const question = String(input?.value || "").trim();
+    if (!itemId || !question) return true;
+    try {
+      await api.clarifyFocusItem({ itemId, question });
+      if (input) input.value = "";
+      showToast("已记录原位追问（原审批卡保持有效）", { tone: "ok" });
+      await refresh();
+    } catch (err) {
+      showToast(`提交原位追问失败：${errorText(err, "请求异常")}`);
+    }
+    return true;
   }
 
   function handleKeyDown(ev) {
@@ -305,6 +340,7 @@ export function createFocusController({
     jumpLiveBlockedSession,
     switchBucket,
     handleClick,
+    handleSubmit,
     handleKeyDown,
     openItem,
     applyRoute,

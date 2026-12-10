@@ -25,7 +25,7 @@ export class ControlError extends Error {
   ) { super(message); this.name = "ControlError"; }
 }
 
-export const CONTROL_SCHEMA_VERSION = 12;
+export const CONTROL_SCHEMA_VERSION = 13;
 export const CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS control_schema_meta(
   id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, migrated_at INTEGER NOT NULL
@@ -427,6 +427,32 @@ const CONTROL_MIGRATIONS:ControlMigration[]=[
     `);
     ensureOrchestratorExecutionSchemaLocked(db);
     db.query("UPDATE control_schema_meta SET version=?,migrated_at=? WHERE id=1").run(12,Date.now());
+  }},
+  // v13 additive only: write-ahead dispatch_attempts ledger for frozen payload & inherited unknown lock.
+  {to:13,destructive:false,apply(db){
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS dispatch_attempts(
+        attempt_id TEXT PRIMARY KEY,
+        attention_item_id TEXT,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        canonical_target TEXT NOT NULL,
+        frozen_payload_json TEXT NOT NULL CHECK(json_valid(frozen_payload_json)),
+        frozen_payload_hash TEXT NOT NULL CHECK(length(frozen_payload_hash) = 64),
+        effect_state TEXT NOT NULL CHECK(effect_state IN ('applying','confirmed','none','unknown')),
+        inherited_unknown_from_id TEXT REFERENCES dispatch_attempts(attempt_id),
+        external_msg_id TEXT,
+        error_detail TEXT,
+        started_at INTEGER NOT NULL,
+        settled_at INTEGER,
+        resolved_by_check_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS dispatch_attempts_target_hash
+        ON dispatch_attempts(canonical_target, frozen_payload_hash, effect_state, started_at DESC);
+      CREATE INDEX IF NOT EXISTS dispatch_attempts_attention
+        ON dispatch_attempts(attention_item_id, started_at DESC)
+        WHERE attention_item_id IS NOT NULL;
+    `);
+    db.query("UPDATE control_schema_meta SET version=?,migrated_at=? WHERE id=1").run(13,Date.now());
   }},
 ];
 export function ensureControlSchema(db: Database): void {

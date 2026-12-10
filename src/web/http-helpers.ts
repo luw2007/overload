@@ -15,7 +15,18 @@ export const SESSION_LIST_LIMIT = 100;
 let warnedInvalidConfig = false;
 let warnedInvalidWebPort = false;
 
-export type WebConfig = { web_port: number };
+export type WebConfig = {
+  web_port: number;
+  web_local_no_auth?: boolean;
+};
+
+function parseBoolEnv(raw: string | undefined): boolean | null {
+  if (raw === undefined) return null;
+  const norm = raw.trim().toLowerCase();
+  if (norm === "1" || norm === "true" || norm === "yes" || norm === "on") return true;
+  if (norm === "0" || norm === "false" || norm === "no" || norm === "off") return false;
+  return null;
+}
 
 /** Port precedence is config.json > OVERLOAD_WEB_PORT > 4173. config.json wins because it is
  *  the only setting the extension also reads when it resolves the control-plane port, so it is
@@ -23,7 +34,7 @@ export type WebConfig = { web_port: number };
  *  LaunchAgent never sees it, since the plists carry only OVERLOAD_ROOT and OVERLOAD_BUN. */
 export async function loadWebConfig(
   path = join(homedir(), ".overload", "config.json"),
-  env: { OVERLOAD_WEB_PORT?: string } = process.env,
+  env: { OVERLOAD_WEB_PORT?: string; OVERLOAD_WEB_LOCAL_NO_AUTH?: string } = process.env,
 ): Promise<WebConfig> {
   let value: Record<string, unknown> = {};
   try {
@@ -34,8 +45,14 @@ export async function loadWebConfig(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") warnInvalidConfig(path);
   }
   if (value.web_port !== undefined && !validPort(value.web_port)) warnInvalidConfig(path);
-  if (validPort(value.web_port)) return { web_port: value.web_port };
-  return { web_port: envPort(env.OVERLOAD_WEB_PORT) ?? DEFAULT_WEB_PORT };
+  const web_port = validPort(value.web_port)
+    ? value.web_port
+    : (envPort(env.OVERLOAD_WEB_PORT) ?? DEFAULT_WEB_PORT);
+  const web_local_no_auth =
+    typeof value.web_local_no_auth === "boolean"
+      ? value.web_local_no_auth
+      : (parseBoolEnv(env.OVERLOAD_WEB_LOCAL_NO_AUTH) ?? false);
+  return { web_port, web_local_no_auth };
 }
 
 /** An unusable value is reported and ignored: a listener that refuses to start is a worse

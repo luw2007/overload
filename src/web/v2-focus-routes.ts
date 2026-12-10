@@ -1,4 +1,11 @@
 import type { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import {
+  listDispatchAttemptsForAttention,
+  reconcileUnknownAttempt,
+  reserveDispatchAttempt,
+  settleDispatchAttempt,
+} from "../control/dispatch-attempts";
 import { actOnAttention, getAttention } from "../control/store";
 import { writeHumanAnswer } from "../decision-bot/mailbox";
 import { tableExists } from "../shared/sqlite-helpers";
@@ -323,6 +330,45 @@ export async function handleFocusDecision(req: Request, deps: FocusRouteDeps): P
       });
     }
 
+    const hasDispatchLedger = tableExists(deps.db, "dispatch_attempts");
+    let reservedAttemptId: string | null = null;
+    if (hasDispatchLedger) {
+      const canonicalTarget = String(item.evidence?.canonical_target || item.approval_id || item.item_id);
+      const idempotencyKey =
+        typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()
+          ? body.idempotencyKey.trim()
+          : `${itemId}:r${item.revision}:${normalized}`;
+      const reserved = reserveDispatchAttempt(deps.db, {
+        attentionItemId: itemId,
+        idempotencyKey,
+        canonicalTarget,
+        payload: {
+          decision: normalized,
+          conclusion: item.conclusion,
+          targetVersion: item.evidence?.target_version ?? null,
+          preview: item.evidence?.preview ?? null,
+        },
+        nowMs: now,
+      });
+      if (!reserved.ok) {
+        if (reserved.reason === "inherited_unknown_locked" && item.effect_state !== "unknown") {
+          deps.db.query(
+            "UPDATE control_attention SET effect_state='unknown', effect_detail=?, updated_at=? WHERE item_id=? AND state='open'",
+          ).run(`inherited_unknown_from:${reserved.lockedAttempt.attemptId}`, now, itemId);
+        }
+        return jsonRes(
+          {
+            ok: false,
+            error: reserved.reason,
+            lockedAttemptId: reserved.lockedAttempt.attemptId,
+            effectState: "unknown",
+          },
+          409,
+        );
+      }
+      reservedAttemptId = reserved.attempt.attemptId;
+    }
+
     const nextRevision = item.revision + 1;
     const nextEvidence = {
       ...(item.evidence ?? {}),
@@ -375,13 +421,35 @@ export async function handleFocusDecision(req: Request, deps: FocusRouteDeps): P
     try {
       committed = txResult();
     } catch (txErr) {
+      if (reservedAttemptId) {
+        settleDispatchAttempt(deps.db, reservedAttemptId, {
+          state: "none",
+          errorDetail: txErr instanceof Error ? txErr.message : "tx_aborted",
+          nowMs: now,
+        });
+      }
       if (txErr instanceof Error && txErr.message === "stale_attention_cas_conflict") {
         return jsonRes({ ok: false, error: "stale_attention" }, 409);
       }
       throw txErr;
     }
     if (!committed.ok) {
+      if (reservedAttemptId) {
+        settleDispatchAttempt(deps.db, reservedAttemptId, {
+          state: "none",
+          errorDetail: committed.error,
+          nowMs: now,
+        });
+      }
       return jsonRes({ ok: false, error: committed.error }, 409);
+    }
+    if (reservedAttemptId) {
+      const extMsgId = typeof item.evidence?.external_message_id === "string" ? item.evidence.external_message_id : null;
+      settleDispatchAttempt(deps.db, reservedAttemptId, {
+        state: "confirmed",
+        externalMsgId: extMsgId,
+        nowMs: now,
+      });
     }
 
     const { cardPatched } = await patchFeishuCardBinding(deps, {
@@ -505,6 +573,10 @@ export function handleFocusList(req: Request, deps: FocusRouteDeps): Response {
       const externalMessageId =
         typeof evidenceObj?.external_message_id === "string" ? evidenceObj.external_message_id : undefined;
 
+      const clarifications = Array.isArray(evidenceObj?.clarifications) ? evidenceObj.clarifications : [];
+      const latestAttempts = effectState === "unknown" ? listDispatchAttemptsForAttention(deps.db, itemId) : [];
+      const unknownAttemptId = latestAttempts.find((a) => a.effectState === "unknown")?.attemptId;
+
       const projected = {
         id: itemId,
         category,
@@ -524,6 +596,8 @@ export function handleFocusList(req: Request, deps: FocusRouteDeps): Response {
         followUpStage: deriveFollowUpStage(rawState, effectState),
         targetDigest,
         revision: Number(row.revision ?? 1),
+        ...(clarifications.length > 0 ? { clarifications } : {}),
+        ...(unknownAttemptId ? { unknownAttemptId } : {}),
         ...(expiresAtIso ? { expiresAt: expiresAtIso } : {}),
         ...(isDeferred ? { deferUntil } : {}),
         ...(row.work_id ? { topicId: String(row.work_id) } : {}),
@@ -570,4 +644,122 @@ export function handleFocusList(req: Request, deps: FocusRouteDeps): Response {
     }
   }
   return jsonRes({ ok: true, items, doneItems }, 200);
+}
+
+const CLARIFY_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * In-place clarification on an open AttentionItem (Persona `ApprovalQuestion` / `prepared_approvals` rule):
+ * records question/answer without bumping `revision` or voiding the open approval card.
+ */
+export async function handleFocusClarify(req: Request, deps: FocusRouteDeps): Promise<Response> {
+  const auth = requireOperatorMutationAuth(req, deps.auth);
+  if (!auth.ok) return auth.response;
+  const body = await readJsonObject(req);
+  if (!body) return jsonRes({ ok: false, error: "invalid_json_body" }, 400);
+
+  const itemId = typeof body.itemId === "string" ? body.itemId.trim() : "";
+  const question = typeof body.question === "string" ? body.question.trim() : "";
+  const answer = typeof body.answer === "string" && body.answer.trim() ? body.answer.trim() : undefined;
+  if (!itemId || !question || question.length > 1000) {
+    return jsonRes({ ok: false, error: "invalid_clarification_input" }, 400);
+  }
+
+  const item = getAttention(deps.db, itemId);
+  if (!item) return jsonRes({ ok: false, error: "not_found" }, 404);
+  if (item.state !== "open") {
+    return jsonRes({ ok: false, error: "already_resolved", state: item.state }, 409);
+  }
+
+  const now = Date.now();
+  const prevList = Array.isArray(item.evidence?.clarifications)
+    ? (item.evidence.clarifications as Array<Record<string, unknown>>)
+    : [];
+  const entry = {
+    id: `clr_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+    question,
+    ...(answer ? { answer, answeredAt: new Date(now).toISOString() } : {}),
+    actor: auth.session.actor,
+    askedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + CLARIFY_WINDOW_MS).toISOString(),
+  };
+  const nextList = [...prevList.slice(-19), entry];
+  const nextEvidence = {
+    ...(item.evidence ?? {}),
+    clarifications: nextList,
+  };
+
+  // Deliberately keeps `revision` and `state='open'` untouched so Allow/Deny stay valid!
+  deps.db.query("UPDATE control_attention SET evidence=?, updated_at=? WHERE item_id=? AND state='open'").run(
+    JSON.stringify(nextEvidence),
+    now,
+    itemId,
+  );
+  deps.publishFocusEvent({ itemId, event: "clarified", clarificationId: entry.id });
+  return jsonRes({
+    ok: true,
+    itemId,
+    revision: item.revision,
+    state: item.state,
+    clarification: entry,
+    clarifications: nextList,
+  });
+}
+
+/**
+ * Operator / read-only check reconciliation for `unknown` dispatch attempts:
+ *   - `seen` -> confirms dispatch and resolves the AttentionItem cleanly
+ *   - `known_unseen` -> clears the unknown lock so the operator may safely retry
+ */
+export async function handleFocusCheckUnknown(req: Request, deps: FocusRouteDeps): Promise<Response> {
+  const auth = requireOperatorMutationAuth(req, deps.auth);
+  if (!auth.ok) return auth.response;
+  const body = await readJsonObject(req);
+  if (!body) return jsonRes({ ok: false, error: "invalid_json_body" }, 400);
+
+  const itemId = typeof body.itemId === "string" ? body.itemId.trim() : "";
+  const verdict = typeof body.verdict === "string" ? body.verdict.trim() : "";
+  const externalMsgId = typeof body.externalMsgId === "string" && body.externalMsgId.trim() ? body.externalMsgId.trim() : null;
+  if (!itemId || !["seen", "known_unseen", "still_unknown"].includes(verdict)) {
+    return jsonRes({ ok: false, error: "invalid_check_verdict" }, 400);
+  }
+
+  const item = getAttention(deps.db, itemId);
+  if (!item) return jsonRes({ ok: false, error: "not_found" }, 404);
+  const now = Date.now();
+  const explicitAttemptId = typeof body.attemptId === "string" && body.attemptId.trim() ? body.attemptId.trim() : null;
+  const attempts = listDispatchAttemptsForAttention(deps.db, itemId);
+  const targetAttemptId = explicitAttemptId ?? attempts.find((a) => a.effectState === "unknown")?.attemptId ?? null;
+  const reconciled = targetAttemptId
+    ? reconcileUnknownAttempt(deps.db, targetAttemptId, verdict as "seen" | "known_unseen" | "still_unknown", {
+        externalMsgId,
+        nowMs: now,
+      })
+    : null;
+
+  if (verdict === "seen") {
+    const nextEvidence = {
+      ...(item.evidence ?? {}),
+      checked_verdict: "seen",
+      checked_by: auth.session.actor,
+      checked_at: now,
+      ...(externalMsgId ? { external_message_id: externalMsgId } : {}),
+    };
+    deps.db.query(
+      "UPDATE control_attention SET state='resolved', effect_state='succeeded', effect_detail='reconciled_seen', revision=revision+1, evidence=?, updated_at=? WHERE item_id=?",
+    ).run(JSON.stringify(nextEvidence), now, itemId);
+  } else if (verdict === "known_unseen") {
+    const nextEvidence = {
+      ...(item.evidence ?? {}),
+      checked_verdict: "known_unseen",
+      checked_by: auth.session.actor,
+      checked_at: now,
+    };
+    deps.db.query(
+      "UPDATE control_attention SET effect_state='not_started', effect_detail='reconciled_known_unseen', evidence=?, updated_at=? WHERE item_id=? AND effect_state='unknown'",
+    ).run(JSON.stringify(nextEvidence), now, itemId);
+  }
+
+  deps.publishFocusEvent({ itemId, event: "unknown_reconciled", verdict });
+  return jsonRes({ ok: true, itemId, verdict, attempt: reconciled });
 }

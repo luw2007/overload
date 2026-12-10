@@ -55,7 +55,10 @@ function seedLedger(): string {
   return path;
 }
 
-async function runningServer(path: string, options: { controlPath?: string; policyPath?: string; actor?: string } = {}) {
+async function runningServer(
+  path: string,
+  options: { controlPath?: string; policyPath?: string; actor?: string; localNoAuth?: boolean } = {},
+) {
   const root = join(path, "..");
   writeFileSync(join(root, "host"), "local\n");
   const resolvedControlPath = options.controlPath ?? process.env.OVERLOAD_ANSWERS_PATH ?? join(root, "control.db");
@@ -196,6 +199,31 @@ describe("web API", () => {
         headers: { "content-type": "application/json", "sec-fetch-site": "cross-site", origin: base, authorization: auth.authorization },
         body: JSON.stringify({ key: "k", value: "v" }),
       })).status).toBe(403);
+    });
+
+    test("localNoAuth allows direct loopback requests without token while blocking cross-site/proxy/evil-origin", async () => {
+      const { base } = await runningServer(seedLedger(), { localNoAuth: true });
+      expect((await fetch(`${base}/api/plugins`)).status).toBe(200);
+      expect((await fetch(`${base}/api/v2/selection/chips`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: base },
+        body: JSON.stringify({ panel: "focus", text: "hello" }),
+      })).status).toBe(201);
+
+      expect((await fetch(`${base}/api/plugins`, {
+        headers: { "sec-fetch-site": "cross-site" },
+      })).status).toBe(401);
+      expect((await fetch(`${base}/api/plugins`, {
+        headers: { "x-forwarded-for": "1.2.3.4" },
+      })).status).toBe(401);
+      expect((await fetch(`${base}/api/plugins`, {
+        headers: { origin: "https://evil.example" },
+      })).status).toBe(401);
+      expect((await fetch(`${base}/api/v2/selection/chips`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://evil.example" },
+        body: JSON.stringify({ panel: "focus", text: "hello" }),
+      })).status).toBe(401);
     });
   });
 });
