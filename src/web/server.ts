@@ -56,7 +56,8 @@ export const DEFAULT_WEB_PORT = 4173;
 export { WEB_OPERATOR_COOKIE, type WebConfig };
 
 const DEFAULT_STATIC_ROOT = fileURLToPath(new URL("./static/", import.meta.url));
-const WORKBENCH_PAGE_ROUTE_RE = /^\/(?:focus|topics|memory|governance|dashboard)(?:\/.*)?$/;
+const WORKBENCH_PAGE_ROUTE_RE = /^\/(?:focus|topics|works|memory|governance|dashboard|plugins)(?:\/.*)?$/;
+const PLUGIN_SIDECAR_PATH_RE = /^\/plugins\/[^/]+\/sidecar(?:\/|$)/;
 const TAKEOVER_PATH_RE = /^\/takeover\/([^/]+)(\/.*)?$/;
 
 export async function loadWebConfig(
@@ -322,8 +323,11 @@ export function createOverloadV2WebHandler(
         return serveStaticUnderRoot(staticRoot, sub);
       }
 
-      // 3. INV-08: GET / and 4-tab workbench entry routes NEVER emit Set-Cookie
-      if (request.method === "GET" && (pathname === "/" || WORKBENCH_PAGE_ROUTE_RE.test(pathname))) {
+      // 3. INV-08: GET / and workbench SPA routes NEVER emit Set-Cookie (preserve /plugins/:id/sidecar/* for plugin proxy)
+      if (
+        request.method === "GET" &&
+        (pathname === "/" || (WORKBENCH_PAGE_ROUTE_RE.test(pathname) && !PLUGIN_SIDECAR_PATH_RE.test(pathname)))
+      ) {
         const indexPath = join(staticRoot, "index.html");
         if (!existsSync(indexPath)) return jsonResponse({ error: "index_not_found" }, 404);
         return new Response(readFileSync(indexPath), {

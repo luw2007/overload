@@ -12,6 +12,7 @@ export function createPluginsController({
   getShellState,
   updateShell,
   render,
+  syncUrl,
   showToast,
   enterAuthGate,
   errorText,
@@ -69,6 +70,7 @@ export function createPluginsController({
       }
       updateShell();
       render();
+      syncUrl?.({ push: false });
       if (pluginsState.activeSubtab === "pages" && pluginsState.selectedPluginId) {
         const sid = pluginsState.selectedPluginId;
         void loadPage(sid, pluginsState.activePageIds[sid], { force: reloadPage });
@@ -132,7 +134,9 @@ export function createPluginsController({
   async function handleClick(action, target) {
     if (action === "select-plugin" && target.dataset.pluginId) {
       pluginsState.selectedPluginId = target.dataset.pluginId;
+      updateShell({ activeTargetId: target.dataset.pluginId });
       render();
+      syncUrl?.({ push: true });
       if (pluginsState.activeSubtab === "pages") {
         void loadPage(target.dataset.pluginId, pluginsState.activePageIds[target.dataset.pluginId]);
       }
@@ -141,6 +145,7 @@ export function createPluginsController({
     if (action === "plugin-subtab" && target.dataset.subtab) {
       pluginsState.activeSubtab = target.dataset.subtab;
       render();
+      syncUrl?.({ push: true });
       if (target.dataset.subtab === "pages" && pluginsState.selectedPluginId) {
         const sid = pluginsState.selectedPluginId;
         void loadPage(sid, pluginsState.activePageIds[sid]);
@@ -148,6 +153,8 @@ export function createPluginsController({
       return true;
     }
     if (action === "plugin-select-page" && target.dataset.pluginId && target.dataset.pageId) {
+      pluginsState.activePageIds[target.dataset.pluginId] = target.dataset.pageId;
+      syncUrl?.({ push: true });
       void loadPage(target.dataset.pluginId, target.dataset.pageId);
       return true;
     }

@@ -3,8 +3,6 @@ import { createSelectionChipBus, createV2ApiClient } from "./api-client.js";
 import {
   createWorkbenchShellState,
   getPaletteCommands,
-  MAX_SELECTION_CHIPS,
-  resolveDeepLinkFocus,
   WorkbenchShellVNode,
 } from "./shell.js";
 import { isRealDomElement, render as vdomRender, renderToString } from "./vendor/preact-lite.js";
@@ -13,21 +11,10 @@ import { GovernanceViewVNode } from "./views/governance.js";
 import { MemoryViewVNode } from "./views/memory.js";
 import { PluginsViewVNode } from "./views/plugins.js";
 import { createPluginsController } from "./plugins-controller.js";
+import { createSelectionController } from "./selection-controller.js";
 import { createWorkstreamController, filterWorkstreamItems } from "./workstream-controller.js";
-import { captureTopicSelectionChip, TopicsViewVNode } from "./views/topics.js";
-
-function mapServerChip(c) {
-  return {
-    id: c.chipId,
-    kind: c.panel || "snippet",
-    label: c.label || c.panel || c.chipId,
-    text: c.text || "",
-    mention: c.mentionTag,
-    sourcePane: c.panel || "unknown",
-    topicId: c.sourceRef,
-    createdAt: c.createdAt,
-  };
-}
+import { parseWorkbenchRoute, syncBrowserUrl } from "./router.js";
+import { TopicsViewVNode } from "./views/topics.js";
 
 function errorText(err, fallback) {
   if (err && typeof err.message === "string" && err.message.trim()) return err.message.trim();
@@ -36,17 +23,19 @@ function errorText(err, fallback) {
 
 export function bootWorkbench({
   root = globalThis.document?.getElementById("workbench-root"),
+  pathname = globalThis.location?.pathname ?? "/",
   search = globalThis.location?.search ?? "",
+  historyImpl = globalThis.history,
   fetchImpl = globalThis.fetch,
   eventSourceCtor = globalThis.EventSource,
 } = {}) {
   const api = createV2ApiClient(fetchImpl, { eventSourceCtor });
   const chipBus = createSelectionChipBus();
-  const deepLink = resolveDeepLinkFocus(search);
+  const initialRoute = parseWorkbenchRoute(pathname, search);
   const liveDom = isRealDomElement(root);
 
-  let shellState = createWorkbenchShellState(search || "focus", {
-    activeTargetId: deepLink.targetId,
+  let shellState = createWorkbenchShellState(initialRoute.tab, {
+    activeTargetId: initialRoute.targetId,
     chips: chipBus.getChips(),
     sseStatus: "connecting",
   });
@@ -55,7 +44,6 @@ export function bootWorkbench({
   let focusStateVersion = 0;
   const inFlightFocusIds = new Set();
   let lastRetryFn = null;
-  let cachedSelection = { text: "", topicId: null };
   let bootWatchdog = null;
   let sseSub = null;
   const themeRoot = globalThis.document?.documentElement;
@@ -68,21 +56,26 @@ export function bootWorkbench({
     topics: [],
     works: [],
     workDetail: null,
-    workFilter: "all",
-    activeSubView: "timeline",
+    workFilter: initialRoute.workFilter,
+    activeSubView: initialRoute.workSubView,
     createFormOpen: false,
     timeline: [],
     evidence: null,
     selectionPopover: null,
-    memory: { resource: "profile", docKey: "profile/owner", revision: 1, documents: [] },
-    governance: {},
+    memory: {
+      resource: initialRoute.tab === "memory" && initialRoute.targetId ? initialRoute.targetId.split("/")[0] || "profile" : "profile",
+      docKey: (initialRoute.tab === "memory" && initialRoute.targetId) || "profile/owner",
+      revision: 1,
+      documents: [],
+    },
+    governance: { filter: initialRoute.governanceFilter },
     plugins: {
       plugins: [],
       pluginsDir: "",
       pluginErrors: [],
-      selectedPluginId: shellState.activeTab === "plugins" ? deepLink.targetId : null,
-      activeSubtab: "pages",
-      activePageIds: {},
+      selectedPluginId: initialRoute.pluginId,
+      activeSubtab: initialRoute.pluginSubtab,
+      activePageIds: initialRoute.pluginId && initialRoute.pluginPageId ? { [initialRoute.pluginId]: initialRoute.pluginPageId } : {},
       pageMarkets: {},
       pagePayloads: {},
       pageErrors: {},
@@ -162,7 +155,7 @@ export function bootWorkbench({
           timeline: paneData.timeline,
           evidence: paneData.evidence,
           chips: chipBus.getChips(),
-          selectedText: cachedSelection.text,
+          selectedText: selectionCtrl.getSelectedText(),
           selectionPopover: paneData.selectionPopover,
         });
       case "memory":
@@ -212,18 +205,6 @@ export function bootWorkbench({
     showToast(`${label}：${errorText(err, "请求异常")}`, { retry });
   }
 
-  async function refreshSelectionChips() {
-    if (typeof fetchImpl !== "function") return;
-    try {
-      const res = await api.listSelectionChips();
-      if (Array.isArray(res?.chips)) {
-        chipBus.syncFromServer(res.chips.map(mapServerChip));
-      }
-    } catch (err) {
-      refreshError(err, "同步选区芯片失败", refreshSelectionChips);
-    }
-  }
-
   async function checkMemoryPreConflict() {
     if (typeof fetchImpl !== "function") return;
     try {
@@ -247,12 +228,33 @@ export function bootWorkbench({
     }
   }
 
+  function syncUrl({ push = false } = {}) {
+    if (!liveDom) return;
+    const pid = paneData.plugins.selectedPluginId;
+    syncBrowserUrl(
+      {
+        activeTab: shellState.activeTab,
+        activeTargetId: shellState.activeTargetId,
+        openedFocusId: focusState.openedItemId,
+        workSubView: paneData.activeSubView,
+        workFilter: paneData.workFilter,
+        memoryDocKey: paneData.memory.docKey,
+        governanceFilter: paneData.governance.filter,
+        pluginId: pid,
+        pluginSubtab: paneData.plugins.activeSubtab,
+        pluginPageId: pid ? paneData.plugins.activePageIds[pid] : null,
+      },
+      { push, historyImpl },
+    );
+  }
+
   const pluginsCtrl = createPluginsController({
     api,
     pluginsState: paneData.plugins,
     getShellState: () => shellState,
     updateShell,
     render,
+    syncUrl,
     showToast,
     enterAuthGate,
     errorText,
@@ -265,7 +267,23 @@ export function bootWorkbench({
     setTab: (tab, id) => setTab(tab, id),
     refreshTopics: () => refreshPane("topics"),
     render,
+    syncUrl,
     showToast,
+    errorText,
+  });
+  const selectionCtrl = createSelectionController({
+    api,
+    chipBus,
+    paneData,
+    root,
+    liveDom,
+    fetchImpl,
+    getShellState: () => shellState,
+    setTab: (tab, id) => setTab(tab, id),
+    refreshTopics: () => refreshPane("topics"),
+    render,
+    showToast,
+    refreshError,
     errorText,
   });
   const refreshPlugins = (opts) => pluginsCtrl.refresh(opts);
@@ -300,6 +318,7 @@ export function bootWorkbench({
           paneData.evidence = res.evidence ?? null;
           updateShell({ activeTargetId: shellState.activeTargetId || res.activeWorkId || res.activeTopicId });
           render();
+          syncUrl({ push: false });
         }
       } else if (tab === "memory") {
         const docKey = requestedId || paneData.memory.docKey;
@@ -315,6 +334,7 @@ export function bootWorkbench({
           };
           updateShell({ activeTargetId: res.docKey || shellState.activeTargetId });
           render();
+          syncUrl({ push: false });
         }
       } else if (tab === "governance") {
         const res = await api.getGovernance();
@@ -340,13 +360,13 @@ export function bootWorkbench({
     }
   }
 
-  function setTab(tab, targetId = null) {
+  function setTab(tab, targetId = null, { push = true } = {}) {
     const nextBadges = { ...shellState.badges };
     if (tab !== "focus") nextBadges[tab] = 0;
     if (tab === "topics" && (shellState.activeTab !== tab || targetId !== shellState.activeTargetId)) {
       paneData.timeline = [];
       paneData.evidence = null;
-      cachedSelection = { text: "", topicId: null };
+      selectionCtrl.resetSelection();
     }
     if (tab === "topics") nextBadges.topic = 0;
     paneData.selectionPopover = null;
@@ -359,6 +379,7 @@ export function bootWorkbench({
       paletteSelectedIndex: 0,
     });
     render();
+    syncUrl({ push });
     if (!shellState.authRequired) void refreshPane(tab);
   }
 
@@ -423,63 +444,6 @@ export function bootWorkbench({
     render();
   });
 
-  async function handleCaptureSelection(topicId) {
-    if (chipBus.size >= MAX_SELECTION_CHIPS) {
-      showToast(`选区芯片已达上限（最多 ${MAX_SELECTION_CHIPS} 枚），请先移除或清空后再捕获`, { tone: "warn" });
-      return;
-    }
-    const liveSel = globalThis.window?.getSelection?.()?.toString().trim();
-    const activeTopic = paneData.topics.find((t) => t.id === (topicId || cachedSelection.topicId || shellState.activeTargetId)) || paneData.topics[0];
-    const fallbackText = liveSel || cachedSelection.text || activeTopic?.summary || activeTopic?.title || `Selected from ${shellState.activeTab}`;
-    if (!fallbackText) return;
-
-    paneData.selectionPopover = null;
-    cachedSelection = { text: "", topicId: null };
-    let localChip = null;
-    if (activeTopic && shellState.activeTab === "topics") {
-      localChip = captureTopicSelectionChip(activeTopic, fallbackText, { bus: chipBus });
-    }
-    try {
-      const saved = await api.saveSelectionChip({
-        panel: shellState.activeTab,
-        text: fallbackText,
-        sourceRef: activeTopic?.id || shellState.activeTargetId || undefined,
-        label: activeTopic?.title || shellState.activeTab,
-      });
-      if (saved?.chip) {
-        const serverChip = mapServerChip(saved.chip);
-        if (localChip && localChip.id !== serverChip.id) {
-          chipBus.removeChip(localChip.id);
-        }
-        chipBus.addChip(serverChip);
-      }
-    } catch (err) {
-      showToast(`保存选区芯片失败：${errorText(err, "请求异常")}`, {
-        retry: () => void handleCaptureSelection(topicId),
-      });
-    }
-  }
-
-  async function handleComposeChips() {
-    const chips = chipBus.getChips();
-    if (chips.length === 0) return;
-    const topicId = (shellState.activeTab === "topics" && shellState.activeTargetId)
-      || chips.find((c) => c.sourcePane === "topics" && c.topicId)?.topicId || paneData.topics[0]?.id;
-    if (!topicId) return showToast("请先选择一个专题，再组合发送芯片", { tone: "warn" });
-    if (shellState.activeTab !== "topics") setTab("topics", topicId);
-    try {
-      const composed = await api.composeSelection({ chipIds: chips.map((c) => c.id) });
-      if (!composed?.composedText) return;
-      await api.continueTopic(topicId, { prompt: composed.composedText });
-      showToast("已将组合芯片发送至专题继续推进", { tone: "ok" });
-      if (shellState.activeTab === "topics") void refreshPane("topics");
-    } catch (err) {
-      showToast(`组合发送芯片失败：${errorText(err, "请求异常")}`, {
-        retry: () => void handleComposeChips(),
-      });
-    }
-  }
-
   function inferMemoryResource(docKey) {
     const matched = (paneData.memory.documents || []).find(
       (d) => d && (d.docKey === docKey || `${d.resource}/${d.id}` === docKey),
@@ -526,8 +490,8 @@ export function bootWorkbench({
     } else {
       updateShell({ paletteOpen: false, paletteQuery: "", paletteSelectedIndex: 0 });
       render();
-      if (cmd.action === "capture-selection-chip") void handleCaptureSelection(cmd.targetId);
-      if (cmd.action === "compose-chips") void handleComposeChips();
+      if (cmd.action === "capture-selection-chip") void selectionCtrl.handleCaptureSelection(cmd.targetId);
+      if (cmd.action === "compose-chips") void selectionCtrl.handleComposeChips();
       if (cmd.action === "clear-chips") {
         const chips = chipBus.getChips();
         chipBus.clear();
@@ -536,34 +500,9 @@ export function bootWorkbench({
     }
   }
 
-  function updateFloatingSelectionPopover() {
-    if (!liveDom || shellState.activeTab !== "topics") return;
-    const sel = globalThis.window?.getSelection?.();
-    const text = String(sel?.toString?.() ?? "").trim();
-    if (!text || !sel || sel.rangeCount === 0) {
-      if (paneData.selectionPopover?.visible) {
-        paneData.selectionPopover = null;
-        render();
-      }
-      return;
-    }
-    const topicsHost = root.querySelector?.('[data-view="topics-3pane"]');
-    const anchorNode = sel.anchorNode;
-    if (topicsHost && anchorNode && !topicsHost.contains(anchorNode)) return;
-    const range = sel.getRangeAt(0);
-    const rect = range.getBoundingClientRect?.();
-    if (!rect || (rect.width === 0 && rect.height === 0)) return;
-    const vw = globalThis.window?.innerWidth || 1200;
-    const x = Math.min(Math.max(110, rect.left + rect.width / 2), vw - 110);
-    const y = Math.max(70, rect.top);
-    cachedSelection = { text, topicId: shellState.activeTargetId || paneData.topics[0]?.id || null };
-    paneData.selectionPopover = { visible: true, x, y, ...cachedSelection };
-    render();
-  }
-
   const onDocumentMouseUp = (ev) => {
     if (ev?.target?.closest?.('[data-component="selection-popover"]')) return;
-    updateFloatingSelectionPopover();
+    selectionCtrl.updateFloatingSelectionPopover();
   };
 
   if (liveDom) globalThis.document?.addEventListener?.("mouseup", onDocumentMouseUp);
@@ -656,6 +595,7 @@ export function bootWorkbench({
       } else if (action === "filter-governance") {
         paneData.governance.filter = target.dataset.filter;
         render();
+        syncUrl({ push: true });
       } else if (action === "jump-topic") setTab("topics", target.dataset.topicId);
       else if (action === "jump-governance") setTab("governance");
       else if (action === "open-topic-memory") openMemory(`topics/${target.dataset.topicId}`);
@@ -691,6 +631,7 @@ export function bootWorkbench({
         else target.focus?.({ preventScroll: true });
         updateShell({ activeTargetId: action === "open" || keepOpened ? target.dataset.itemId : null });
         render();
+        syncUrl({ push: true });
       } else if (action === "approve" || action === "deny" || action === "defer") {
         void submitFocusDecision(target.dataset.itemId, action);
       } else if (action === "reload-memory-latest") {
@@ -820,8 +761,11 @@ export function bootWorkbench({
     if (next !== focusState) {
       ev.preventDefault?.();
       focusState = next;
-      if (shellState.activeTargetId) updateShell({ activeTargetId: ev.key === "Enter" ? next.openedItemId : null });
+      if (shellState.activeTargetId || ev.key === "Enter") {
+        updateShell({ activeTargetId: ev.key === "Enter" ? next.openedItemId : null });
+      }
       render();
+      if (ev.key === "Enter") syncUrl({ push: true });
     }
   };
 
@@ -879,10 +823,30 @@ export function bootWorkbench({
 
   function startSession() {
     connectSse();
-    void refreshSelectionChips();
+    void selectionCtrl.refreshSelectionChips();
     if (shellState.activeTab !== "focus") void refreshPane("focus");
     void refreshPane(shellState.activeTab);
   }
+  const onPopState = () => {
+    const route = parseWorkbenchRoute(globalThis.location?.pathname, globalThis.location?.search);
+    paneData.workFilter = route.workFilter;
+    paneData.activeSubView = route.workSubView;
+    paneData.governance.filter = route.governanceFilter;
+    if (route.tab === "memory" && route.targetId) {
+      paneData.memory = { ...paneData.memory, resource: inferMemoryResource(route.targetId), docKey: route.targetId };
+    }
+    if (route.tab === "plugins") {
+      if (route.pluginId) paneData.plugins.selectedPluginId = route.pluginId;
+      paneData.plugins.activeSubtab = route.pluginSubtab;
+      if (route.pluginId && route.pluginPageId) paneData.plugins.activePageIds[route.pluginId] = route.pluginPageId;
+    }
+    if (route.tab === "focus") {
+      focusState = Object.freeze({ ...focusState, openedItemId: route.targetId });
+    }
+    setTab(route.tab, route.targetId, { push: false });
+  };
+  if (liveDom) globalThis.window?.addEventListener?.("popstate", onPopState);
+  syncUrl({ push: false });
   startSession();
   render();
   return {
@@ -894,6 +858,7 @@ export function bootWorkbench({
     destroy: () => {
       if (bootWatchdog) clearTimeout(bootWatchdog);
       if (liveDom) globalThis.document?.removeEventListener?.("mouseup", onDocumentMouseUp);
+      if (liveDom) globalThis.window?.removeEventListener?.("popstate", onPopState);
       globalThis.window?.removeEventListener?.("keydown", onWindowKeyDown);
       sseSub?.close?.();
     },

@@ -17,7 +17,7 @@ export function filterWorkstreamItems(paneData) {
   return raw;
 }
 
-export function createWorkstreamController({ api, paneData, chipBus, root, setTab, refreshTopics, render, showToast, errorText }) {
+export function createWorkstreamController({ api, paneData, chipBus, root, setTab, refreshTopics, render, syncUrl, showToast, errorText }) {
   async function handleSubmit(form, ev) {
     if (form?.dataset?.form !== "create-work") return false;
     ev.preventDefault();
@@ -43,11 +43,13 @@ export function createWorkstreamController({ api, paneData, chipBus, root, setTa
     if (action === "filter-work-kind") {
       paneData.workFilter = target.dataset.workFilter || "all";
       render();
+      syncUrl?.({ push: true });
       return true;
     }
     if (action === "select-work-subview") {
       paneData.activeSubView = target.dataset.subview || "timeline";
       render();
+      syncUrl?.({ push: true });
       return true;
     }
     if (action === "toggle-create-work") {
