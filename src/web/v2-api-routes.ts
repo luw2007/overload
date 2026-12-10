@@ -587,6 +587,7 @@ function handleFocusList(req: Request, ctx: V2ApiRouteContext): Response {
       const category = rawUrgency === "now" || rawUrgency === "urgent" ? "now" : "gate";
       const deferUntil = row.defer_until !== null && row.defer_until !== undefined ? Number(row.defer_until) : null;
       const isDeferred = deferUntil !== null && Number.isFinite(deferUntil) && deferUntil > now;
+      const createdAtIso = row.created_at ? new Date(Number(row.created_at)).toISOString() : undefined;
       items.push({
         id: String(row.item_id),
         category,
@@ -596,13 +597,13 @@ function handleFocusList(req: Request, ctx: V2ApiRouteContext): Response {
         revision: Number(row.revision ?? 1),
         ...(isDeferred ? { deferUntil } : {}),
         ...(row.work_id ? { topicId: String(row.work_id) } : {}),
-        ...(row.created_at ? { waitingSince: new Date(Number(row.created_at)).toISOString() } : {}),
+        ...(createdAtIso ? { createdAt: createdAtIso, waitingSince: createdAtIso } : {}),
       });
     }
   }
   if (tableExists(ctx.db, "proactive_tasks")) {
     const rows = ctx.db.query<Record<string, unknown>, []>(
-      "SELECT id, title, description, status, next_run_at, updated_at FROM proactive_tasks WHERE status IN ('waiting_human', 'waiting_approval', 'blocked', 'paused', 'retry_wait') ORDER BY updated_at DESC LIMIT 30",
+      "SELECT id, title, description, status, next_run_at, created_at, updated_at FROM proactive_tasks WHERE status IN ('waiting_human', 'waiting_approval', 'blocked', 'paused', 'retry_wait') ORDER BY updated_at DESC LIMIT 30",
     ).all();
     for (const row of rows) {
       const taskStatus = String(row.status || "");
@@ -615,6 +616,7 @@ function handleFocusList(req: Request, ctx: V2ApiRouteContext): Response {
         title: String(row.title || row.id),
         summary: String(row.description || ""),
         status: isDeferred ? "deferred" : "pending",
+        ...(row.created_at ? { createdAt: String(row.created_at) } : {}),
         ...(row.updated_at ? { waitingSince: String(row.updated_at) } : {}),
       });
     }

@@ -292,6 +292,8 @@ describe("v2/views/focus: keyboard workflow state machine & rendering", () => {
     expect(html).toContain('data-item-id="gate-1"');
     expect(html).toContain('data-focused="true"');
     expect(html).toContain('data-focus-detail="gate-1"');
+    expect(html).toContain("v2-focus-item__time");
+    expect(html).toContain("2026-12-02 16:40");
     expect(html).not.toContain("<script>alert(1)</script>");
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
   });

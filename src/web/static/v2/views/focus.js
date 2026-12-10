@@ -52,8 +52,9 @@ function isStaleOrHighRisk(item) {
   if (item.category === "gate" && (item.riskLevel === "high" || item.riskLevel === "critical")) {
     return true;
   }
-  if (item.waitingSince) {
-    const ts = Date.parse(item.waitingSince);
+  const timeRef = item.createdAt || item.waitingSince;
+  if (timeRef) {
+    const ts = Date.parse(timeRef);
     if (Number.isFinite(ts) && Date.now() - ts >= STALE_THRESHOLD_MS) {
       return true;
     }
@@ -94,6 +95,7 @@ function normalizeFocusItem(raw, index) {
     topicId: raw?.topicId ? String(raw.topicId) : undefined,
     dueAt: raw?.dueAt ? String(raw.dueAt) : undefined,
     mode: raw?.mode ? String(raw.mode) : category === "upcoming" ? "reminder" : undefined,
+    createdAt: raw?.createdAt ? String(raw.createdAt) : undefined,
     waitingSince: raw?.waitingSince ? String(raw.waitingSince) : undefined,
     detail: raw?.detail ? String(raw.detail) : undefined,
   });
@@ -211,6 +213,27 @@ function renderItemMetaBadgesVNode(item) {
       badges.push(h("span", { key: "due", class: "v2-badge v2-badge--mono", title: item.dueAt }, formatTimestamp(item.dueAt)));
     }
   }
+  const displayTime = item.createdAt || item.waitingSince;
+  if (displayTime && (item.category !== "upcoming" || !item.dueAt)) {
+    const createdFmt = item.createdAt ? formatTimestamp(item.createdAt) : "";
+    const waitingFmt = item.waitingSince ? formatTimestamp(item.waitingSince) : "";
+    const timeTitle =
+      item.createdAt && item.waitingSince && createdFmt !== waitingFmt
+        ? `创建: ${createdFmt} · 更新: ${waitingFmt}`
+        : displayTime;
+    badges.push(
+      h(
+        "time",
+        {
+          key: "time",
+          class: "v2-badge v2-badge--mono v2-focus-item__time",
+          dateTime: displayTime,
+          title: timeTitle,
+        },
+        formatTimestamp(displayTime),
+      ),
+    );
+  }
   badges.push(
     h("span", { key: "status", class: `v2-status v2-status--${item.status}` }, STATUS_LABELS[item.status] || item.status),
   );
@@ -294,8 +317,9 @@ function renderDetailDrawerVNode(state) {
       h("span", { class: "v2-badge" }, meta.badge),
     ),
     h("p", { class: "v2-focus-detail__body" }, item.detail || item.summary || "无附加详情"),
-    item.waitingSince ? h("div", { class: "v2-focus-detail__meta" }, "挂起时间: ", h("time", { title: item.waitingSince }, formatTimestamp(item.waitingSince))) : null,
-    item.dueAt ? h("div", { class: "v2-focus-detail__meta" }, "计划触发: ", h("time", { title: item.dueAt }, formatTimestamp(item.dueAt))) : null,
+    item.createdAt ? h("div", { class: "v2-focus-detail__meta" }, "创建时间: ", h("time", { dateTime: item.createdAt, title: item.createdAt }, formatTimestamp(item.createdAt))) : null,
+    item.waitingSince && item.waitingSince !== item.createdAt ? h("div", { class: "v2-focus-detail__meta" }, "挂起时间: ", h("time", { dateTime: item.waitingSince, title: item.waitingSince }, formatTimestamp(item.waitingSince))) : null,
+    item.dueAt ? h("div", { class: "v2-focus-detail__meta" }, "计划触发: ", h("time", { dateTime: item.dueAt, title: item.dueAt }, formatTimestamp(item.dueAt))) : null,
     renderInspectorLinksVNode(item),
   );
 }
@@ -320,8 +344,9 @@ function renderInspectorPreviewVNode(activeItem) {
       h("span", { class: "v2-badge" }, meta.badge),
     ),
     h("p", { class: "v2-focus-detail__body" }, activeItem.summary || activeItem.detail || "按 Enter 展开完整决策依据"),
-    activeItem.waitingSince ? h("div", { class: "v2-focus-detail__meta" }, "挂起时间: ", h("time", { title: activeItem.waitingSince }, formatTimestamp(activeItem.waitingSince))) : null,
-    activeItem.dueAt ? h("div", { class: "v2-focus-detail__meta" }, "计划触发: ", h("time", { title: activeItem.dueAt }, formatTimestamp(activeItem.dueAt))) : null,
+    activeItem.createdAt ? h("div", { class: "v2-focus-detail__meta" }, "创建时间: ", h("time", { dateTime: activeItem.createdAt, title: activeItem.createdAt }, formatTimestamp(activeItem.createdAt))) : null,
+    activeItem.waitingSince && activeItem.waitingSince !== activeItem.createdAt ? h("div", { class: "v2-focus-detail__meta" }, "挂起时间: ", h("time", { dateTime: activeItem.waitingSince, title: activeItem.waitingSince }, formatTimestamp(activeItem.waitingSince))) : null,
+    activeItem.dueAt ? h("div", { class: "v2-focus-detail__meta" }, "计划触发: ", h("time", { dateTime: activeItem.dueAt, title: activeItem.dueAt }, formatTimestamp(activeItem.dueAt))) : null,
     h(
       "div",
       { class: "v2-focus-detail__actions" },
