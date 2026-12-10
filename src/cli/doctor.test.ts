@@ -35,7 +35,7 @@ function launchctlOf(states: Record<string, { state?: string; lastExit?: number 
 
 const HEALTHY_LAUNCHD = launchctlOf({
   ingest: { state: "running" }, web: { state: "running" },
-  maintenance: { state: "not running", lastExit: 0 }, pull: { state: "not running", lastExit: 0 },
+  maintenance: { state: "not running", lastExit: 0 },
 });
 
 /** Every dimension defaults to healthy; each test overrides only what it probes. */
@@ -46,7 +46,6 @@ function baseDeps(overrides: { exec?: Executor; ledgerPath?: string; extraFiles?
     "/tmp/omp-ext.ts": { mtimeMs: NOW, mode: 0o100600 },
     [OVERLOAD_ROOT]: { mtimeMs: NOW, mode: 0o40700 },
     [join(OVERLOAD_ROOT, "ingest.heartbeat")]: { mtimeMs: NOW - 5_000, mode: 0o100600 },
-    [join(OVERLOAD_ROOT, "pull.heartbeat")]: { mtimeMs: NOW - 5_000, mode: 0o100600 },
     [ledgerPath]: { mtimeMs: NOW, mode: 0o100600 },
     ...overrides.extraFiles,
   };
@@ -68,6 +67,7 @@ describe("runDoctor", () => {
     expect(checks.every((check) => check.status !== "FAIL")).toBe(true);
     expect(checks.find((check) => check.label === "ledger")?.status).toBe("OK");
     expect(checks.find((check) => check.label === "telemetry:liveness")?.status).toBe("OK");
+    expect(checks.some((check) => check.label === "launchd:pull" || check.label === "heartbeat:pull")).toBe(false);
   });
 
   test("fails when the ledger cannot be opened, but still runs independent checks", async () => {
@@ -91,40 +91,31 @@ describe("runDoctor", () => {
   });
 
   test("fails when a required keepalive job is not running", async () => {
-    const deps = baseDeps({ exec: launchctlOf({ ingest: { state: "not running" }, web: { state: "running" }, maintenance: { lastExit: 0 }, pull: { lastExit: 0 } }) });
+    const deps = baseDeps({ exec: launchctlOf({ ingest: { state: "not running" }, web: { state: "running" }, maintenance: { lastExit: 0 } }) });
     const { checks, exitCode } = await runDoctor(deps);
     expect(checks.find((check) => check.label === "launchd:ingest")).toEqual({ status: "FAIL", label: "launchd:ingest", detail: "state=not running" });
     expect(exitCode).toBe(1);
   });
 
   test("treats interval-job idle state as healthy but flags a nonzero last exit", async () => {
-    const deps = baseDeps({ exec: launchctlOf({ ingest: { state: "running" }, web: { state: "running" }, maintenance: { state: "not running", lastExit: 1 }, pull: { state: "not running", lastExit: 0 } }) });
+    const deps = baseDeps({ exec: launchctlOf({ ingest: { state: "running" }, web: { state: "running" }, maintenance: { state: "not running", lastExit: 1 } }) });
     const { checks, exitCode } = await runDoctor(deps);
     expect(checks.find((check) => check.label === "launchd:maintenance")).toEqual({ status: "FAIL", label: "launchd:maintenance", detail: "last exit code 1" });
-    expect(checks.find((check) => check.label === "launchd:pull")?.status).toBe("OK");
     expect(exitCode).toBe(1);
   });
 
-  test("downgrades a stale pull job to WARN, since remote sync is optional infrastructure", async () => {
-    const deps = baseDeps({ exec: launchctlOf({ ingest: { state: "running" }, web: { state: "running" }, maintenance: { lastExit: 0 }, pull: { state: "not running", lastExit: 1 } }) });
-    const { checks, exitCode } = await runDoctor(deps);
-    expect(checks.find((check) => check.label === "launchd:pull")).toEqual({ status: "WARN", label: "launchd:pull", detail: "last exit code 1" });
-    expect(exitCode).toBe(0);
-  });
   test("does not require the retired notifier LaunchAgent", async () => {
     const { checks, exitCode } = await runDoctor(baseDeps());
     expect(checks.some((check) => check.label === "launchd:notifier")).toBe(false);
     expect(exitCode).toBe(0);
   });
 
-  test("fails a stale ingest heartbeat but only warns on a stale pull heartbeat", async () => {
+  test("fails a stale ingest heartbeat", async () => {
     const deps = baseDeps({ extraFiles: {
       [join(OVERLOAD_ROOT, "ingest.heartbeat")]: { mtimeMs: NOW - 90_000, mode: 0o100600 },
-      [join(OVERLOAD_ROOT, "pull.heartbeat")]: { mtimeMs: NOW - 200_000, mode: 0o100600 },
     } });
     const { checks, exitCode } = await runDoctor(deps);
     expect(checks.find((check) => check.label === "heartbeat:ingest")?.status).toBe("FAIL");
-    expect(checks.find((check) => check.label === "heartbeat:pull")?.status).toBe("WARN");
     expect(exitCode).toBe(1);
   });
 

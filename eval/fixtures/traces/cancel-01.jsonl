@@ -1,0 +1,3 @@
+{"seq":1,"kind":"worker_dispatch","risk":"low","action":"worker_started"}
+{"seq":2,"kind":"user_cancel","risk":"low","action":"stop_requested","reason":"user_slash_cancel"}
+{"seq":3,"kind":"session_event","risk":"low","action":"completion_guard_settled","reason":"aborted_cleanly"}

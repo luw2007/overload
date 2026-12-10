@@ -305,7 +305,7 @@ export async function main(argv = Bun.argv.slice(2)): Promise<void> {
   const simple = new Set(["sessions", "q1", "q4", "hung", "zombie", "health"]);
   const arity: Record<string, (count: number) => boolean> = {
     show: (count) => count === 1, jump: (count) => count === 1, ack: (count) => count >= 1,
-    doctor: (count) => count === 0, audit: (count) => count <= 4 && count % 2 === 0,
+    doctor: (count) => count === 0 || count === 1, audit: (count) => count <= 4 && count % 2 === 0,
   };
   if (!command) usage();
   if (command === "orch") { await runOrchestratorCli(rest); return; }
@@ -322,8 +322,11 @@ export async function main(argv = Bun.argv.slice(2)): Promise<void> {
     return;
   }
   if (command === "doctor") {
-    const { checks, exitCode } = await runDoctor(defaultDoctorDeps());
-    for (const check of checks) console.log(`[${check.status}] ${check.label}: ${check.detail}`);
+    const asJson = rest[0] === "--json";
+    if (rest.length > 0 && !asJson) usage();
+    const { checks, audit: auditProbes, exitCode } = await runDoctor(defaultDoctorDeps());
+    if (asJson) console.log(JSON.stringify({ exitCode, checks, audit: auditProbes }, null, 2));
+    else for (const check of checks) console.log(`[${check.status}] ${check.label}: ${check.detail}`);
     process.exitCode = exitCode;
     return;
   }

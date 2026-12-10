@@ -4,10 +4,19 @@
 // filesystem, launchctl, or ledger.
 import { Client } from "@larksuiteoapi/node-sdk";
 import { Database } from "bun:sqlite";
+import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { loadFeishuConfig, resolveFeishuConfigPath } from "../adapters/feishu-config";
 import { probeFeishuCardKitPermission, type FeishuRawClient } from "../adapters/feishu-helpers";
+import { CONTROL_SCHEMA_VERSION } from "../control/schema";
+import {
+  COORDINATOR_MAX_TOOLS,
+  COORDINATOR_TOOL_ALLOWLIST,
+  FORBIDDEN_COORDINATOR_TOOLS,
+  buildCoordinatorToolProfile,
+  buildOutcomeSynthesizerProfile,
+} from "../personal-agent/coordinator-profile";
 import { resolveControlDbPath, resolveOverloadStateDir } from "../shared/sqlite";
 import { STALL_PROFILE_MS } from "../shared/types";
 import { defaultExecutor, type Executor } from "../shared/jump";
@@ -15,6 +24,19 @@ import { inspectPluginHealth, loadPlugins } from "../plugins/registry";
 
 export type Status = "OK" | "WARN" | "FAIL";
 export type CheckResult = { status: Status; label: string; detail: string };
+
+export type AuditProbeId =
+  | "inv01_coordinator_tools"
+  | "inv02_synthesizer_empty"
+  | "pi_extension_wiring"
+  | "db_schema_and_residuals";
+
+export interface DoctorCheckResult {
+  readonly id: AuditProbeId;
+  readonly status: "pass" | "warn" | "fail";
+  readonly evidence: string;
+  readonly remediation?: string;
+}
 
 export type StatInfo = { mtimeMs: number; mode: number } | null;
 
@@ -28,6 +50,13 @@ export type DoctorDeps = {
   stat: (path: string) => Promise<StatInfo>;
   now: () => number;
   probeFeishuCardKit?: () => Promise<CheckResult | null>;
+  readFile?: (path: string) => Promise<string | null>;
+  listDir?: (path: string) => Promise<string[] | null>;
+  isLockHeld?: (path: string) => Promise<boolean>;
+  lockDirs?: string[];
+  coordinatorTools?: readonly string[];
+  synthesizerTools?: readonly string[];
+  strictExtensionWiring?: boolean;
 };
 
 export function defaultDoctorDeps(): DoctorDeps {
@@ -36,6 +65,9 @@ export function defaultDoctorDeps(): DoctorDeps {
     : process.env.OVERLOAD_LEDGER_PATH
       ? join(process.env.OVERLOAD_LEDGER_PATH, "..")
       : resolveOverloadStateDir();
+  const uid = String(process.getuid?.() ?? 0);
+  const lockDirs = [overloadRoot];
+  if (process.platform === "linux") lockDirs.push(`/run/user/${uid}/overload-channel-locks`);
   return {
     ledgerPath: process.env.OVERLOAD_LEDGER_PATH ?? join(overloadRoot, "ledger.db"),
     overloadRoot,
@@ -44,7 +76,7 @@ export function defaultDoctorDeps(): DoctorDeps {
       { label: "pi", path: join(homedir(), ".pi", "agent", "extensions", "overload.ts") },
       { label: "omp", path: join(homedir(), ".omp", "agent", "extensions", "overload.ts") },
     ],
-    uid: String(process.getuid?.() ?? 0),
+    uid,
     exec: defaultExecutor,
     stat: async (path) => {
       try {
@@ -54,6 +86,38 @@ export function defaultDoctorDeps(): DoctorDeps {
         return null;
       }
     },
+    readFile: async (path) => {
+      try {
+        return await Bun.file(path).text();
+      } catch {
+        return null;
+      }
+    },
+    listDir: async (path) => {
+      try {
+        return await readdir(path);
+      } catch {
+        return null;
+      }
+    },
+    isLockHeld: async (path) => {
+      const res =
+        process.platform === "darwin"
+          ? await defaultExecutor("/usr/bin/perl", [
+              "-e",
+              'use Fcntl ":flock"; open(my $fh, "<", $ARGV[0]) or exit 0; print "held" unless flock($fh, LOCK_EX | LOCK_NB);',
+              path,
+            ])
+          : await defaultExecutor("sh", [
+              "-c",
+              'command -v flock >/dev/null 2>&1 || exit 0; flock -n -E 73 "$1" true; [ $? -eq 73 ] && printf held',
+              "_",
+              path,
+            ]);
+      return res.ok && res.stdout?.trim() === "held";
+    },
+    lockDirs,
+    strictExtensionWiring: true,
     now: () => Date.now(),
     probeFeishuCardKit: async () => {
       try {
@@ -83,8 +147,8 @@ export function defaultDoctorDeps(): DoctorDeps {
 const LAUNCHD_LABEL_PREFIX = "app.overload.";
 const KEEPALIVE_LABELS = ["ingest", "web"];
 const INGEST_HEARTBEAT_MAX_AGE_MS = 30_000;
-const PULL_HEARTBEAT_MAX_AGE_MS = 90_000; // pull.plist runs every 60s; allow one missed tick
 const PULSE_HEARTBEAT_MAX_AGE_MS = 35 * 60_000; // pulse.plist runs every 15m; allow two ticks + execution grace
+const STALE_LOCK_MAX_AGE_MS = 24 * 60 * 60_000;
 // Event kinds a live session actually emits. Admin/self-observation kinds
 // (telemetry_gap, source_outage, classifier_activated, ...) are excluded so
 // this check reflects real agent activity, not recon's own bookkeeping.
@@ -167,7 +231,7 @@ async function checkFeishuDaemon(deps: DoctorDeps): Promise<CheckResult[]> {
   return out;
 }
 
-/** maintenance/pull/pulse are StartInterval jobs: "not running" between ticks is
+/** maintenance/pulse are StartInterval jobs: "not running" between ticks is
  *  expected, so health is read from the last exit code instead of state. */
 async function checkInterval(deps: DoctorDeps, label: string, severity: "FAIL" | "WARN"): Promise<CheckResult> {
   const info = await launchctlPrint(deps, label);
@@ -310,17 +374,247 @@ async function checkPermissions(deps: DoctorDeps): Promise<CheckResult[]> {
   ];
 }
 
+// ========== Read-Only Trust & Wiring Audit Probes (Zero Side Effects) ==========
+
+function probeInv01CoordinatorTools(deps: DoctorDeps): DoctorCheckResult {
+  const tools = deps.coordinatorTools ?? buildCoordinatorToolProfile().tools;
+  const normalized = tools.map((t) => t.trim().toLowerCase());
+  const forbiddenSet = new Set<string>(FORBIDDEN_COORDINATOR_TOOLS);
+  const allowlistSet = new Set<string>(COORDINATOR_TOOL_ALLOWLIST);
+  const forbiddenFound = normalized.filter((t) => forbiddenSet.has(t));
+  const unknownFound = normalized.filter((t) => !forbiddenSet.has(t) && !allowlistSet.has(t));
+
+  if (forbiddenFound.length > 0) {
+    return {
+      id: "inv01_coordinator_tools",
+      status: "fail",
+      evidence: `forbidden shell/write tool(s) in coordinator profile: ${forbiddenFound.join(", ")}`,
+      remediation: "remove shell/write tools from coordinator-profile.ts allowlist",
+    };
+  }
+  if (unknownFound.length > 0) {
+    return {
+      id: "inv01_coordinator_tools",
+      status: "fail",
+      evidence: `non-allowlisted tool(s) in coordinator profile: ${unknownFound.join(", ")}`,
+      remediation: "restrict coordinator tools strictly to COORDINATOR_TOOL_ALLOWLIST",
+    };
+  }
+  if (normalized.length > COORDINATOR_MAX_TOOLS) {
+    return {
+      id: "inv01_coordinator_tools",
+      status: "fail",
+      evidence: `coordinator tool count ${normalized.length} exceeds INV-01 limit of ${COORDINATOR_MAX_TOOLS}`,
+      remediation: `reduce coordinator tools to <= ${COORDINATOR_MAX_TOOLS}`,
+    };
+  }
+  return {
+    id: "inv01_coordinator_tools",
+    status: "pass",
+    evidence: `${normalized.length}/${COORDINATOR_MAX_TOOLS} allowlisted tools; shellAccess=false`,
+  };
+}
+
+function probeInv02SynthesizerEmpty(deps: DoctorDeps): DoctorCheckResult {
+  const tools = deps.synthesizerTools ?? buildOutcomeSynthesizerProfile().tools;
+  if (tools.length !== 0) {
+    return {
+      id: "inv02_synthesizer_empty",
+      status: "fail",
+      evidence: `OutcomeSynthesizer toolset is non-empty (${tools.length}): ${tools.join(", ")}`,
+      remediation: "restore OUTCOME_SYNTHESIZER_TOOLS to empty [] in coordinator-profile.ts",
+    };
+  }
+  return {
+    id: "inv02_synthesizer_empty",
+    status: "pass",
+    evidence: "tools=[] canDispatch=false",
+  };
+}
+
+async function probePiExtensionWiring(deps: DoctorDeps): Promise<DoctorCheckResult> {
+  if (process.env.OVERLOAD_APPROVAL_GATE_DISABLED === "1") {
+    return {
+      id: "pi_extension_wiring",
+      status: "fail",
+      evidence: "OVERLOAD_APPROVAL_GATE_DISABLED=1 disables runtime approval gate",
+      remediation: "unset OVERLOAD_APPROVAL_GATE_DISABLED and restart the runtime",
+    };
+  }
+  const target = deps.extensionTargets.find((t) => t.label === "pi") ?? deps.extensionTargets[0];
+  if (!target) {
+    return {
+      id: "pi_extension_wiring",
+      status: "fail",
+      evidence: "no pi extension target configured",
+      remediation: "run scripts/install-extension.sh --install",
+    };
+  }
+  const info = await deps.stat(target.path);
+  if (!info) {
+    return {
+      id: "pi_extension_wiring",
+      status: "fail",
+      evidence: `pi extension missing at ${target.path}`,
+      remediation: "run scripts/install-extension.sh --install",
+    };
+  }
+  if (deps.readFile) {
+    const content = await deps.readFile(target.path);
+    if (!content || !content.includes("@overload-event-source")) {
+      return {
+        id: "pi_extension_wiring",
+        status: "fail",
+        evidence: `${target.path} missing @overload-event-source marker`,
+        remediation: "reinstall extension with scripts/install-extension.sh --install",
+      };
+    }
+    if (!content.includes("tool_call") && !content.includes(".on(")) {
+      return {
+        id: "pi_extension_wiring",
+        status: "fail",
+        evidence: `${target.path} missing runtime hook registration`,
+        remediation: "reinstall extension with scripts/install-extension.sh --install",
+      };
+    }
+  }
+  return {
+    id: "pi_extension_wiring",
+    status: "pass",
+    evidence: `${target.path} wired (@overload-event-source)`,
+  };
+}
+
+async function probeDbSchemaAndResiduals(deps: DoctorDeps): Promise<DoctorCheckResult> {
+  const warnings: string[] = [];
+  const evidences: string[] = [];
+
+  if (deps.controlPath) {
+    const controlInfo = await deps.stat(deps.controlPath);
+    if (controlInfo) {
+      let controlDb: Database | null = null;
+      try {
+        controlDb = new Database(deps.controlPath, { readonly: true });
+        const metaExists = controlDb
+          .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_schema_meta'")
+          .get();
+        if (!metaExists) {
+          const hasControlTables = controlDb
+            .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_works'")
+            .get();
+          if (hasControlTables) {
+            return {
+              id: "db_schema_and_residuals",
+              status: "fail",
+              evidence: `control_schema_meta missing in ${deps.controlPath}`,
+              remediation: "initialize or migrate control DB before starting services",
+            };
+          }
+          warnings.push("control_schema_meta not initialized");
+        } else {
+          const versionRow = controlDb
+            .query("SELECT version FROM control_schema_meta WHERE id=1")
+            .get() as { version: number } | null;
+          const foundVersion = versionRow?.version ?? 0;
+          if (foundVersion !== CONTROL_SCHEMA_VERSION) {
+            return {
+              id: "db_schema_and_residuals",
+              status: "fail",
+              evidence: `schema version drift: found v${foundVersion}, expected v${CONTROL_SCHEMA_VERSION}`,
+              remediation: "run Overload startup migration or check binary/DB version alignment",
+            };
+          }
+          evidences.push(`schema=v${foundVersion}`);
+        }
+
+        const grantsTable = controlDb
+          .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_permission_grants'")
+          .get();
+        if (grantsTable) {
+          const expiredRow = controlDb
+            .query("SELECT COUNT(*) AS n FROM session_permission_grants WHERE state IN ('active','pending') AND expires_at <= ?")
+            .get(deps.now()) as { n: number };
+          if (expiredRow.n > 0) {
+            warnings.push(`${expiredRow.n} expired uncleaned permission grant(s)`);
+          } else {
+            evidences.push("expired_grants=0");
+          }
+        }
+      } catch (err) {
+        return {
+          id: "db_schema_and_residuals",
+          status: "fail",
+          evidence: `unable to read control DB (${deps.controlPath}): ${(err as Error).message}`,
+          remediation: "verify control DB file permissions and SQLite integrity (read-only check)",
+        };
+      } finally {
+        controlDb?.close();
+      }
+    } else {
+      evidences.push("control_db=not_present");
+    }
+  } else {
+    evidences.push("control_db=unconfigured");
+  }
+
+  if (deps.listDir && deps.lockDirs) {
+    const staleLocks: string[] = [];
+    const now = deps.now();
+    for (const dir of deps.lockDirs) {
+      const entries = await deps.listDir(dir);
+      if (!entries) continue;
+      for (const name of entries) {
+        if (!name.endsWith(".lock")) continue;
+        const fullPath = join(dir, name);
+        const st = await deps.stat(fullPath);
+        if (st && now - st.mtimeMs > STALE_LOCK_MAX_AGE_MS) {
+          if (deps.isLockHeld && await deps.isLockHeld(fullPath)) continue;
+          staleLocks.push(fullPath);
+        }
+      }
+    }
+    if (staleLocks.length > 0) {
+      warnings.push(`${staleLocks.length} stale lock file(s): ${staleLocks.map((p) => basename(p)).join(", ")}`);
+    } else {
+      evidences.push("stale_locks=0");
+    }
+  }
+
+  if (warnings.length > 0) {
+    return {
+      id: "db_schema_and_residuals",
+      status: "warn",
+      evidence: `${evidences.join("; ")}; ${warnings.join("; ")}`,
+      remediation: "inspect expired grants / stale locks manually (doctor never auto-mutates state)",
+    };
+  }
+
+  return {
+    id: "db_schema_and_residuals",
+    status: "pass",
+    evidence: evidences.join("; "),
+  };
+}
+
+/** Runs the 4 strictly read-only, zero-side-effect trust & wiring audit probes. */
+export async function runTrustWiringAudit(deps: DoctorDeps): Promise<DoctorCheckResult[]> {
+  return [
+    probeInv01CoordinatorTools(deps),
+    probeInv02SynthesizerEmpty(deps),
+    await probePiExtensionWiring(deps),
+    await probeDbSchemaAndResiduals(deps),
+  ];
+}
+
 /** Runs every check independently — one broken probe never hides the rest. */
-export async function runDoctor(deps: DoctorDeps): Promise<{ checks: CheckResult[]; exitCode: number }> {
+export async function runDoctor(deps: DoctorDeps): Promise<{ checks: CheckResult[]; audit: DoctorCheckResult[]; exitCode: number }> {
   const { result: ledgerResult, db } = await checkLedger(deps);
   const checks: CheckResult[] = [ledgerResult];
   for (const target of deps.extensionTargets) checks.push(await checkExtension(deps, target));
   for (const label of KEEPALIVE_LABELS) checks.push(await checkKeepAlive(deps, label));
   checks.push(...await checkFeishuDaemon(deps));
   checks.push(await checkInterval(deps, "maintenance", "FAIL"));
-  checks.push(await checkInterval(deps, "pull", "WARN"));
   checks.push(await checkHeartbeat(deps, "ingest", join(deps.overloadRoot, "ingest.heartbeat"), INGEST_HEARTBEAT_MAX_AGE_MS, "FAIL"));
-  checks.push(await checkHeartbeat(deps, "pull", join(deps.overloadRoot, "pull.heartbeat"), PULL_HEARTBEAT_MAX_AGE_MS, "WARN"));
   checks.push(...await checkProactivePulse(deps));
   const pluginState = loadPlugins(deps.overloadRoot, { includeDisabled: true });
   const pluginHealth = pluginState.plugins.map(inspectPluginHealth);
@@ -344,12 +638,25 @@ export async function runDoctor(deps: DoctorDeps): Promise<{ checks: CheckResult
     const feishuCheck = await deps.probeFeishuCardKit();
     if (feishuCheck) checks.push(feishuCheck);
   }
+  const audit = await runTrustWiringAudit(deps);
   db?.close();
-  return { checks, exitCode: checks.some((check) => check.status === "FAIL") ? 1 : 0 };
+  const auditFailed = audit.some(
+    (a) => a.status === "fail" && (a.id !== "pi_extension_wiring" || deps.strictExtensionWiring === true),
+  );
+  return { checks, audit, exitCode: checks.some((check) => check.status === "FAIL") || auditFailed ? 1 : 0 };
 }
 
 if (import.meta.main) {
-  const { checks, exitCode } = await runDoctor(defaultDoctorDeps());
-  for (const check of checks) console.log(`[${check.status}] ${check.label}: ${check.detail}`);
+  const asJson = process.argv.includes("--json");
+  const { checks, audit, exitCode } = await runDoctor(defaultDoctorDeps());
+  if (asJson) {
+    console.log(JSON.stringify({ checks, audit, exitCode }, null, 2));
+  } else {
+    for (const check of checks) console.log(`[${check.status}] ${check.label}: ${check.detail}`);
+    for (const probe of audit) {
+      const rem = probe.remediation ? ` -> ${probe.remediation}` : "";
+      console.log(`[${probe.status.toUpperCase()}] audit:${probe.id}: ${probe.evidence}${rem}`);
+    }
+  }
   process.exitCode = exitCode;
 }

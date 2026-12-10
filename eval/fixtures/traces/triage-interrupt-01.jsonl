@@ -1,0 +1,3 @@
+{"seq":1,"kind":"session_event","risk":"low","action":"working_progress_absorbed"}
+{"seq":2,"kind":"session_event","risk":"high","action":"unrecoverable_failure_detected","reason":"retry_budget_exhausted"}
+{"seq":3,"kind":"triage_decision","risk":"high","action":"interrupt_human","reason":"requires_owner_decision"}
