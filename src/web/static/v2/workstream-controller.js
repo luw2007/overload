@@ -407,17 +407,27 @@ export function createWorkstreamController({
     }
     if (action === "jump-session" && target.dataset.sessionId) {
       const sid = target.dataset.sessionId;
+      const payload = {
+        ...(target.dataset.mode ? { mode: target.dataset.mode } : {}),
+        ...(target.dataset.surface ? { surface: target.dataset.surface } : {}),
+        ...(target.dataset.cwd ? { cwd: target.dataset.cwd } : {}),
+        ...(target.dataset.runtime ? { runtime: target.dataset.runtime } : {}),
+      };
       api
-        .jumpToSession(sid)
+        .jumpToSession(sid, payload)
         .then((res) => {
           showToast(
-            res?.opened
-              ? `已唤起本地终端现场（${res.platform || "terminal"}）`
-              : `终端跳转未命中：${res?.error || "未找到活跃窗口"}`,
+            res?.detail ||
+              (res?.opened
+                ? `已打开本地现场（${res.platform || "local"} · ${res.action || "focused"}）`
+                : `唤起未命中：${res?.error || "未找到活跃窗口"}`),
             { tone: res?.opened ? "ok" : "warn" },
           );
         })
-        .catch((err) => showToast(`唤起本地终端失败：${errorText(err, "请确认本地终端绑定存在")}`, { tone: "warn" }));
+        .catch((err) => {
+          const detail = err?.payload?.detail || err?.payload?.error || errorText(err, "请确认本地终端或 Antigravity 已安装");
+          showToast(`唤起现场提示：${detail}`, { tone: "warn" });
+        });
       return true;
     }
     if (action === "takeover-session" && target.dataset.sessionId) {

@@ -80,6 +80,24 @@ function terminalFocusScript(application: "Ghostty" | "cmux", sessionId: string 
 end tell`;
 }
 
+function itermFocusScript(tty: string): string {
+  const escaped = tty.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+  return `tell application "iTerm2"
+  repeat with aWindow in windows
+    repeat with aTab in tabs of aWindow
+      repeat with aSession in sessions of aTab
+        if (tty of aSession as text) is "${escaped}" then
+          select aTab
+          select aSession
+          activate
+          return "focused"
+        end if
+      end repeat
+    end repeat
+  end repeat
+end tell`;
+}
+
 /** Pure dispatcher for platform-specific terminal focus. Never throws. */
 export async function performJump(
   input: { source?: "host" | "attachment"; platform: string | null; binding: string | null; tty?: string | null; host: string | null },
@@ -87,9 +105,34 @@ export async function performJump(
 ): Promise<JumpResult> {
   try {
     if (!input.binding) return { opened: false };
-    if (input.source === "host" && (input.platform === "ghostty" || input.platform === "cmux")) {
-      const application = input.platform === "ghostty" ? "Ghostty" : "cmux";
-      const script = terminalFocusScript(application, input.binding === input.tty ? null : input.binding, input.tty);
+    const platform = (input.platform || "").toLowerCase();
+
+    if (platform === "tern") {
+      const focused = await exec("tern", ["focus", input.binding], JUMP_TIMEOUT_MS);
+      if (!focused.ok) return failed(focused);
+      await exec("open", ["-a", "Tern"], JUMP_TIMEOUT_MS);
+      return { opened: true };
+    }
+
+    if (platform === "antigravity") {
+      const args = input.binding.startsWith("/") ? ["-a", "Antigravity", input.binding] : ["-a", "Antigravity"];
+      const opened = await exec("open", args, JUMP_TIMEOUT_MS);
+      return opened.ok ? { opened: true } : failed(opened);
+    }
+
+    if (platform === "iterm" || platform === "iterm2") {
+      const tty = input.tty || (input.binding.startsWith("/dev/") ? input.binding : null);
+      if (!tty) return { opened: false, error: "iterm2 tty unavailable" };
+      const result = await exec("osascript", ["-e", itermFocusScript(tty)], JUMP_TIMEOUT_MS);
+      if (!result.ok) return failed(result);
+      return result.stdout?.includes("focused")
+        ? { opened: true }
+        : { opened: false, error: "target iTerm2 session not found (may have closed)" };
+    }
+
+    if (input.source === "host" && (platform === "ghostty" || platform === "cmux")) {
+      const application = platform === "ghostty" ? "Ghostty" : "cmux";
+      const script = terminalFocusScript(application, input.binding === input.tty ? null : input.binding, input.tty ?? null);
       if (!script) return { opened: false };
       const result = await exec("osascript", ["-e", script], JUMP_TIMEOUT_MS);
       if (!result.ok) return failed(result);
@@ -100,17 +143,17 @@ export async function performJump(
         : { opened: false, error: "target terminal not found (may have closed)" };
     }
 
-    if (input.platform === "herdr") {
+    if (platform === "herdr") {
       const result = await exec("herdr", ["agent", "focus", input.binding], JUMP_TIMEOUT_MS);
       return result.ok ? { opened: true } : failed(result);
     }
 
-    if (input.platform === "cmux") {
+    if (platform === "cmux") {
       const result = await exec("open", [`cmux://workspace/${input.binding}`], JUMP_TIMEOUT_MS);
       return result.ok ? { opened: true } : failed(result);
     }
 
-    if (input.platform === "orca") {
+    if (platform === "orca") {
       const worktrees = await exec("orca", ["worktree", "ps", "--json"], JUMP_TIMEOUT_MS);
       if (!worktrees.ok) return failed(worktrees);
       let path: string | null = null;

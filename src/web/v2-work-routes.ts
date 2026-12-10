@@ -309,12 +309,29 @@ export async function handleWorkHandoffAbandon(
 export async function handleSessionJump(req: Request, stableId: string, deps: WorkRouteDeps): Promise<Response> {
   const auth = requireOperatorMutationAuth(req, deps.auth);
   if (!auth.ok) return auth.response;
+  const body = (await readJsonObject(req)) ?? {};
   const repo = createWorkRepo(deps);
   if (typeof repo.workspacePort.jumpToSession !== "function") {
     return jsonRes({ ok: false, opened: false, stableId, error: "jump_unsupported" }, 501);
   }
-  const outcome = await repo.workspacePort.jumpToSession(stableId);
-  return jsonRes(outcome, outcome.ok ? 200 : outcome.error === "no_terminal_binding_found" ? 404 : 502);
+  const rawMode = typeof body.mode === "string" ? body.mode.trim() : "";
+  const rawSurface = typeof body.surface === "string" ? body.surface.trim() : "";
+  const outcome = await repo.workspacePort.jumpToSession(stableId, {
+    ...(rawMode === "auto" || rawMode === "focus" || rawMode === "resume" ? { mode: rawMode } : {}),
+    ...(rawSurface === "auto" || rawSurface === "tern" || rawSurface === "antigravity" || rawSurface === "cmux" || rawSurface === "iterm2"
+      ? { surface: rawSurface }
+      : {}),
+    ...(typeof body.cwd === "string" && body.cwd.trim() ? { cwd: body.cwd.trim() } : {}),
+    ...(typeof body.runtime === "string" && body.runtime.trim() ? { runtime: body.runtime.trim() } : {}),
+  });
+  const status = outcome.ok
+    ? 200
+    : outcome.error === "live_blocked_window_not_found" || outcome.error === "live_window_not_found" || outcome.error === "cannot_resume_blocked_session"
+      ? 409
+      : outcome.error === "no_terminal_binding_found" || outcome.error === "no_live_window_found"
+        ? 404
+        : 502;
+  return jsonRes(outcome, status);
 }
 
 export function handleTopicsList(req: Request, url: URL, deps: WorkRouteDeps): Response {

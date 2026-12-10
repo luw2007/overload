@@ -43,10 +43,12 @@
 
 /* Left Pane — Scannable Workstream Ledger */
 .v2-topics-pane--left .v2-topic-list {
-  max-height: calc(100vh - 216px);
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 200px);
   overflow-y: auto;
   overflow-x: hidden;
-  padding-right: 2px;
+  padding-right: 4px;
   gap: 8px;
 }
 
@@ -199,14 +201,16 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: 0 0 auto;
+  box-sizing: border-box;
   max-width: 100%;
   min-width: 0;
-  padding: 2px 7px;
+  padding: 2px 8px;
   border-radius: 5px;
   font-family: var(--v2-font-mono);
   font-size: 11px;
   font-weight: 500;
-  line-height: 1.35;
+  line-height: 1.45;
   border: 1px solid var(--v2-border);
   background: var(--v2-surface-subtle);
   color: var(--v2-muted);
@@ -233,6 +237,32 @@
   border-color: var(--v2-ok-border);
   background: var(--v2-ok-bg);
   color: var(--v2-ok);
+}
+
+.v2-feishu-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  text-decoration: none;
+  border: 1px solid var(--v2-accent-border);
+  background: var(--v2-accent-soft);
+  color: var(--v2-accent);
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.v2-feishu-link:hover {
+  background: var(--v2-accent);
+  border-color: var(--v2-accent);
+  color: #ffffff;
 }
 
 .v2-lock-dot-label {
@@ -341,12 +371,14 @@
 }
 
 .v2-subview-card {
+  flex: 0 0 auto;
   padding: 14px;
   border-radius: var(--v2-radius-md);
   border: 1px solid var(--v2-border);
   background: var(--v2-surface);
   min-width: 0;
-  overflow: hidden;
+  overflow-x: clip;
+  overflow-y: visible;
 }
 
 .v2-subview-card__head {
@@ -531,13 +563,6 @@
   color: var(--v2-muted);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-
-.v2-turn-row__output.is-clamped {
-  display: -webkit-box;
-  -webkit-line-clamp: 6;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 
 .v2-turn-row__expand {

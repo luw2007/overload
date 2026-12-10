@@ -17,8 +17,11 @@ export type TaskExecutionMode = "proactive_step" | "managed_worktree";
 export type SessionLivenessState = "alive" | "blocked" | "exited" | "unknown";
 
 export interface FeishuChannelAnchor {
+  readonly chatId?: string;
   readonly rootMessageId?: string;
   readonly threadId?: string;
+  readonly appLink?: string;
+  readonly linkKind?: "message" | "chat";
 }
 
 export interface WorkNoteSnapshot {
@@ -107,6 +110,7 @@ export interface SessionIncarnationSnapshot {
 
 export interface RuntimeSessionSnapshot {
   readonly stableId: string;
+  readonly rawSessionId?: string;
   readonly harnessId: string;
   readonly modelId?: string;
   readonly host: string;
@@ -118,6 +122,9 @@ export interface RuntimeSessionSnapshot {
   readonly pgid?: number;
   readonly sessionFile?: string;
   readonly state: SessionLivenessState;
+  readonly processAlive?: boolean;
+  readonly jumpStrategy?: "focus" | "resume" | "open_workspace";
+  readonly resumeCommand?: string;
   readonly queue?: string;
   readonly lastHeartbeatAt?: string;
   readonly incarnations: readonly SessionIncarnationSnapshot[];
@@ -153,8 +160,11 @@ export interface UnifiedWorkSummary {
   readonly state: WorkState | "archived";
   readonly archived: boolean;
   readonly allowAgentWrites: boolean;
+  readonly feishuChatId?: string;
   readonly feishuRootOmId?: string;
   readonly feishuOmtId?: string;
+  readonly feishuAppLink?: string;
+  readonly feishuLinkKind?: "message" | "chat";
   readonly contractRevision?: number;
   readonly hasContract: boolean;
   readonly taskCount: number;
@@ -290,14 +300,26 @@ export interface SessionJumpOutcome {
   readonly ok: boolean;
   readonly opened: boolean;
   readonly stableId: string;
+  readonly action?: "focused" | "resumed" | "opened_workspace" | "focus_failed" | "resume_failed";
   readonly platform?: string;
+  readonly runtime?: string;
   readonly binding?: string;
   readonly tty?: string;
+  readonly liveness?: SessionLivenessState;
+  readonly command?: string;
+  readonly detail?: string;
   readonly error?: string;
+}
+
+export interface SessionJumpOptions {
+  readonly mode?: "auto" | "focus" | "resume";
+  readonly surface?: "auto" | "tern" | "antigravity" | "cmux" | "iterm2";
+  readonly cwd?: string;
+  readonly runtime?: string;
 }
 
 export interface LocalWorkspacePort {
   listWorkspaces(): readonly LocalWorkspaceDescriptor[];
   listSessions(filter?: { stableIds?: readonly string[]; cwds?: readonly string[]; limit?: number }): readonly RuntimeSessionSnapshot[];
-  jumpToSession?(stableId: string): Promise<SessionJumpOutcome>;
+  jumpToSession?(stableId: string, options?: SessionJumpOptions): Promise<SessionJumpOutcome>;
 }

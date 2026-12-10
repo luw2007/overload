@@ -83,7 +83,13 @@ function formatShortAnchor(id, kind = "om") {
 
 function isLongOutput(text) {
   if (!text) return false;
-  return text.length > 280 || text.split("\n").length > 6;
+  return text.length > 1000 || text.split("\n").length > 18;
+}
+
+function previewLongOutput(text) {
+  const lines = String(text || "").split("\n");
+  if (lines.length > 16) return `${lines.slice(0, 16).join("\n")}\n…`;
+  return `${String(text).slice(0, 960)}…`;
 }
 
 const HANDOFF_STATE_LABELS = Object.freeze({
@@ -216,6 +222,21 @@ export function renderConversationsSubViewVNode(conversations = [], sessions = [
             null,
             `${conv.channel === "feishu" ? "飞书线程" : conv.channel === "web" ? "Web 对话" : "对话线程"} · ${conv.conversationId.slice(0, 8)}`,
           ),
+          conv.anchor?.appLink && /^https?:\/\//i.test(conv.anchor.appLink)
+            ? h(
+                "a",
+                {
+                  href: conv.anchor.appLink,
+                  target: "_blank",
+                  rel: "noopener noreferrer",
+                  class: "v2-feishu-link",
+                  "data-feishu-applink": conv.anchor.linkKind || "message",
+                  "data-external-link": "true",
+                  title: conv.anchor.linkKind === "chat" ? `进入飞书群（${conv.anchor.chatId || ""}）` : `打开飞书消息（${conv.anchor.rootMessageId || ""}）`,
+                },
+                conv.anchor.linkKind === "chat" ? "进入飞书群 ↗" : "打开飞书消息 ↗",
+              )
+            : null,
           conv.anchor?.rootMessageId
             ? h(
                 "button",
@@ -269,8 +290,8 @@ export function renderConversationsSubViewVNode(conversations = [], sessions = [
                         { class: "v2-turn-row__output-wrap" },
                         h(
                           "p",
-                          { class: `v2-turn-row__output${longOut && !expanded ? " is-clamped" : ""}` },
-                          turn.output,
+                          { class: "v2-turn-row__output", "data-truncated": longOut && !expanded ? "true" : null },
+                          longOut && !expanded ? previewLongOutput(turn.output) : turn.output,
                         ),
                         longOut
                           ? h(
@@ -281,7 +302,7 @@ export function renderConversationsSubViewVNode(conversations = [], sessions = [
                                 "data-action": "toggle-turn-expand",
                                 "data-turn-id": turn.turnId,
                               },
-                              expanded ? "收起输出" : "展开完整输出",
+                              expanded ? "收起输出" : `展开完整输出（共 ${turn.output.split("\n").length} 行）`,
                             )
                           : null,
                       )
@@ -530,16 +551,29 @@ export function renderSessionsSubViewVNode(sessions = [], activeTopic = null, ha
     h(
       "ul",
       { class: "v2-subview-list" },
-      sessions.map((sess) =>
-        h(
+      sessions.map((sess) => {
+        const isLive = sess.state === "alive" || sess.state === "blocked" || sess.processAlive === true;
+        const strategy = sess.jumpStrategy || (isLive ? "focus" : sess.resumeCommand ? "resume" : "open_workspace");
+        const primaryLabel =
+          strategy === "focus"
+            ? `聚焦原现场（${sess.terminalApp || (sess.harnessId === "agy" ? "Tern / Antigravity" : "Tern")}）`
+            : strategy === "resume"
+              ? `在 Tern 中恢复 ${sess.harnessId} 会话`
+              : "在 Tern 打开目录";
+        return h(
           "li",
-          { key: sess.stableId, class: "v2-subview-card", "data-session-stable-id": sess.stableId },
+          { key: sess.stableId, class: "v2-subview-card", "data-session-stable-id": sess.stableId, "data-jump-strategy": strategy },
           h(
             "div",
             { class: "v2-subview-card__head" },
-            h("code", { class: "v2-mono" }, sess.stableId),
-            h("span", { class: `v2-badge v2-badge--${sess.state === "alive" ? "ok" : sess.state === "blocked" ? "warning" : "muted"}` }, sess.state),
-            h("span", { class: "v2-badge" }, `Harness: ${sess.harnessId}`),
+            h("code", { class: "v2-mono" }, sess.rawSessionId ? sess.rawSessionId.slice(0, 14) : sess.stableId),
+            h(
+              "span",
+              { class: `v2-badge v2-badge--${sess.state === "alive" ? "ok" : sess.state === "blocked" ? "warning" : "muted"}` },
+              sess.state === "blocked" ? "阻塞等待" : isLive ? "进程存活" : "已退出",
+            ),
+            h("span", { class: "v2-badge" }, `Agent: ${sess.harnessId}`),
+            sess.terminalApp ? h("span", { class: "v2-badge v2-badge--muted" }, `终端: ${sess.terminalApp}`) : null,
             sess.modelId ? h("span", { class: "v2-badge v2-badge--muted" }, `Model: ${sess.modelId}`) : null,
           ),
           h(
@@ -550,9 +584,12 @@ export function renderSessionsSubViewVNode(sessions = [], activeTopic = null, ha
             sess.cwd ? [h("dt", { key: "dt-cwd" }, "Workspace"), h("dd", { key: "dd-cwd", class: "v2-mono" }, sess.cwd)] : null,
             sess.branch ? [h("dt", { key: "dt-br" }, "Branch"), h("dd", { key: "dd-br", class: "v2-mono" }, sess.branch)] : null,
             sess.terminalApp || sess.terminalTty
-              ? [h("dt", { key: "dt-term" }, "Terminal"), h("dd", { key: "dd-term", class: "v2-mono" }, [sess.terminalApp, sess.terminalTty].filter(Boolean).join(" · "))]
+              ? [h("dt", { key: "dt-term" }, "Surface"), h("dd", { key: "dd-term", class: "v2-mono" }, [sess.terminalApp, sess.terminalTty].filter(Boolean).join(" · "))]
               : null,
-            sess.pid ? [h("dt", { key: "dt-pid" }, "PID"), h("dd", { key: "dd-pid", class: "v2-mono" }, String(sess.pid))] : null,
+            sess.pid ? [h("dt", { key: "dt-pid" }, "PID"), h("dd", { key: "dd-pid", class: "v2-mono" }, `${sess.pid}${sess.processAlive ? " (live)" : " (exited)"}`)] : null,
+            !isLive && sess.resumeCommand
+              ? [h("dt", { key: "dt-cmd" }, "Resume"), h("dd", { key: "dd-cmd", class: "v2-mono" }, sess.resumeCommand)]
+              : null,
           ),
           h(
             "div",
@@ -564,9 +601,30 @@ export function renderSessionsSubViewVNode(sessions = [], activeTopic = null, ha
                 class: "v2-btn--primary v2-btn--compact",
                 "data-action": "jump-session",
                 "data-session-id": sess.stableId,
+                "data-mode": "auto",
+                "data-surface": strategy === "resume" ? "tern" : "auto",
+                ...(sess.cwd ? { "data-cwd": sess.cwd } : {}),
+                ...(sess.harnessId ? { "data-runtime": sess.harnessId } : {}),
+                title: sess.resumeCommand && !isLive ? `将新开 Tern 标签页执行：${sess.resumeCommand}` : "优先聚焦活跃终端/IDE 窗口，不静默重启活会话",
               },
-              "唤起本地终端",
+              primaryLabel,
             ),
+            sess.cwd
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "v2-btn--ghost v2-btn--compact",
+                    "data-action": "jump-session",
+                    "data-session-id": sess.stableId,
+                    "data-mode": "focus",
+                    "data-surface": "antigravity",
+                    "data-cwd": sess.cwd,
+                    ...(sess.harnessId ? { "data-runtime": sess.harnessId } : {}),
+                  },
+                  "Antigravity 打开 ↗",
+                )
+              : null,
             h(
               "button",
               {
@@ -576,11 +634,11 @@ export function renderSessionsSubViewVNode(sessions = [], activeTopic = null, ha
                 "data-session-id": sess.stableId,
                 "data-title": activeTopic?.title || sess.stableId,
               },
-              "发起 noVNC 接管 →",
+              "noVNC 接管 →",
             ),
           ),
-        ),
-      ),
+        );
+      }),
     ),
   );
 }
@@ -687,12 +745,49 @@ export function renderWorkSummaryCardVNode(activeTopic, workDetail, contractEdit
       : null,
     firstSession
       ? h(
-          "dl",
-          { class: "v2-evidence-meta" },
-          h("dt", null, "Harness"),
-          h("dd", null, firstSession.harnessId || "—"),
-          firstSession.modelId ? [h("dt", { key: "m-dt" }, "Model"), h("dd", { key: "m-dd" }, firstSession.modelId)] : null,
-          firstSession.cwd ? [h("dt", { key: "w-dt" }, "Local"), h("dd", { key: "w-dd", class: "v2-mono" }, firstSession.cwd)] : null,
+          "div",
+          null,
+          h(
+            "dl",
+            { class: "v2-evidence-meta" },
+            h("dt", null, "Agent"),
+            h("dd", null, `${firstSession.harnessId || "—"}${firstSession.processAlive ? " · 存活" : firstSession.state === "blocked" ? " · 阻塞" : " · 已退出"}`),
+            firstSession.modelId ? [h("dt", { key: "m-dt" }, "Model"), h("dd", { key: "m-dd" }, firstSession.modelId)] : null,
+            firstSession.cwd ? [h("dt", { key: "w-dt" }, "Local"), h("dd", { key: "w-dd", class: "v2-mono" }, firstSession.cwd)] : null,
+          ),
+          h(
+            "div",
+            { class: "v2-session-actions" },
+            h(
+              "button",
+              {
+                type: "button",
+                class: "v2-btn--primary v2-btn--compact",
+                "data-action": "jump-session",
+                "data-session-id": firstSession.stableId,
+                "data-mode": "auto",
+                ...(firstSession.cwd ? { "data-cwd": firstSession.cwd } : {}),
+                ...(firstSession.harnessId ? { "data-runtime": firstSession.harnessId } : {}),
+              },
+              firstSession.jumpStrategy === "resume" ? `一键恢复 ${firstSession.harnessId}` : "一键直达现场",
+            ),
+            firstSession.cwd
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "v2-btn--ghost v2-btn--compact",
+                    "data-action": "jump-session",
+                    "data-session-id": firstSession.stableId,
+                    "data-mode": "focus",
+                    "data-surface": "antigravity",
+                    "data-cwd": firstSession.cwd,
+                    ...(firstSession.harnessId ? { "data-runtime": firstSession.harnessId } : {}),
+                  },
+                  "Antigravity ↗",
+                )
+              : null,
+          ),
         )
       : null,
     attentionItems.length > 0

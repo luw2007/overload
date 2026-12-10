@@ -13,6 +13,11 @@ import {
   createSqliteModelRoutingPort,
 } from "./execution-ports";
 import {
+  buildFeishuWorkLink,
+  loadOutboundFeishuAnchors,
+  resolveSummaryFeishuFields,
+} from "./session-launcher";
+import {
   archiveUnifiedWork,
   continueUnifiedWork,
   createUnifiedWork,
@@ -92,7 +97,14 @@ function isoTime(value: unknown): string {
   return new Date(0).toISOString();
 }
 
-function parseChannelAddress(raw: unknown): { channel: "feishu" | "web" | "unknown"; rootMessageId?: string; threadId?: string } {
+function parseChannelAddress(raw: unknown): {
+  channel: "feishu" | "web" | "unknown";
+  chatId?: string;
+  rootMessageId?: string;
+  threadId?: string;
+  appLink?: string;
+  linkKind?: "message" | "chat";
+} {
   const addr = parseJsonSafe<{
     instanceId?: string;
     chatId?: string;
@@ -100,17 +112,22 @@ function parseChannelAddress(raw: unknown): { channel: "feishu" | "web" | "unkno
     threadId?: string;
   }>(raw);
   if (!addr) return { channel: "unknown" };
+  const chatId = typeof addr.chatId === "string" && addr.chatId.trim() ? addr.chatId.trim() : undefined;
   const rootMessageId = typeof addr.rootMessageId === "string" && addr.rootMessageId.trim() ? addr.rootMessageId.trim() : undefined;
   const threadId = typeof addr.threadId === "string" && addr.threadId.trim() ? addr.threadId.trim() : undefined;
   const isFeishu =
     Boolean(rootMessageId?.startsWith("om_") || threadId?.startsWith("omt_")) ||
     String(addr.instanceId || "").toLowerCase().includes("feishu") ||
-    String(addr.chatId || "").startsWith("oc_");
+    Boolean(chatId?.startsWith("oc_"));
   const isWeb = String(addr.instanceId || "").toLowerCase().includes("web");
+  const link = isFeishu ? buildFeishuWorkLink({ chatId, messageId: rootMessageId, threadId }) : {};
   return {
     channel: isFeishu ? "feishu" : isWeb ? "web" : "unknown",
+    ...(link.chatId ? { chatId: link.chatId } : {}),
     ...(rootMessageId ? { rootMessageId } : {}),
     ...(threadId ? { threadId } : {}),
+    ...(link.appLink ? { appLink: link.appLink } : {}),
+    ...(link.linkKind ? { linkKind: link.linkKind } : {}),
   };
 }
 
@@ -225,8 +242,11 @@ export class UnifiedWorkRepository {
         bindingKey: String(row.binding_key || cid),
         channel: addr.channel,
         anchor: {
+          ...(addr.chatId ? { chatId: addr.chatId } : {}),
           ...(addr.rootMessageId ? { rootMessageId: addr.rootMessageId } : {}),
           ...(addr.threadId ? { threadId: addr.threadId } : {}),
+          ...(addr.appLink ? { appLink: addr.appLink } : {}),
+          ...(addr.linkKind ? { linkKind: addr.linkKind } : {}),
         },
         ...(row.owner_id ? { ownerId: String(row.owner_id) } : {}),
         ...(row.provider ? { provider: String(row.provider) } : {}),
@@ -374,6 +394,7 @@ export class UnifiedWorkRepository {
     const controlWorks = this.safeControlWorks();
     const allConversations = this.loadAllConversations();
     const openAttentionByWork = this.loadOpenAttentionByWork();
+    const outboundFeishu = loadOutboundFeishuAnchors(this.db);
     const allSessions = this.workspacePort.listSessions({ limit: 60 });
     const sessionByStable = new Map(allSessions.map((s) => [s.stableId, s]));
     const sessionByCwd = new Map(allSessions.filter((s) => s.cwd).map((s) => [s.cwd!, s]));
@@ -457,8 +478,7 @@ export class UnifiedWorkRepository {
         state: topic.archived || !topic.allowAgentWrites ? "archived" : cw?.state ?? "active",
         archived: topic.archived || !topic.allowAgentWrites,
         allowAgentWrites: topic.allowAgentWrites,
-        ...(topic.feishuRootOmId ? { feishuRootOmId: topic.feishuRootOmId } : {}),
-        ...(topic.feishuOmtId ? { feishuOmtId: topic.feishuOmtId } : {}),
+        ...resolveSummaryFeishuFields(outboundFeishu, { workId: topic.id, convs, omId: topic.feishuRootOmId, omtId: topic.feishuOmtId }),
         ...(cw ? { contractRevision: cw.revision } : {}),
         hasContract: Boolean(cw?.contract),
         taskCount: tasks.length,
@@ -481,7 +501,6 @@ export class UnifiedWorkRepository {
       const turnCount = convs.reduce((acc, c) => acc + c.turns.length, 0);
       const openAttn = openAttentionByWork.get(cw.work_id)?.length ?? 0;
       const activeSession = resolveActiveSession(tasks, convs);
-      const firstAnchor = convs.find((c) => c.anchor.rootMessageId || c.anchor.threadId)?.anchor;
       const locked = cw.state === "completed" || cw.state === "stopped";
 
       summaries.push({
@@ -493,8 +512,7 @@ export class UnifiedWorkRepository {
         state: cw.state,
         archived: locked,
         allowAgentWrites: !locked,
-        ...(firstAnchor?.rootMessageId ? { feishuRootOmId: firstAnchor.rootMessageId } : {}),
-        ...(firstAnchor?.threadId ? { feishuOmtId: firstAnchor.threadId } : {}),
+        ...resolveSummaryFeishuFields(outboundFeishu, { workId: cw.work_id, convs }),
         contractRevision: cw.revision,
         hasContract: Boolean(cw.contract),
         taskCount: tasks.length,
@@ -521,8 +539,7 @@ export class UnifiedWorkRepository {
         state: "candidate",
         archived: false,
         allowAgentWrites: true,
-        ...(conv.anchor.rootMessageId ? { feishuRootOmId: conv.anchor.rootMessageId } : {}),
-        ...(conv.anchor.threadId ? { feishuOmtId: conv.anchor.threadId } : {}),
+        ...resolveSummaryFeishuFields(outboundFeishu, { workId: conv.workId || conv.conversationId, convs: [conv] }),
         hasContract: false,
         taskCount: 0,
         runningTaskCount: conv.turns.filter((t) => t.state === "running" || t.state === "submitting").length,

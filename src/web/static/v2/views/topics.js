@@ -48,9 +48,15 @@ function isAgentWriteLocked(topic) {
 function getFeishuAnchors(topic) {
   const omId = topic?.feishuRootOmId || topic?.feishu_root_om_id || "";
   const omtId = topic?.feishuOmtId || topic?.feishu_omt_id || "";
+  const chatId = topic?.feishuChatId || topic?.feishu_chat_id || "";
+  const appLink = safeHref(topic?.feishuAppLink);
+  const linkKind = topic?.feishuLinkKind === "chat" ? "chat" : topic?.feishuLinkKind === "message" ? "message" : null;
   return {
     omId: String(omId).trim(),
     omtId: String(omtId).trim(),
+    chatId: String(chatId).trim(),
+    appLink,
+    linkKind,
   };
 }
 
@@ -127,9 +133,31 @@ function formatAnchorLabel(id, kind = "om") {
 }
 
 function renderFeishuBadgesVNode(topic, { copiedId = null, compact = false } = {}) {
-  const { omId, omtId } = getFeishuAnchors(topic);
+  const { omId, omtId, chatId, appLink, linkKind } = getFeishuAnchors(topic);
   const badges = [];
-  if (omId) {
+  if (appLink) {
+    const label = linkKind === "chat" ? (compact ? "飞书群 ↗" : "进入飞书群 ↗") : compact ? "飞书消息 ↗" : "打开飞书消息 ↗";
+    const title = linkKind === "chat"
+      ? `在飞书中打开对应群聊${chatId ? `（${chatId}）` : ""}`
+      : `在飞书中直达具体消息${omId ? `（${omId}）` : ""}`;
+    badges.push(
+      h(
+        "a",
+        {
+          key: "feishu-applink",
+          href: appLink,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          class: "v2-feishu-link",
+          "data-feishu-applink": linkKind || "message",
+          "data-external-link": "true",
+          title,
+        },
+        label,
+      ),
+    );
+  }
+  if (omId && (!compact || !appLink)) {
     const isCopied = copiedId === omId;
     badges.push(
       h(
@@ -335,7 +363,7 @@ function renderLeftPaneVNode(items, activeId, options = {}) {
         ),
         h("span", { class: "v2-kind-tag" }, WORK_KIND_LABELS[kind] || kind),
       ),
-      item.summary ? h("p", { class: "v2-topic-row__summary" }, item.summary) : null,
+      item.summary ? h("p", { class: "v2-topic-row__summary" }, truncateSnippet(item.summary, 110)) : null,
       h(
         "div",
         { class: "v2-topic-row__foot" },

@@ -294,9 +294,9 @@ describe("UnifiedWorkRepository direct multi-turn conversation & confirmed hando
     }
   });
 
-  test("renders compact copyable Feishu anchor, progressive handoff options, and clamped long turn output", () => {
+  test("renders compact copyable Feishu anchor, progressive handoff options, and expandable very-long turn output", () => {
     const longOm = "om_11111111111111111111111111111111";
-    const longOut = Array.from({ length: 10 }, (_, i) => `Line ${i + 1}: detailed execution output`).join("\n");
+    const longOut = Array.from({ length: 24 }, (_, i) => `Line ${i + 1}: detailed execution output`).join("\n");
     const work = {
       id: "w-ui-craft",
       workId: "w-ui-craft",
@@ -354,8 +354,8 @@ describe("UnifiedWorkRepository direct multi-turn conversation & confirmed hando
     expect(convHtml).toContain(`data-full-id="${longOm}"`);
     expect(convHtml).toContain("飞书 · …1d516b");
     expect(convHtml).toContain('data-action="copy-anchor"');
-    expect(convHtml).toContain("is-clamped");
-    expect(convHtml).toContain("展开完整输出");
+    expect(convHtml).toContain('data-truncated="true"');
+    expect(convHtml).toContain("展开完整输出（共 24 行）");
     expect(convHtml).not.toContain('data-field="topic-continue-prompt"');
 
     const sessDefaultHtml = renderToString(

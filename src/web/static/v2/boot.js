@@ -533,7 +533,7 @@ export function bootWorkbench({
     });
 
     root.addEventListener("click", async (ev) => {
-      const actionEl = ev.target?.closest?.("[data-action]");
+      const actionEl = ev.target?.closest?.("[data-action], a[href]");
       const topicRow = !actionEl ? ev.target?.closest?.("[data-topic-id]:not([data-action])") : null;
       if (topicRow && topicRow.dataset.topicId && shellState.activeTab === "topics") {
         return setTab("topics", topicRow.dataset.topicId);

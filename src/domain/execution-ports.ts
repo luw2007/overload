@@ -2,8 +2,15 @@ import { Database } from "bun:sqlite";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { performJump, type Executor as JumpExecutor } from "../shared/jump";
+import { type Executor as JumpExecutor } from "../shared/jump";
 import { tableExists } from "../shared/sqlite-helpers";
+import {
+  buildAgentResumeCommand,
+  extractRawSessionId,
+  isProcessAlive,
+  normalizeRuntime,
+  resolveAndExecuteSessionJump,
+} from "./session-launcher";
 import type {
   AgentHarnessDescriptor,
   AgentHarnessPort,
@@ -15,6 +22,7 @@ import type {
   ModelTierProfile,
   RuntimeSessionSnapshot,
   SessionIncarnationSnapshot,
+  SessionJumpOptions,
   SessionJumpOutcome,
   SessionLivenessState,
 } from "./types";
@@ -261,7 +269,7 @@ function readLedgerSessions(
     const whereSql = where.length > 0 ? `WHERE ${where.join(" OR ")}` : "";
     const sql = `
       SELECT
-        s.stable_id, s.host, s.runtime, s.cwd, s.branch, s.first_seen_at
+        s.stable_id, s.session, s.host, s.runtime, s.cwd, s.branch, s.first_seen_at
         ${hasCurrent ? ", c.state AS cur_state, c.queue AS cur_queue, c.last_heartbeat_at" : ""}
         ${hasHosts ? ", h.app AS host_app, h.tty AS host_tty" : ""}
       FROM sessions s
@@ -302,17 +310,41 @@ function readLedgerSessions(
 
     return rows.map((r) => {
       const stableId = String(r.stable_id);
+      const rawSessionId = r.session ? String(r.session) : extractRawSessionId(stableId);
+      const harnessId = normalizeRuntime(String(r.runtime || "unknown"));
       const incarnations = incByStable.get(stableId) ?? [];
+      const pid = incarnations[0]?.pid;
+      const processAlive = isProcessAlive(pid);
+      const mappedState = mapCurrentStateToLiveness(r.cur_state, r.cur_queue);
+      const state: SessionLivenessState =
+        mappedState === "blocked"
+          ? "blocked"
+          : processAlive
+            ? "alive"
+            : mappedState === "alive" && typeof pid === "number"
+              ? "exited"
+              : mappedState;
+      const resumeCmd = buildAgentResumeCommand(harnessId, { rawSessionId, cwd: r.cwd ? String(r.cwd) : undefined });
+      const jumpStrategy: "focus" | "resume" | "open_workspace" =
+        state === "blocked" || state === "alive" || processAlive
+          ? "focus"
+          : resumeCmd
+            ? "resume"
+            : "open_workspace";
       return {
         stableId,
-        harnessId: String(r.runtime || "unknown"),
+        rawSessionId,
+        harnessId,
         host: String(r.host || "local"),
         ...(r.cwd ? { cwd: String(r.cwd) } : {}),
         ...(r.branch ? { branch: String(r.branch) } : {}),
         ...(r.host_app ? { terminalApp: String(r.host_app) } : {}),
         ...(r.host_tty ? { terminalTty: String(r.host_tty) } : {}),
-        ...(incarnations[0]?.pid ? { pid: incarnations[0].pid } : {}),
-        state: mapCurrentStateToLiveness(r.cur_state, r.cur_queue),
+        ...(pid ? { pid } : {}),
+        state,
+        processAlive,
+        jumpStrategy,
+        ...(resumeCmd ? { resumeCommand: resumeCmd.join(" ") } : {}),
         ...(r.cur_queue ? { queue: String(r.cur_queue) } : {}),
         ...(isoFromEpoch(r.last_heartbeat_at ?? r.first_seen_at)
           ? { lastHeartbeatAt: isoFromEpoch(r.last_heartbeat_at ?? r.first_seen_at) }
@@ -390,16 +422,28 @@ export function createLocalWorkspacePort(
               alive = false;
             }
           }
+          const runtime = normalizeRuntime(ref.runtimeKind || "pi");
+          const effectiveCwd = ref.cwd || row.cwd ? String(ref.cwd || row.cwd) : undefined;
+          const resumeCmd = buildAgentResumeCommand(runtime, {
+            rawSessionId: stableId,
+            sessionFile: ref.sessionFile,
+            cwd: effectiveCwd,
+          });
+          const state: SessionLivenessState = typeof ref.pid === "number" ? (alive ? "alive" : "exited") : "unknown";
           byId.set(stableId, {
             stableId,
-            harnessId: String(ref.runtimeKind || "pi"),
+            rawSessionId: stableId,
+            harnessId: runtime,
             ...(modelStr ? { modelId: modelStr } : {}),
             host: "local",
-            ...(ref.cwd || row.cwd ? { cwd: String(ref.cwd || row.cwd) } : {}),
+            ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
             ...(ref.sessionFile ? { sessionFile: ref.sessionFile } : {}),
             ...(typeof ref.pid === "number" ? { pid: ref.pid } : {}),
             ...(typeof ref.pgid === "number" ? { pgid: ref.pgid } : {}),
-            state: typeof ref.pid === "number" ? (alive ? "alive" : "exited") : "unknown",
+            state,
+            processAlive: alive,
+            jumpStrategy: alive ? "focus" : resumeCmd ? "resume" : "open_workspace",
+            ...(resumeCmd ? { resumeCommand: resumeCmd.join(" ") } : {}),
             ...(isoFromEpoch(row.created_at) ? { lastHeartbeatAt: isoFromEpoch(row.created_at) } : {}),
             incarnations: [],
           });
@@ -494,74 +538,124 @@ export function createLocalWorkspacePort(
     return Array.from(map.values()).slice(0, 30);
   }
 
-  async function jumpToSession(stableId: string): Promise<SessionJumpOutcome> {
+  async function jumpToSession(stableId: string, options: SessionJumpOptions = {}): Promise<SessionJumpOutcome> {
     const id = String(stableId || "").trim();
     if (!id) return { ok: false, opened: false, stableId: "", error: "invalid_stable_id" };
-    if (!ledgerPath || !existsSync(ledgerPath)) {
-      return { ok: false, opened: false, stableId: id, error: "ledger_unavailable" };
-    }
-    let ledgerDb: Database | null = null;
+
     let hostRow: { app: string; session_id: string | null; tty: string | null } | null = null;
     let attachRow: { platform: string; binding: string } | null = null;
     let sessionHost: string | null = null;
-    try {
-      ledgerDb = new Database(ledgerPath, { readonly: true });
-      if (tableExists(ledgerDb, "sessions")) {
-        const s = ledgerDb.query<{ host: string | null }, [string]>("SELECT host FROM sessions WHERE stable_id=?").get(id);
-        sessionHost = s?.host ?? null;
-      }
-      if (tableExists(ledgerDb, "session_hosts")) {
-        hostRow = ledgerDb
-          .query<{ app: string; session_id: string | null; tty: string | null }, [string]>(
-            "SELECT app, session_id, tty FROM session_hosts WHERE stable_id=?",
-          )
-          .get(id);
-      }
-      if (!hostRow && tableExists(ledgerDb, "attachments")) {
-        attachRow = ledgerDb
-          .query<{ platform: string; binding: string }, [string]>(
-            "SELECT platform, binding FROM attachments WHERE stable_id=? AND valid=1 ORDER BY observed_at DESC LIMIT 1",
-          )
-          .get(id);
-      }
-    } catch (err) {
-      return { ok: false, opened: false, stableId: id, error: err instanceof Error ? err.message : "ledger_read_failed" };
-    } finally {
-      try { ledgerDb?.close(); } catch {}
-    }
+    let runtime: string | undefined;
+    let rawSessionId: string | undefined;
+    let cwd: string | undefined;
+    let sessionFile: string | undefined;
+    let pid: number | undefined;
+    let pgid: number | undefined;
+    let state: SessionLivenessState = "unknown";
 
-    const target = hostRow
-      ? {
-          source: "host" as const,
-          platform: hostRow.app.toLowerCase(),
-          binding: hostRow.session_id || hostRow.tty,
-          tty: hostRow.tty,
-          host: sessionHost,
-        }
-      : attachRow
-        ? {
-            source: "attachment" as const,
-            platform: attachRow.platform.toLowerCase(),
-            binding: attachRow.binding,
-            tty: null,
-            host: sessionHost,
+    if (ledgerPath && existsSync(ledgerPath)) {
+      let ledgerDb: Database | null = null;
+      try {
+        ledgerDb = new Database(ledgerPath, { readonly: true });
+        if (tableExists(ledgerDb, "sessions")) {
+          const s = ledgerDb
+            .query<{ host: string | null; runtime: string | null; session: string | null; cwd: string | null }, [string]>(
+              "SELECT host, runtime, session, cwd FROM sessions WHERE stable_id=?",
+            )
+            .get(id);
+          if (s) {
+            sessionHost = s.host;
+            runtime = s.runtime ?? undefined;
+            rawSessionId = s.session ?? undefined;
+            cwd = s.cwd ?? undefined;
           }
-        : null;
-
-    if (!target || !target.binding) {
-      return { ok: false, opened: false, stableId: id, error: "no_terminal_binding_found" };
+        }
+        if (tableExists(ledgerDb, "current")) {
+          const cur = ledgerDb
+            .query<{ state: string | null; queue: string | null }, [string]>(
+              "SELECT state, queue FROM current WHERE stable_id=?",
+            )
+            .get(id);
+          if (cur) state = mapCurrentStateToLiveness(cur.state, cur.queue);
+        }
+        if (tableExists(ledgerDb, "session_incarnations")) {
+          const inc = ledgerDb
+            .query<{ pid: number | null }, [string]>(
+              "SELECT pid FROM session_incarnations WHERE stable_id=? ORDER BY COALESCE(last_seen_at, started_at, 0) DESC LIMIT 1",
+            )
+            .get(id);
+          if (typeof inc?.pid === "number") pid = inc.pid;
+        }
+        if (tableExists(ledgerDb, "session_hosts")) {
+          hostRow = ledgerDb
+            .query<{ app: string; session_id: string | null; tty: string | null }, [string]>(
+              "SELECT app, session_id, tty FROM session_hosts WHERE stable_id=?",
+            )
+            .get(id);
+        }
+        if (!hostRow && tableExists(ledgerDb, "attachments")) {
+          attachRow = ledgerDb
+            .query<{ platform: string; binding: string }, [string]>(
+              "SELECT platform, binding FROM attachments WHERE stable_id=? AND valid=1 ORDER BY observed_at DESC LIMIT 1",
+            )
+            .get(id);
+        }
+      } catch (err) {
+        return { ok: false, opened: false, stableId: id, error: err instanceof Error ? err.message : "ledger_read_failed" };
+      } finally {
+        try { ledgerDb?.close(); } catch {}
+      }
     }
 
-    const res = await performJump(target, jumpExecutor);
-    return {
-      ok: res.opened,
-      opened: res.opened,
-      stableId: id,
-      platform: target.platform,
-      binding: target.binding,
-      ...(target.tty ? { tty: target.tty } : {}),
-      ...(res.error ? { error: res.error } : {}),
-    };
+    // Merge conversation session_reference fallback from Control DB
+    if (tableExists(db, "conversations")) {
+      const convRows = db
+        .query<{ session_reference: string | null; cwd: string | null }, []>(
+          "SELECT session_reference, cwd FROM conversations WHERE session_reference IS NOT NULL ORDER BY created_at DESC LIMIT 80",
+        )
+        .all();
+      for (const row of convRows) {
+        const ref = parseJsonSafe<{
+          runtimeKind?: string;
+          sessionId?: string;
+          cwd?: string;
+          sessionFile?: string;
+          pid?: number;
+          pgid?: number;
+        }>(row.session_reference);
+        if (ref?.sessionId === id || ref?.sessionId === rawSessionId) {
+          runtime = runtime || ref.runtimeKind || "pi";
+          rawSessionId = rawSessionId || ref.sessionId;
+          cwd = cwd || ref.cwd || row.cwd || undefined;
+          sessionFile = sessionFile || ref.sessionFile;
+          if (typeof ref.pid === "number" && !pid) pid = ref.pid;
+          if (typeof ref.pgid === "number" && !pgid) pgid = ref.pgid;
+          break;
+        }
+      }
+    }
+
+    return resolveAndExecuteSessionJump(
+      {
+        stableId: id,
+        rawSessionId: rawSessionId || extractRawSessionId(id),
+        runtime,
+        cwd,
+        sessionFile,
+        pid,
+        pgid,
+        state,
+        host: sessionHost,
+        hostBinding: hostRow
+          ? { platform: hostRow.app.toLowerCase(), binding: hostRow.session_id || hostRow.tty || "", tty: hostRow.tty }
+          : null,
+        attachBinding: attachRow
+          ? { platform: attachRow.platform.toLowerCase(), binding: attachRow.binding }
+          : null,
+      },
+      options,
+      jumpExecutor,
+    );
   }
 
   return { listWorkspaces, listSessions, jumpToSession };
