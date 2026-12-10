@@ -1,4 +1,23 @@
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
 export type JumpResult = { opened: boolean; error?: string };
+
+export function resolveTernBin(): string | null {
+  try {
+    const found = Bun.which("tern");
+    if (found) return found;
+  } catch {}
+  const candidates = [
+    "/Applications/Tern.app/Contents/MacOS/tern",
+    join(homedir(), "Applications", "Tern.app", "Contents", "MacOS", "tern"),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
 
 export type Executor = (
   command: string,
@@ -108,16 +127,39 @@ export async function performJump(
     const platform = (input.platform || "").toLowerCase();
 
     if (platform === "tern") {
-      const focused = await exec("tern", ["focus", input.binding], JUMP_TIMEOUT_MS);
+      const ternBin = resolveTernBin() ?? "tern";
+      let focused = await exec(ternBin, ["focus", input.binding], JUMP_TIMEOUT_MS);
+      if (!focused.ok) {
+        const inspect = await exec(ternBin, ["inspect", "--json"], 3000);
+        if (inspect.ok && inspect.stdout) {
+          try {
+            const parsed = JSON.parse(inspect.stdout) as { clients?: Array<{ kind?: string; window?: string }> };
+            const windows = (parsed.clients ?? [])
+              .filter((c) => c.kind === "window" && typeof c.window === "string")
+              .map((c) => c.window as string)
+              .sort((a, b) => (a === "quick" ? 1 : b === "quick" ? -1 : 0));
+            for (const wk of new Set(windows)) {
+              const attempt = await exec(ternBin, ["focus", "--window", wk, input.binding], JUMP_TIMEOUT_MS);
+              if (attempt.ok) {
+                focused = attempt;
+                break;
+              }
+            }
+          } catch {}
+        }
+      }
       if (!focused.ok) return failed(focused);
       await exec("open", ["-a", "Tern"], JUMP_TIMEOUT_MS);
+      await exec("osascript", ["-e", 'tell application "Tern" to activate'], JUMP_TIMEOUT_MS);
       return { opened: true };
     }
 
     if (platform === "antigravity") {
       const args = input.binding.startsWith("/") ? ["-a", "Antigravity", input.binding] : ["-a", "Antigravity"];
       const opened = await exec("open", args, JUMP_TIMEOUT_MS);
-      return opened.ok ? { opened: true } : failed(opened);
+      if (!opened.ok) return failed(opened);
+      await exec("osascript", ["-e", 'tell application "Antigravity" to activate'], JUMP_TIMEOUT_MS);
+      return { opened: true };
     }
 
     if (platform === "iterm" || platform === "iterm2") {

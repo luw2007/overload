@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { buildFeishuAppLink } from "../adapters/feishu-vip-batcher";
-import { defaultExecutor, performJump, type Executor } from "../shared/jump";
+import { defaultExecutor, performJump, resolveTernBin, type Executor } from "../shared/jump";
 import { tableExists } from "../shared/sqlite-helpers";
 import type { SessionJumpOutcome, SessionLivenessState } from "./types";
 
@@ -227,12 +227,28 @@ export function buildAgentResumeCommand(
 
 function runtimeMatchesProcessName(runtime: string, procName?: string, argv?: readonly string[]): boolean {
   const name = String(procName || "").toLowerCase();
+  const tokens = Array.isArray(argv)
+    ? argv.map((a) => String(a || "").trim().toLowerCase().split("/").pop() || "")
+    : [];
   const cmd = Array.isArray(argv) ? argv.join(" ").toLowerCase() : "";
-  if (runtime === "agy") return name.includes("antigravity") || name === "agy" || cmd.includes("antigravity");
-  if (runtime === "pi") return name === "pi" || cmd.includes("/pi ") || cmd.includes(" pi ");
-  if (runtime === "omp") return name === "omp" || cmd.includes("/omp ") || cmd.includes(" omp ");
-  if (runtime === "claude") return name.includes("claude") || cmd.includes("claude");
-  if (runtime === "codex") return name.includes("codex") || cmd.includes("codex");
+  if (runtime === "agy") {
+    return name.includes("antigravity") || name === "agy" || tokens.includes("antigravity") || tokens.includes("agy") || cmd.includes("antigravity");
+  }
+  if (runtime === "pi") return name === "pi" || tokens.includes("pi");
+  if (runtime === "omp") return name === "omp" || tokens.includes("omp");
+  if (runtime === "claude") return name.includes("claude") || tokens.some((t) => t.includes("claude")) || cmd.includes("claude");
+  if (runtime === "codex") return name.includes("codex") || tokens.some((t) => t.includes("codex")) || cmd.includes("codex");
+  return false;
+}
+
+function titleHintsRuntime(runtime: string, title?: string): boolean {
+  const t = String(title || "").toLowerCase();
+  if (!t || runtime === "unknown") return false;
+  if (runtime === "agy") return t.includes("agy") || t.includes("antigravity");
+  if (runtime === "pi") return t.includes("π") || /\bpi\b/.test(t);
+  if (runtime === "omp") return /\bomp\b/.test(t);
+  if (runtime === "claude") return t.includes("claude");
+  if (runtime === "codex") return t.includes("codex");
   return false;
 }
 
@@ -244,46 +260,32 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
-export async function findLiveTernBlock(
-  target: {
-    readonly pid?: number;
-    readonly pgid?: number;
-    readonly rawSessionId?: string;
-    readonly runtime?: string;
-    readonly cwd?: string;
-    readonly allowCwdFallback?: boolean;
-  },
-  exec: Executor = defaultExecutor,
-): Promise<{
-  readonly blockId: string;
-  readonly windowKey?: string;
-  readonly title: string;
-  readonly matchedBy: "pid" | "session_id" | "cwd_runtime" | "cwd";
-  readonly foregroundName?: string;
-} | null> {
-  const inspect = await exec("tern", ["inspect", "--json"], 3500);
-  if (!inspect.ok || !inspect.stdout) return null;
-
-  let parsed: {
-    sessions?: Array<{
-      name?: string;
-      tabs?: Array<{
-        blocks?: Array<{ id?: number | string; title?: string; cwd?: string; live?: boolean }>;
-      }>;
+interface TernInspectPayload {
+  sessions?: Array<{
+    name?: string;
+    tabs?: Array<{
+      blocks?: Array<{ id?: number | string; title?: string; cwd?: string; live?: boolean }>;
     }>;
-    clients?: Array<{ kind?: string; window?: string }>;
-  };
+  }>;
+  clients?: Array<{ kind?: string; window?: string }>;
+}
+
+function parseTernInspect(stdout?: string): TernInspectPayload | null {
+  if (!stdout) return null;
   try {
-    parsed = JSON.parse(inspect.stdout);
+    return JSON.parse(stdout) as TernInspectPayload;
   } catch {
     return null;
   }
+}
 
-  const windowKey = parsed.clients?.find((c) => c.kind === "window" && c.window && c.window !== "quick")?.window
-    ?? parsed.clients?.find((c) => c.kind === "window" && c.window)?.window;
-
+function extractTernBlocks(parsed: TernInspectPayload, windowKey?: string): {
+  readonly blocks: TernBlockCandidate[];
+  readonly hasSession: boolean;
+} {
+  const sessions = parsed.sessions ?? [];
   const blocks: TernBlockCandidate[] = [];
-  for (const sess of parsed.sessions ?? []) {
+  for (const sess of sessions) {
     for (const tab of sess.tabs ?? []) {
       for (const blk of tab.blocks ?? []) {
         if (blk.live === false || blk.id === undefined || blk.id === null) continue;
@@ -298,7 +300,101 @@ export async function findLiveTernBlock(
       }
     }
   }
-  if (blocks.length === 0) return null;
+  return { blocks, hasSession: sessions.length > 0 };
+}
+
+function orderedWindowKeys(parsed: TernInspectPayload): string[] {
+  const seen = new Set<string>();
+  const regular: string[] = [];
+  const quick: string[] = [];
+  for (const c of parsed.clients ?? []) {
+    if (c.kind !== "window" || typeof c.window !== "string") continue;
+    const key = c.window;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (key === "quick") quick.push(key);
+    else regular.push(key);
+  }
+  return [...regular, ...quick];
+}
+
+async function inspectTernWindows(
+  exec: Executor,
+  ternBin: string,
+): Promise<{
+  readonly blocks: TernBlockCandidate[];
+  readonly activeWindowKey?: string;
+  readonly hasSession: boolean;
+} | null> {
+  const initialRes = await exec(ternBin, ["inspect", "--json"], 3500);
+  if (!initialRes.ok) return null;
+  const initial = parseTernInspect(initialRes.stdout);
+  if (!initial) return null;
+
+  const keys = orderedWindowKeys(initial);
+  if (keys.length === 0) {
+    const extracted = extractTernBlocks(initial);
+    return { blocks: extracted.blocks, hasSession: extracted.hasSession };
+  }
+
+  // Fast path: single window and initial inspect already returned its sessions.
+  if (keys.length === 1 && (initial.sessions?.length ?? 0) > 0) {
+    const extracted = extractTernBlocks(initial, keys[0]);
+    return { blocks: extracted.blocks, activeWindowKey: keys[0], hasSession: true };
+  }
+
+  // Under launchd (no $TERN_PANE), default inspect targets the first window (often empty "quick").
+  // Enumerate all window keys (regular windows first) so live discovery and new-tab spawn hit the real window.
+  const allBlocks: TernBlockCandidate[] = [];
+  const seenBlockIds = new Set<string>();
+  let activeWindowKey: string | undefined;
+  let hasSession = false;
+
+  for (const wk of keys.slice(0, 6)) {
+    const res = await exec(ternBin, ["inspect", "--window", wk, "--json"], 3500);
+    if (!res.ok) continue;
+    const payload = parseTernInspect(res.stdout);
+    if (!payload) continue;
+    const extracted = extractTernBlocks(payload, wk);
+    if (extracted.hasSession && !hasSession) {
+      hasSession = true;
+      activeWindowKey = wk;
+    }
+    for (const blk of extracted.blocks) {
+      if (seenBlockIds.has(blk.id)) continue;
+      seenBlockIds.add(blk.id);
+      allBlocks.push(blk);
+    }
+  }
+
+  return {
+    blocks: allBlocks,
+    activeWindowKey: activeWindowKey ?? keys[0],
+    hasSession,
+  };
+}
+
+export async function findLiveTernBlock(
+  target: {
+    readonly pid?: number;
+    readonly pgid?: number;
+    readonly rawSessionId?: string;
+    readonly runtime?: string;
+    readonly cwd?: string;
+    readonly allowCwdFallback?: boolean;
+  },
+  exec: Executor = defaultExecutor,
+  ternBin = resolveTernBin() ?? "tern",
+): Promise<{
+  readonly blockId: string;
+  readonly windowKey?: string;
+  readonly title: string;
+  readonly matchedBy: "pid" | "session_id" | "cwd_runtime" | "cwd";
+  readonly foregroundName?: string;
+} | null> {
+  const inspected = await inspectTernWindows(exec, ternBin);
+  if (!inspected || inspected.blocks.length === 0) return null;
+  const blocks = inspected.blocks;
 
   const targetCwd = normalizePath(target.cwd);
   const targetRuntime = normalizeRuntime(target.runtime);
@@ -312,15 +408,20 @@ export async function findLiveTernBlock(
     }
   }
 
-  // Prioritize blocks matching cwd first to keep subprocess probes minimal and fast.
-  const prioritized = [
-    ...blocks.filter((b) => targetCwd && b.cwd === targetCwd),
-    ...blocks.filter((b) => !targetCwd || b.cwd !== targetCwd),
-  ].slice(0, target.pid ? 12 : 6);
+  // Prioritize blocks matching cwd + runtime title hint, then cwd, then others.
+  const tier1 = blocks.filter((b) => targetCwd && b.cwd === targetCwd && titleHintsRuntime(targetRuntime, b.title));
+  const tier1Ids = new Set(tier1.map((b) => b.id));
+  const tier2 = blocks.filter((b) => !tier1Ids.has(b.id) && targetCwd && b.cwd === targetCwd);
+  const tier2Ids = new Set(tier2.map((b) => b.id));
+  const tier3 = blocks.filter((b) => !tier1Ids.has(b.id) && !tier2Ids.has(b.id));
+  const prioritized = [...tier1, ...tier2, ...tier3].slice(0, 16);
 
   let cwdRuntimeHit: { block: TernBlockCandidate; fgName?: string } | null = null;
   for (const blk of prioritized) {
-    const procRes = await exec("tern", ["process", blk.id, "--json"], 2000);
+    const procArgs = blk.windowKey
+      ? ["process", "--window", blk.windowKey, blk.id, "--json"]
+      : ["process", blk.id, "--json"];
+    const procRes = await exec(ternBin, procArgs, 2000);
     if (!procRes.ok || !procRes.stdout) continue;
     let info: TernProcessInfo;
     try {
@@ -383,12 +484,53 @@ export async function findLiveTernBlock(
 async function focusTernBlock(
   match: { readonly blockId: string; readonly windowKey?: string },
   exec: Executor,
+  ternBin: string,
 ): Promise<{ ok: boolean; error?: string }> {
   const args = match.windowKey ? ["focus", "--window", match.windowKey, match.blockId] : ["focus", match.blockId];
-  const focused = await exec("tern", args, 4000);
+  const focused = await exec(ternBin, args, 4000);
   if (!focused.ok) return focused;
   await exec("open", ["-a", "Tern"], 3000);
+  await exec("osascript", ["-e", 'tell application "Tern" to activate'], 3000);
   return { ok: true };
+}
+
+async function activateAntigravity(cwd: string | undefined, exec: Executor): Promise<{ ok: boolean; error?: string }> {
+  const args = cwd ? ["-a", "Antigravity", cwd] : ["-a", "Antigravity"];
+  const opened = await exec("open", args, 5000);
+  if (!opened.ok) return opened;
+  await exec("osascript", ["-e", 'tell application "Antigravity" to activate'], 3000);
+  return { ok: true };
+}
+
+async function launchTernCommand(
+  cmd: string[] | null,
+  cwd: string | undefined,
+  exec: Executor,
+  ternBin: string,
+): Promise<{ opened: boolean; blockId?: string; error?: string }> {
+  const inspected = await inspectTernWindows(exec, ternBin);
+  const windowKey = inspected?.activeWindowKey;
+  const windowArgs = windowKey ? ["--window", windowKey] : [];
+  const cwdArgs = cwd ? ["--cwd", cwd] : [];
+  const launchTail = cmd ? ["--keep-open", "--json", "--", ...cmd] : ["--json"];
+
+  const useNewSession = Boolean(inspected && !inspected.hasSession && windowKey);
+  const args = useNewSession
+    ? ["new", "session", "Default", ...windowArgs, ...cwdArgs, ...launchTail]
+    : ["new", "tab", ...windowArgs, ...cwdArgs, ...launchTail];
+
+  const spawned = await exec(ternBin, args, 5000);
+  if (!spawned.ok) return { opened: false, error: spawned.error || "tern_new_tab_failed" };
+  let blockId: string | undefined;
+  if (spawned.stdout) {
+    try {
+      const parsed = JSON.parse(spawned.stdout) as { block?: number | string };
+      if (parsed.block !== undefined && parsed.block !== null) blockId = String(parsed.block);
+    } catch {}
+  }
+  await exec("open", ["-a", "Tern"], 3000);
+  await exec("osascript", ["-e", 'tell application "Tern" to activate'], 3000);
+  return { opened: true, ...(blockId ? { blockId } : {}) };
 }
 
 async function launchResumeInSurface(
@@ -396,18 +538,14 @@ async function launchResumeInSurface(
   cmd: string[],
   cwd: string | undefined,
   exec: Executor,
-): Promise<{ opened: boolean; error?: string }> {
+  ternBin: string,
+): Promise<{ opened: boolean; blockId?: string; error?: string }> {
   if (surface === "antigravity") {
-    const args = cwd ? ["-a", "Antigravity", cwd] : ["-a", "Antigravity"];
-    const res = await exec("open", args, 5000);
+    const res = await activateAntigravity(cwd, exec);
     return res.ok ? { opened: true } : { opened: false, error: res.error || "failed_to_open_antigravity" };
   }
   if (surface === "tern") {
-    const args = ["new", "tab", ...(cwd ? ["--cwd", cwd] : []), "--keep-open", "--", ...cmd];
-    const spawned = await exec("tern", args, 5000);
-    if (!spawned.ok) return { opened: false, error: spawned.error || "tern_new_tab_failed" };
-    await exec("open", ["-a", "Tern"], 3000);
-    return { opened: true };
+    return launchTernCommand(cmd, cwd, exec, ternBin);
   }
   const line = `${cwd ? `cd ${shellQuote(cwd)} && ` : ""}${cmd.map(shellQuote).join(" ")}`;
   const script = `tell application "iTerm2"
@@ -426,7 +564,7 @@ export async function resolveAndExecuteSessionJump(
   target: SessionJumpTarget,
   options: SessionJumpRequestOptions = {},
   exec: Executor = defaultExecutor,
-  deps: { readonly isTernAvailable?: () => boolean; readonly isPidAlive?: (pid?: number | null) => boolean } = {},
+  deps: { readonly isTernAvailable?: () => boolean; readonly ternBin?: string; readonly isPidAlive?: (pid?: number | null) => boolean } = {},
 ): Promise<SessionJumpOutcome> {
   const mode = options.mode ?? "auto";
   const preferredSurface = options.surface ?? "auto";
@@ -436,14 +574,16 @@ export async function resolveAndExecuteSessionJump(
   const pidAlive = (deps.isPidAlive ?? isProcessAlive)(target.pid);
   const isBlocked = target.state === "blocked";
   const isLive = isBlocked || pidAlive || target.state === "alive";
-  const ternAvailable = deps.isTernAvailable ? deps.isTernAvailable() : Boolean(Bun.which("tern"));
+  const resolvedTern = deps.ternBin ?? resolveTernBin();
+  const ternAvailable = deps.isTernAvailable ? deps.isTernAvailable() : Boolean(resolvedTern);
+  const ternBin = resolvedTern ?? "tern";
 
   // Explicit "Open project in Antigravity IDE" shortcut
   if (preferredSurface === "antigravity" && mode === "focus") {
     if (runtime === "agy" && ternAvailable) {
-      const ternHit = await findLiveTernBlock({ pid: target.pid, pgid: target.pgid, rawSessionId, runtime, cwd }, exec);
+      const ternHit = await findLiveTernBlock({ pid: target.pid, pgid: target.pgid, rawSessionId, runtime, cwd }, exec, ternBin);
       if (ternHit) {
-        const res = await focusTernBlock(ternHit, exec);
+        const res = await focusTernBlock(ternHit, exec, ternBin);
         if (res.ok) {
           return {
             ok: true,
@@ -458,7 +598,7 @@ export async function resolveAndExecuteSessionJump(
         }
       }
     }
-    const opened = await exec("open", cwd ? ["-a", "Antigravity", cwd] : ["-a", "Antigravity"], 5000);
+    const opened = await activateAntigravity(cwd, exec);
     return {
       ok: opened.ok,
       opened: opened.ok,
@@ -536,9 +676,10 @@ export async function resolveAndExecuteSessionJump(
           allowCwdFallback: preferredSurface === "tern",
         },
         exec,
+        ternBin,
       );
       if (ternHit) {
-        const res = await focusTernBlock(ternHit, exec);
+        const res = await focusTernBlock(ternHit, exec, ternBin);
         if (res.ok) {
           return {
             ok: true,
@@ -555,7 +696,7 @@ export async function resolveAndExecuteSessionJump(
     }
 
     if (runtime === "agy" && (preferredSurface === "auto" || preferredSurface === "antigravity") && cwd) {
-      const opened = await exec("open", ["-a", "Antigravity", cwd], 5000);
+      const opened = await activateAntigravity(cwd, exec);
       if (opened.ok) {
         return {
           ok: true,
@@ -613,19 +754,18 @@ export async function resolveAndExecuteSessionJump(
       const surface = preferredSurface === "antigravity" ? "antigravity" : ternAvailable ? "tern" : "antigravity";
       const opened =
         surface === "tern"
-          ? await exec("tern", ["new", "tab", "--cwd", cwd], 5000)
-          : await exec("open", ["-a", "Antigravity", cwd], 5000);
-      if (opened.ok && surface === "tern") await exec("open", ["-a", "Tern"], 3000);
+          ? await launchTernCommand(null, cwd, exec, ternBin)
+          : await activateAntigravity(cwd, exec).then((r) => ({ opened: r.ok, error: r.error }));
       return {
-        ok: opened.ok,
-        opened: opened.ok,
+        ok: opened.opened,
+        opened: opened.opened,
         stableId: target.stableId,
-        action: opened.ok ? "opened_workspace" : "resume_failed",
+        action: opened.opened ? "opened_workspace" : "resume_failed",
         platform: surface,
         runtime,
-        ...(cwd ? { binding: cwd } : {}),
-        detail: opened.ok ? `已在 ${surface} 打开工作目录 ${cwd}` : undefined,
-        ...(opened.ok ? {} : { error: opened.error || "workspace_open_failed" }),
+        ...(opened.blockId || cwd ? { binding: opened.blockId || cwd } : {}),
+        detail: opened.opened ? `已在 ${surface} 打开工作目录 ${cwd}` : undefined,
+        ...(opened.opened ? {} : { error: opened.error || "workspace_open_failed" }),
       };
     }
     return { ok: false, opened: false, stableId: target.stableId, action: "resume_failed", runtime, error: "resume_unsupported_for_runtime" };
@@ -644,7 +784,7 @@ export async function resolveAndExecuteSessionJump(
               ? "antigravity"
               : "iterm2";
 
-  const launched = await launchResumeInSurface(chosenSurface, resumeCmd, cwd, exec);
+  const launched = await launchResumeInSurface(chosenSurface, resumeCmd, cwd, exec, ternBin);
   const cmdText = resumeCmd.join(" ");
   return {
     ok: launched.opened,
@@ -653,7 +793,7 @@ export async function resolveAndExecuteSessionJump(
     action: launched.opened ? "resumed" : "resume_failed",
     platform: chosenSurface,
     runtime,
-    ...(cwd ? { binding: cwd } : {}),
+    ...(launched.blockId || cwd ? { binding: launched.blockId || cwd } : {}),
     command: cmdText,
     detail: launched.opened
       ? chosenSurface === "antigravity"

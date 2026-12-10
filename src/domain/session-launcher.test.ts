@@ -103,7 +103,7 @@ describe("Feishu AppLink & local session jump/resume launcher", () => {
           }),
         };
       }
-      if (cmd === "tern" && args[0] === "process" && args[1] === "609885356152") {
+      if (cmd === "tern" && args[0] === "process" && args.includes("609885356152")) {
         return {
           ok: true,
           stdout: JSON.stringify({
@@ -126,7 +126,7 @@ describe("Feishu AppLink & local session jump/resume launcher", () => {
       },
       { mode: "auto" },
       fakeExec,
-      { isTernAvailable: () => true, isPidAlive: () => true },
+      { isTernAvailable: () => true, ternBin: "tern", isPidAlive: () => true },
     );
 
     expect(outcome).toMatchObject({ ok: true, opened: true, action: "focused", platform: "tern", binding: "609885356152" });
@@ -153,7 +153,7 @@ describe("Feishu AppLink & local session jump/resume launcher", () => {
       },
       { mode: "auto" },
       fakeExec,
-      { isTernAvailable: () => true, isPidAlive: () => true },
+      { isTernAvailable: () => true, ternBin: "tern", isPidAlive: () => true },
     );
 
     expect(outcome.ok).toBe(false);
@@ -185,7 +185,7 @@ describe("Feishu AppLink & local session jump/resume launcher", () => {
       },
       { mode: "auto" },
       fakeExec,
-      { isTernAvailable: () => true, isPidAlive: () => false },
+      { isTernAvailable: () => true, ternBin: "tern", isPidAlive: () => false },
     );
     expect(resumed).toMatchObject({
       ok: true,
@@ -199,7 +199,7 @@ describe("Feishu AppLink & local session jump/resume launcher", () => {
       calls.some(
         (c) =>
           c.cmd === "tern" &&
-          c.args.join(" ") === "new tab --cwd /Users/example/ai/overload --keep-open -- omp --resume 01a26008-d8f7",
+          c.args.join(" ") === "new tab --cwd /Users/example/ai/overload --keep-open --json -- omp --resume 01a26008-d8f7",
       ),
     ).toBe(true);
 
@@ -212,9 +212,102 @@ describe("Feishu AppLink & local session jump/resume launcher", () => {
       },
       { mode: "focus", surface: "antigravity" },
       fakeExec,
-      { isTernAvailable: () => true, isPidAlive: () => false },
+      { isTernAvailable: () => true, ternBin: "tern", isPidAlive: () => false },
     );
     expect(agyOpen).toMatchObject({ ok: true, opened: true, action: "opened_workspace", platform: "antigravity" });
     expect(calls.some((c) => c.cmd === "open" && c.args.join(" ") === "-a Antigravity /Users/example/ai/overload")).toBe(true);
+  });
+
+  test("enumerates non-quick Tern window when default inspect targets empty quick window (launchd env)", async () => {
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+    const fakeExec: Executor = async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === "tern" && args[0] === "inspect" && !args.includes("--window")) {
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            sessions: [],
+            clients: [
+              { kind: "window", window: "quick" },
+              { kind: "window", window: "10" },
+            ],
+          }),
+        };
+      }
+      if (cmd === "tern" && args[0] === "inspect" && args[2] === "10") {
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            sessions: [
+              {
+                name: "Default",
+                tabs: [
+                  {
+                    blocks: [{ id: 609885356172, title: "π - overload", cwd: "/Users/example/ai/overload", live: true }],
+                  },
+                ],
+              },
+            ],
+          }),
+        };
+      }
+      if (cmd === "tern" && args[0] === "inspect" && args[2] === "quick") {
+        return { ok: true, stdout: JSON.stringify({ sessions: [] }) };
+      }
+      if (cmd === "tern" && args[0] === "process" && args.includes("609885356172")) {
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            pane: 609885356172,
+            group: 26343,
+            foreground: {
+              pid: 26343,
+              name: "bash",
+              argv: ["/bin/sh", "/usr/bin/command", "pi"],
+              cwd: "/Users/example/ai/overload",
+            },
+          }),
+        };
+      }
+      if (cmd === "tern" && args[0] === "new") {
+        return { ok: true, stdout: JSON.stringify({ session: 1, tab: 2, block: 999001 }) };
+      }
+      return { ok: true, stdout: "" };
+    };
+
+    const focused = await resolveAndExecuteSessionJump(
+      {
+        stableId: "local:pi:live-pi",
+        runtime: "pi",
+        cwd: "/Users/example/ai/overload",
+        state: "exited",
+      },
+      { mode: "focus", surface: "tern" },
+      fakeExec,
+      { isTernAvailable: () => true, ternBin: "tern", isPidAlive: () => false },
+    );
+    expect(focused).toMatchObject({ ok: true, action: "focused", platform: "tern", binding: "609885356172" });
+    expect(calls.some((c) => c.cmd === "tern" && c.args.join(" ") === "process --window 10 609885356172 --json")).toBe(true);
+    expect(calls.some((c) => c.cmd === "tern" && c.args.join(" ") === "focus --window 10 609885356172")).toBe(true);
+
+    const resumed = await resolveAndExecuteSessionJump(
+      {
+        stableId: "local:codex:sess-codex-9",
+        runtime: "codex",
+        cwd: "/Users/example/ai/overload",
+        state: "exited",
+      },
+      { mode: "resume", surface: "tern" },
+      fakeExec,
+      { isTernAvailable: () => true, ternBin: "tern", isPidAlive: () => false },
+    );
+    expect(resumed).toMatchObject({ ok: true, action: "resumed", platform: "tern", binding: "999001", command: "codex resume sess-codex-9" });
+    expect(
+      calls.some(
+        (c) =>
+          c.cmd === "tern" &&
+          c.args.join(" ") === "new tab --window 10 --cwd /Users/example/ai/overload --keep-open --json -- codex resume sess-codex-9",
+      ),
+    ).toBe(true);
   });
 });
