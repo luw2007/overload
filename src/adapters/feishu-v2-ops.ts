@@ -261,7 +261,10 @@ export function buildOutboundDecisionCardV2(
 ): Record<string, unknown> | null {
   const decision = message.decision;
   if (!decision) return null;
-  const isGate = decision.options.includes("approve") && decision.options.includes("deny");
+  const activeOrOriginalOptions =
+    decision.options.length > 0 ? decision.options : (decision.originalOptions ?? []);
+  const isGate =
+    activeOrOriginalOptions.includes("approve") && activeOrOriginalOptions.includes("deny");
   if (isGate || decision.itemId.startsWith("grant:")) return null;
 
   const cardPrompt = decision.detail ? `${decision.title}\n${decision.detail}` : decision.title;
@@ -339,8 +342,8 @@ export function buildOutboundDecisionCardV2(
 
   if (
     decision.requestMethod === "select" &&
-    decision.options.length >= 2 &&
-    decision.options.length <= 4
+    activeOrOriginalOptions.length >= 2 &&
+    activeOrOriginalOptions.length <= 4
   ) {
     const card = buildInlineChoiceCardV2({
       cardId,
@@ -349,7 +352,7 @@ export function buildOutboundDecisionCardV2(
       targetVersion: decision.revision,
       title: decision.title,
       prompt: decision.detail ? `${decision.title}\n${decision.detail}` : decision.title,
-      options: decision.options.map((opt) => ({ label: opt, value: opt })),
+      options: activeOrOriginalOptions.map((opt) => ({ label: opt, value: opt })),
       ...(isTerminal ? { selectedValue: decision.state } : {}),
       extraActionValue,
       fallbackWebUrl: decision.reviewUrl,

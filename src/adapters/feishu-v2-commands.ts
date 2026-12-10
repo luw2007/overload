@@ -24,6 +24,7 @@ import {
   type FeishuCardCallbackResponse,
 } from "./feishu-cardkit";
 import { loadFeishuConfig } from "./feishu-config";
+import { resolveStoredCardContent } from "./feishu-cli-ask";
 import {
   decodeFormAnswer,
   extractFormValue,
@@ -455,13 +456,18 @@ export async function dispatchFeishuV2CardAction(params: {
       throw error;
     }
 
+    const storedChoice = resolveStoredCardContent(params.config.db, itemId, {
+      title: typeof value.title === "string" && value.title ? value.title : "快速选择",
+      prompt: typeof value.prompt === "string" && value.prompt ? value.prompt : `已选择：${chosen}`,
+      options: [chosen],
+    });
     const updatedCard = buildInlineChoiceCardV2({
       cardId: explicitCardId ?? messageId,
       itemId: itemId ?? messageId,
       askId: askId ?? messageId,
-      title: typeof value.title === "string" && value.title ? value.title : "快速选择",
-      prompt: typeof value.prompt === "string" && value.prompt ? value.prompt : `已选择：${chosen}`,
-      options: [{ label: chosen, value: chosen }],
+      title: storedChoice.title,
+      prompt: storedChoice.prompt,
+      options: storedChoice.options.map((opt) => ({ label: opt, value: opt })),
       selectedValue: chosen,
       mutSeq: 1,
     });
@@ -548,12 +554,16 @@ export async function dispatchFeishuV2CardAction(params: {
       throw error;
     }
 
+    const storedForm = resolveStoredCardContent(params.config.db, itemId, {
+      title: typeof value.title === "string" && value.title ? value.title : "表单提交",
+      prompt: typeof value.prompt === "string" && value.prompt ? value.prompt : "已完成信息收集",
+    });
     const updatedCard = buildFormAskCardV2({
       cardId: explicitCardId ?? messageId,
       itemId: itemId ?? messageId,
       askId: askId ?? messageId,
-      title: typeof value.title === "string" && value.title ? value.title : "表单提交",
-      prompt: typeof value.prompt === "string" && value.prompt ? value.prompt : "已完成信息收集",
+      title: storedForm.title,
+      prompt: storedForm.prompt,
       fields: [],
       submittedSummary,
       mutSeq: 1,

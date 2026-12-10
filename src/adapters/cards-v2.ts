@@ -576,8 +576,16 @@ export function buildFormAskCardV2(input: FormAskCardV2Input): FeishuCardV2 {
   const mutKey = buildAskMutationKey(input.cardId, input.mutSeq ?? 0);
   const elements: FeishuCardV2Element[] = [md(escapeCardMarkdown(input.prompt))];
 
+  const isInactiveStatus = input.submittedSummary === "已超时" || input.submittedSummary === "已取消";
   if (input.submittedSummary) {
-    elements.push(md(`✅ **已提交回答**：${escapeCardMarkdown(input.submittedSummary)}`));
+    elements.push(hr());
+    elements.push(
+      md(
+        isInactiveStatus
+          ? `${input.submittedSummary === "已超时" ? "⏱️" : "🚫"} **状态**：${escapeCardMarkdown(input.submittedSummary)}`
+          : `✅ **已提交回答**：${escapeCardMarkdown(input.submittedSummary)}`,
+      ),
+    );
   } else {
     const formEls: FeishuCardV2Element[] = [];
     let hasInput = false;
@@ -661,7 +669,7 @@ export function buildFormAskCardV2(input: FormAskCardV2Input): FeishuCardV2 {
       config: { update_multi: true, width_mode: "fill" },
       header: {
         title: plain(`💬 需要你的决策 · ${oneLine(input.title)}`),
-        template: input.submittedSummary ? "green" : "blue",
+        template: input.submittedSummary ? (isInactiveStatus ? "grey" : "green") : "blue",
       },
       body: { direction: "vertical", elements },
     },
@@ -727,9 +735,23 @@ export function buildInlineChoiceCardV2(input: InlineChoiceCardV2Input): FeishuC
   const opts = input.options.slice(0, 4);
   const elements: FeishuCardV2Element[] = [md(escapeCardMarkdown(input.prompt))];
 
+  const isInactiveChoice = input.selectedValue === "已超时" || input.selectedValue === "已取消";
   if (input.selectedValue !== undefined) {
     const hit = opts.find(o => o.value === input.selectedValue);
-    elements.push(md(`✅ **已选择**：${escapeCardMarkdown(hit ? hit.label : input.selectedValue)}`));
+    if (opts.length > 0) {
+      const summaryOpts = opts
+        .map(o => (o.value === input.selectedValue ? `**✓ ${escapeCardMarkdown(o.label)}**` : escapeCardMarkdown(o.label)))
+        .join(" · ");
+      elements.push(md(`原选项：${summaryOpts}`));
+    }
+    elements.push(hr());
+    elements.push(
+      md(
+        isInactiveChoice
+          ? `${input.selectedValue === "已超时" ? "⏱️" : "🚫"} **状态**：${escapeCardMarkdown(input.selectedValue)}`
+          : `✅ **已选择**：${escapeCardMarkdown(hit ? hit.label : input.selectedValue)}`,
+      ),
+    );
   } else if (opts.length > 0) {
     elements.push(
       btnRow(
@@ -759,7 +781,7 @@ export function buildInlineChoiceCardV2(input: InlineChoiceCardV2Input): FeishuC
       config: { update_multi: true, width_mode: "fill" },
       header: {
         title: plain(`⚡ 快速选择 · ${oneLine(input.title)}`),
-        template: input.selectedValue !== undefined ? "green" : "wathet",
+        template: input.selectedValue !== undefined ? (isInactiveChoice ? "grey" : "green") : "wathet",
       },
       body: { direction: "vertical", elements },
     },

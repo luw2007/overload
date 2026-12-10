@@ -3,7 +3,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveMissingFormActionValue, tryAnswerCliAskByQuote } from "../adapters/feishu-cli-ask";
+import {
+  resolveMissingFormActionValue,
+  resolveStoredCardContent,
+  tryAnswerCliAskByQuote,
+} from "../adapters/feishu-cli-ask";
 import { extractFormValue } from "../adapters/feishu-forms";
 import { buildOutboundDecisionCardV2 } from "../adapters/feishu-v2-ops";
 import { ensureAdapterSchema } from "../adapters/store";
@@ -11,6 +15,7 @@ import type { ChannelAdapter, ChannelAddress, ChannelMessage, DeliveryReceipt } 
 import { getAttention } from "../control/store";
 import { openMailbox, writeHumanAnswer } from "../decision-bot/mailbox";
 import {
+  DEFAULT_SESSION_TTL_MS,
   parseAskCliArgs,
   parseAskDurationMs,
   runAskCore,
@@ -173,10 +178,21 @@ describe("overload ask core & session re-entry", () => {
       expect((submitBtn?.behaviors as Array<{ type: string; value?: { kind?: string } }>)[0]?.type).toBe("callback");
       expect((submitBtn?.behaviors as Array<{ type: string; value?: { kind?: string } }>)[0]?.value?.kind).toBe("ask_form_submit");
 
-      // Terminal patch replaces om_ask_1 and displays the submitted answer.
+      // Terminal patch replaces om_ask_1, preserves full original prompt/context, and appends answer below divider.
       expect(sent[1]!.replaceMessageId).toBe("om_ask_1");
       expect(sent[1]!.terminal).toBe(true);
       expect(sent[1]!.decision?.state).toBe("先清理过期 key，同时准备扩容工单");
+      const terminalFormCard = buildOutboundDecisionCardV2(sent[1]!);
+      expect(terminalFormCard).not.toBeNull();
+      const terminalFormJson = JSON.stringify(terminalFormCard);
+      expect(terminalFormJson).toContain("线上 Redis 内存到 90%");
+      expect(terminalFormJson).toContain("cluster=prod-a");
+      expect(terminalFormJson).toContain("ops-script");
+      expect(terminalFormJson).toContain("先清理过期 key，同时准备扩容工单");
+      expect(terminalFormJson).toContain('"tag":"hr"');
+
+      // Single-turn result also exposes 24h sessionExpiresAt.
+      expect(result.sessionExpiresAt).toBeGreaterThanOrEqual(now + DEFAULT_SESSION_TTL_MS);
 
       const finalItem = getAttention(db, "cli-ask:redis-incident:t1")!;
       expect(finalItem.state).toBe("resolved");
@@ -228,6 +244,27 @@ describe("overload ask core & session re-entry", () => {
       expect(sent[0]!.decision?.requestMethod).toBe("select");
       expect(sent[0]!.decision?.options).toEqual(["staging", "prod"]);
       expect(sent[0]!.address.rootMessageId).toBeUndefined();
+
+      // Terminal choice card stays on v2 InlineChoiceCard (never falls back to legacy v1 card) and preserves all original options.
+      const turn1Terminal = sent.find((m) => m.decision?.itemId === "cli-ask:deploy-v2:t1" && Boolean(m.replaceMessageId))!;
+      expect(turn1Terminal.decision?.originalOptions).toEqual(["staging", "prod"]);
+      const terminalChoiceCard = buildOutboundDecisionCardV2(turn1Terminal);
+      expect(terminalChoiceCard).not.toBeNull();
+      const terminalChoiceJson = JSON.stringify(terminalChoiceCard);
+      expect(terminalChoiceJson).toContain("第一步：发布到哪个环境？");
+      expect(terminalChoiceJson).toContain("✓ staging");
+      expect(terminalChoiceJson).toContain("prod");
+      expect(terminalChoiceJson).toContain('"tag":"hr"');
+
+      // Optimistic callback helper also restores full original title, prompt, and options from DB.
+      const stored = resolveStoredCardContent(db, "cli-ask:deploy-v2:t1", {
+        title: "fallback",
+        prompt: "fallback",
+        options: ["staging"],
+      });
+      expect(stored.title).toBe("第一步：发布到哪个环境？");
+      expect(stored.prompt).toContain("deploy-v2 #1");
+      expect(stored.options).toEqual(["staging", "prod"]);
 
       // Turn 2 in the SAME session threads under Turn 1's rootMessageId!
       now += 1_000;
@@ -635,6 +672,81 @@ describe("overload ask core & session re-entry", () => {
       });
       expect(recoveredInput?.kind).toBe("ask_form_submit");
       expect(recoveredInput?.itemId).toBe("cli-ask:form-fallback-1:t1");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("single-turn ask without --session returns a reusable session valid for 24h and expires after 24h", async () => {
+    const { db } = createTempDb();
+    const { channel, sent } = createFakeChannel();
+    let now = 1_700_000_000_000;
+
+    try {
+      // Turn 1 without --session
+      const turn1 = await runAskCore(
+        { prompt: "单轮自由提问", timeoutMs: 60_000, pollIntervalMs: 10 },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now,
+          sleep: async () => {
+            now += 100;
+            const row = db
+              .query("SELECT item_id FROM control_attention WHERE item_id LIKE 'cli-ask:%' ORDER BY created_at DESC LIMIT 1")
+              .get() as { item_id: string };
+            const item = getAttention(db, row.item_id)!;
+            writeHumanAnswer(
+              db,
+              "extension",
+              item.item_id,
+              "收到",
+              DEFAULT_TARGET.owner,
+              now,
+              String(item.evidence.target_version),
+            );
+          },
+        },
+      );
+      expect(turn1.status).toBe("answered");
+      if (turn1.status !== "answered") throw new Error("expected answered");
+      expect(turn1.session).toMatch(/^ask-/);
+      expect(turn1.sessionExpiresAt).toBe(now + 1 + DEFAULT_SESSION_TTL_MS);
+
+      // Continue using returned session 23h later -> succeeds in same thread!
+      now += 23 * 60 * 60_000;
+      const turn2 = await runAskCore(
+        { prompt: "23小时后追问", session: turn1.session, noWait: true, timeoutMs: 60_000 },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now,
+        },
+      );
+      expect(turn2.status).toBe("waiting");
+      expect(turn2.turn).toBe(2);
+      expect(turn2.rootMessageId).toBe(turn1.messageId);
+      const t2Msg = sent.find((m) => m.decision?.itemId === turn2.askId && !m.replaceMessageId)!;
+      expect(t2Msg.address.rootMessageId).toBe(turn1.messageId);
+
+      // Advance >24h past session TTL (and past turn2's 60s timeout) -> re-entry rejects as expired!
+      now += DEFAULT_SESSION_TTL_MS + 10_000;
+      await expect(
+        runAskCore(
+          { prompt: "超时后的追问", session: turn1.session, timeoutMs: 60_000 },
+          {
+            db,
+            channel,
+            resolveTarget: () => DEFAULT_TARGET,
+            isDaemonRunning: () => true,
+            now: () => now,
+          },
+        ),
+      ).rejects.toThrow(/expired.*24h TTL/i);
     } finally {
       db.close();
     }

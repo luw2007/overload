@@ -302,6 +302,7 @@ export function projectCardsOp(db: Database, itemId?: string): void {
           item.state === "open" && item.effect_state === "not_started"
             ? item.options
             : [],
+        ...(item.state !== "open" && item.options.length > 0 ? { originalOptions: item.options } : {}),
         state,
         ...(typeof item.evidence.request_method === "string"
           ? { requestMethod: item.evidence.request_method as "select" | "confirm" | "input" | "editor" }

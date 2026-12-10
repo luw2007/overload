@@ -245,3 +245,33 @@ export function resolveCardActionValue(
   }
   return resolveMissingFormActionValue(db, action);
 }
+
+/**
+ * Loads the authoritative historical title, prompt, and option list from `control_attention`
+ * so optimistic card updates append status onto the full original card instead of overwriting it.
+ */
+export function resolveStoredCardContent(
+  db: Database | undefined,
+  itemId: string | undefined,
+  fallback: { title: string; prompt: string; options?: string[] },
+): { title: string; prompt: string; options: string[] } {
+  if (db && itemId) {
+    try {
+      const item = getAttention(db, itemId);
+      if (item) {
+        const prompt = item.impact ? `${item.conclusion}\n${item.impact}` : item.conclusion;
+        const options = item.options.filter((o) => o !== "__freeform__");
+        return {
+          title: item.conclusion || fallback.title,
+          prompt: prompt || fallback.prompt,
+          options: options.length > 0 ? options : (fallback.options ?? []),
+        };
+      }
+    } catch {}
+  }
+  return {
+    title: fallback.title,
+    prompt: fallback.prompt,
+    options: fallback.options ?? [],
+  };
+}
