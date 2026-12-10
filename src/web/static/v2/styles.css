@@ -469,13 +469,24 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  max-width: 100%;
+  min-width: 0;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
+  line-height: 1.4;
   border: 1px solid var(--v2-border);
   background: var(--v2-surface-subtle);
   color: var(--v2-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.v2-anchor-badge {
+  font-family: var(--v2-font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .v2-badge--danger,
@@ -662,16 +673,18 @@ body {
 /* Topics 3-Column Grid */
 .v2-topics-view {
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr) 320px;
+  grid-template-columns: 280px minmax(0, 1fr) 320px;
   gap: 16px;
   align-items: start;
 }
 
 .v2-topics-pane {
+  position: relative;
+  min-width: 0;
   background: var(--v2-surface);
   border: 1px solid var(--v2-border);
   border-radius: var(--v2-radius-lg);
-  padding: 14px;
+  padding: 16px;
   box-shadow: var(--v2-shadow-sm);
 }
 
@@ -704,38 +717,62 @@ body {
 }
 
 .v2-topic-row {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
   padding: 10px 12px;
   border-radius: var(--v2-radius-md);
   border: 1px solid var(--v2-border);
-  background: var(--v2-surface-subtle);
+  background: var(--v2-surface);
   cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
 }
 
 .v2-topic-row:hover {
   background: var(--v2-surface-hover);
+  border-color: var(--v2-border-strong);
 }
 
 .v2-topic-row.is-active {
-  border-color: var(--v2-accent);
+  border-color: var(--v2-accent-border);
   background: var(--v2-accent-soft);
+  box-shadow: inset 3px 0 0 var(--v2-accent);
 }
 
 .v2-topic-row__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
   font-weight: 600;
-  margin-bottom: 4px;
+  line-height: 1.4;
+  color: var(--v2-text);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .v2-topic-row__badges {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  margin-bottom: 4px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 6px;
 }
 
 .v2-topic-row__summary {
-  margin: 4px 0 0;
+  margin: 6px 0 0;
   font-size: 12px;
+  line-height: 1.45;
   color: var(--v2-muted);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
 }
 
 .v2-lock-banner {

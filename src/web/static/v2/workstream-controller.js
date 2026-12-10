@@ -31,12 +31,38 @@ export function createWorkstreamController({
   errorText,
 }) {
   let livePollTimer = null;
+  let copyResetTimer = null;
+
+  function patchUi(patch) {
+    paneData.handoffUi = { ...(paneData.handoffUi || {}), ...patch };
+  }
 
   function clearLivePoll() {
     if (livePollTimer) {
       clearTimeout(livePollTimer);
       livePollTimer = null;
     }
+  }
+
+  const onComposerKeyDown = (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter" && ev.target?.dataset?.field === "work-turn-input") {
+      const form = ev.target.closest?.('form[data-form="work-turn-send"]');
+      if (form) {
+        ev.preventDefault();
+        if (typeof form.requestSubmit === "function") form.requestSubmit();
+        else void handleSubmit(form, ev);
+      }
+    }
+  };
+  root?.addEventListener?.("keydown", onComposerKeyDown);
+
+  function destroy() {
+    clearLivePoll();
+    if (copyResetTimer) {
+      clearTimeout(copyResetTimer);
+      copyResetTimer = null;
+    }
+    root?.removeEventListener?.("keydown", onComposerKeyDown);
   }
 
   function hasLiveConversationTurn() {
@@ -78,12 +104,49 @@ export function createWorkstreamController({
       const text = [rawText, ...chips.map((c) => c.mention)].filter(Boolean).join("\n");
       const convSelect = String(form.elements?.conversationId?.value ?? "").trim();
       const createNewConversation = !convSelect || convSelect === "__new__";
+
+      // Optimistic UI: append local sending turn immediately & clear composer, rollback on failure.
+      const prevDetail = paneData.workDetail;
+      const optTurnId = `opt-turn-${Date.now()}`;
+      if (paneData.workDetail) {
+        const prevConvs = Array.isArray(paneData.workDetail.conversations) ? paneData.workDetail.conversations : [];
+        let nextConvs;
+        if (!createNewConversation && prevConvs.some((c) => c.conversationId === convSelect)) {
+          nextConvs = prevConvs.map((c) => {
+            if (c.conversationId !== convSelect) return c;
+            const maxSeq = (c.turns || []).reduce((m, t) => Math.max(m, Number(t.sequence || 0)), 0);
+            return {
+              ...c,
+              turns: [
+                ...(c.turns || []),
+                { turnId: optTurnId, conversationId: c.conversationId, sequence: maxSeq + 1, text, state: "sending", createdAt: new Date().toISOString(), optimistic: true },
+              ],
+            };
+          });
+        } else {
+          const tempConvId = `opt-conv-${Date.now()}`;
+          nextConvs = [
+            {
+              conversationId: tempConvId,
+              workId,
+              channel: "web",
+              anchor: {},
+              createdAt: new Date().toISOString(),
+              turns: [{ turnId: optTurnId, conversationId: tempConvId, sequence: 1, text, state: "sending", createdAt: new Date().toISOString(), optimistic: true }],
+            },
+            ...prevConvs,
+          ];
+        }
+        paneData.workDetail = { ...paneData.workDetail, conversations: nextConvs };
+      }
+      if (form.elements?.text) form.elements.text.value = "";
+      render();
+
       try {
         const res = await api.sendWorkTurn(workId, {
           text,
           ...(createNewConversation ? { createNewConversation: true } : { conversationId: convSelect }),
         });
-        if (form.elements?.text) form.elements.text.value = "";
         showToast(
           res?.queuedBehindActive
             ? `已排队 Turn #${res.sequence}，等待当前轮次完成后自动执行`
@@ -92,10 +155,14 @@ export function createWorkstreamController({
         );
         await refreshTopics();
       } catch (err) {
+        paneData.workDetail = prevDetail;
+        render();
+        const ta = root?.querySelector?.('[data-field="work-turn-input"]');
+        if (ta && !ta.value) ta.value = rawText;
         if (err?.status === 409 && err?.payload?.error === "session_blocked") {
           showToast("当前会话处于阻塞等待状态，请点击「唤起本地终端现场」或前往 Focus 处理", { tone: "warn" });
         } else {
-          showToast(`发送对话失败：${errorText(err, "请求异常")}`);
+          showToast(`发送对话失败，已保留原输入：${errorText(err, "请求异常")}`);
         }
       }
       return true;
@@ -113,6 +180,19 @@ export function createWorkstreamController({
         showToast("契约目标与唯一责任人不能为空", { tone: "warn" });
         return true;
       }
+      const prevDetail = paneData.workDetail;
+      paneData.contractEditorOpen = false;
+      if (paneData.workDetail) {
+        paneData.workDetail = {
+          ...paneData.workDetail,
+          contract: {
+            ...(paneData.workDetail.contract || {}),
+            objective,
+            decision_owner: decisionOwner,
+          },
+        };
+      }
+      render();
       try {
         const res = await api.reviseWorkContract(workId, {
           ...(Number.isSafeInteger(expRev) && expRev >= 1 ? { expectedRevision: expRev } : {}),
@@ -122,11 +202,13 @@ export function createWorkstreamController({
           ...(stopCondition ? { stopCondition } : {}),
           ...(reason ? { reason } : {}),
         });
-        paneData.contractEditorOpen = false;
         showToast(`契约已更新至 r${res?.revision ?? 1}`, { tone: "ok" });
         await refreshTopics();
       } catch (err) {
-        showToast(`保存契约失败：${errorText(err, "请求异常")}`);
+        paneData.workDetail = prevDetail;
+        paneData.contractEditorOpen = true;
+        render();
+        showToast(`保存契约失败，已回滚：${errorText(err, "请求异常")}`);
       }
       return true;
     }
@@ -137,6 +219,8 @@ export function createWorkstreamController({
       const prompt = String(form.elements?.prompt?.value ?? "").trim();
       const isolate = Boolean(form.elements?.isolate?.checked);
       const overrideReason = String(form.elements?.overrideReason?.value ?? "").trim();
+      patchUi({ busyOp: "prepare" });
+      render();
       try {
         const res = await api.handoffWork(workId, {
           targetHarness,
@@ -146,24 +230,28 @@ export function createWorkstreamController({
         });
         if (form.elements?.prompt) form.elements.prompt.value = "";
         if (form.elements?.overrideReason) form.elements.overrideReason.value = "";
-        paneData.handoffUi = {
+        patchUi({
+          busyOp: null,
           confirmingHandoffId: res?.handoffId || null,
+          advancedOpen: false,
           isolateRequired: false,
           isolateHint: null,
-        };
+        });
         showToast(`已准备交接包 → ${targetHarness}，请核对下方信息后确认启动`, { tone: "ok" });
         await refreshTopics();
       } catch (err) {
+        patchUi({ busyOp: null });
         const code = err?.payload?.error || err?.message;
         if (err?.status === 409 && (err?.payload?.requiresIsolate || code === "confirmation_required")) {
-          paneData.handoffUi = {
-            ...(paneData.handoffUi || {}),
+          patchUi({
+            advancedOpen: true,
             isolateRequired: true,
             isolateHint: `预检返回 ${code}：需要勾选「隔离 git worktree」并填写确认理由后再准备交接包。`,
-          };
+          });
           showToast("原现场无法直接同目录接管，请勾选隔离 worktree 并填写确认理由", { tone: "warn" });
           render();
         } else if (err?.status === 409 && (code === "blocked_on_ask" || code === "source_running")) {
+          render();
           showToast(
             code === "blocked_on_ask"
               ? "原会话正在阻塞等待确认（blocked_on_ask），请直接唤起本地终端处理，禁止强行交接"
@@ -174,6 +262,7 @@ export function createWorkstreamController({
           showToast("该事项已有进行中的交接记录，请先在下方确认启动或放弃它", { tone: "warn" });
           await refreshTopics();
         } else {
+          render();
           showToast(`准备交接包失败：${errorText(err, "请求异常")}`);
         }
       }
@@ -213,29 +302,55 @@ export function createWorkstreamController({
       syncLivePoll();
       return true;
     }
+    if (action === "copy-anchor" && target.dataset.fullId) {
+      const fullId = target.dataset.fullId;
+      try {
+        Promise.resolve(globalThis.navigator?.clipboard?.writeText?.(fullId)).catch(() => {});
+      } catch {}
+      patchUi({ copiedId: fullId });
+      render();
+      if (copyResetTimer) clearTimeout(copyResetTimer);
+      copyResetTimer = setTimeout(() => {
+        copyResetTimer = null;
+        if (paneData.handoffUi?.copiedId === fullId) {
+          patchUi({ copiedId: null });
+          render();
+        }
+      }, 1600);
+      showToast(`已复制锚点：${fullId}`, { tone: "ok" });
+      return true;
+    }
+    if (action === "toggle-handoff-advanced") {
+      patchUi({ advancedOpen: !paneData.handoffUi?.advancedOpen });
+      render();
+      return true;
+    }
+    if (action === "toggle-turn-expand" && target.dataset.turnId) {
+      const tid = target.dataset.turnId;
+      const cur = paneData.handoffUi?.expandedTurnIds || {};
+      patchUi({ expandedTurnIds: { ...cur, [tid]: !cur[tid] } });
+      render();
+      return true;
+    }
     if (action === "arm-launch-handoff" && target.dataset.handoffId) {
-      paneData.handoffUi = {
-        ...(paneData.handoffUi || {}),
-        confirmingHandoffId: target.dataset.handoffId,
-      };
+      patchUi({ confirmingHandoffId: target.dataset.handoffId });
       render();
       return true;
     }
     if (action === "cancel-launch-confirm") {
-      paneData.handoffUi = {
-        ...(paneData.handoffUi || {}),
-        confirmingHandoffId: null,
-      };
+      patchUi({ confirmingHandoffId: null });
       render();
       return true;
     }
     if (action === "confirm-launch-handoff" && target.dataset.workId && target.dataset.handoffId) {
       const workId = target.dataset.workId;
       const handoffId = target.dataset.handoffId;
+      patchUi({ busyOp: `launch:${handoffId}` });
+      render();
       api
         .launchWorkHandoff(workId, handoffId, { confirmed: true })
         .then((res) => {
-          paneData.handoffUi = { ...(paneData.handoffUi || {}), confirmingHandoffId: null };
+          patchUi({ busyOp: null, confirmingHandoffId: null });
           const tone = res?.state === "launching" ? "ok" : "warn";
           const msg =
             res?.state === "launching"
@@ -246,20 +361,38 @@ export function createWorkstreamController({
           showToast(msg, { tone });
           return refreshTopics();
         })
-        .catch((err) => showToast(`启动交接失败：${errorText(err, "请求异常")}`));
+        .catch((err) => {
+          patchUi({ busyOp: null });
+          render();
+          showToast(`启动交接失败：${errorText(err, "请求异常")}`);
+        });
       return true;
     }
     if (action === "abandon-handoff" && target.dataset.workId && target.dataset.handoffId) {
       const workId = target.dataset.workId;
       const handoffId = target.dataset.handoffId;
+      const prevDetail = paneData.workDetail;
+      if (paneData.workDetail?.handoffs) {
+        paneData.workDetail = {
+          ...paneData.workDetail,
+          handoffs: paneData.workDetail.handoffs.map((h) =>
+            h.handoffId === handoffId ? { ...h, state: "abandoned", optimistic: true } : h,
+          ),
+        };
+      }
+      patchUi({ confirmingHandoffId: null });
+      render();
       api
         .abandonWorkHandoff(workId, handoffId, { reason: "工作台操作员手动放弃" })
         .then(() => {
-          paneData.handoffUi = { ...(paneData.handoffUi || {}), confirmingHandoffId: null };
           showToast("已放弃该交接记录", { tone: "ok" });
           return refreshTopics();
         })
-        .catch((err) => showToast(`放弃交接失败：${errorText(err, "请求异常")}`));
+        .catch((err) => {
+          paneData.workDetail = prevDetail;
+          render();
+          showToast(`放弃交接失败，已回滚：${errorText(err, "请求异常")}`);
+        });
       return true;
     }
     if (action === "toggle-create-work") {
@@ -301,13 +434,31 @@ export function createWorkstreamController({
       return true;
     }
     if (action === "archive-work" && target.dataset.workId) {
+      const wid = target.dataset.workId;
+      const prevWorks = paneData.works;
+      const prevDetail = paneData.workDetail;
+      paneData.works = (paneData.works || []).map((w) =>
+        w.id === wid ? { ...w, archived: true, allowAgentWrites: false } : w,
+      );
+      if (paneData.workDetail?.work?.id === wid) {
+        paneData.workDetail = {
+          ...paneData.workDetail,
+          work: { ...paneData.workDetail.work, archived: true, allowAgentWrites: false },
+        };
+      }
+      render();
       api
-        .archiveWork(target.dataset.workId)
+        .archiveWork(wid)
         .then(() => {
           showToast("已归档为只读（禁止 Agent 修改）", { tone: "ok" });
           return refreshTopics();
         })
-        .catch((err) => showToast(`归档失败：${errorText(err, "请求异常")}`));
+        .catch((err) => {
+          paneData.works = prevWorks;
+          paneData.workDetail = prevDetail;
+          render();
+          showToast(`归档失败，已回滚：${errorText(err, "请求异常")}`);
+        });
       return true;
     }
     if (action === "continue-topic" && target.dataset.topicId) {
@@ -336,5 +487,5 @@ export function createWorkstreamController({
     return false;
   }
 
-  return { handleSubmit, handleClick, syncLivePoll, destroy: clearLivePoll };
+  return { handleSubmit, handleClick, syncLivePoll, destroy };
 }

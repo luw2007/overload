@@ -63,6 +63,7 @@ export function renderTasksSubViewVNode(tasks = []) {
 }
 
 const TURN_STATE_LABELS = Object.freeze({
+  sending: "发送中…",
   queued: "排队中",
   submitting: "提交中",
   running: "运行中",
@@ -72,6 +73,18 @@ const TURN_STATE_LABELS = Object.freeze({
   failed: "失败",
   unknown: "结果未知",
 });
+
+function formatShortAnchor(id, kind = "om") {
+  const raw = String(id || "").trim();
+  if (!raw) return "";
+  if (raw.length <= 14) return raw;
+  return `${kind === "omt" ? "线程" : "飞书"} · …${raw.slice(-6)}`;
+}
+
+function isLongOutput(text) {
+  if (!text) return false;
+  return text.length > 280 || text.split("\n").length > 6;
+}
 
 const HANDOFF_STATE_LABELS = Object.freeze({
   ready_to_launch: "待确认启动",
@@ -84,12 +97,14 @@ const HANDOFF_STATE_LABELS = Object.freeze({
   launch_failed: "启动失败",
 });
 
-export function renderConversationsSubViewVNode(conversations = [], sessions = [], activeTopic = null) {
+export function renderConversationsSubViewVNode(conversations = [], sessions = [], activeTopic = null, ui = {}) {
   const locked = isLocked(activeTopic);
+  const copiedId = ui?.copiedId || null;
+  const expandedTurnIds = ui?.expandedTurnIds || {};
   const blockedSession = (sessions || []).find((s) => s.state === "blocked");
   const hasBlockedTurn = (conversations || []).some((c) => (c.turns || []).some((t) => t.state === "blocked"));
   const hasActiveTurn = (conversations || []).some((c) =>
-    (c.turns || []).some((t) => t.state === "queued" || t.state === "submitting" || t.state === "running"),
+    (c.turns || []).some((t) => t.state === "sending" || t.state === "queued" || t.state === "submitting" || t.state === "running"),
   );
   const blockedBanner =
     blockedSession || hasBlockedTurn
@@ -163,8 +178,13 @@ export function renderConversationsSubViewVNode(conversations = [], sessions = [
           h(
             "div",
             { class: "v2-chat-composer__foot" },
-            h("span", { class: "v2-chat-composer__hint" }, "写入对话轮次后立即唤醒本地 Broker 推进，结果将原地回流"),
-            h("button", { type: "submit", class: "v2-btn--primary v2-btn--compact" }, "发送并执行"),
+            h("span", { class: "v2-chat-composer__hint" }, "写入后立即唤醒本地 Broker 执行并原地回流"),
+            h(
+              "button",
+              { type: "submit", class: "v2-btn--primary v2-btn--compact" },
+              "发送并执行",
+              h("span", { class: "v2-kbd" }, "⌘↵"),
+            ),
           ),
         )
       : null;
@@ -194,9 +214,21 @@ export function renderConversationsSubViewVNode(conversations = [], sessions = [
           h(
             "strong",
             null,
-            `${conv.channel === "feishu" ? "飞书线程" : conv.channel === "web" ? "Web 对话" : "对话线程"} · ${conv.conversationId.slice(0, 12)}`,
+            `${conv.channel === "feishu" ? "飞书线程" : conv.channel === "web" ? "Web 对话" : "对话线程"} · ${conv.conversationId.slice(0, 8)}`,
           ),
-          conv.anchor?.rootMessageId ? h("span", { class: "v2-anchor-badge v2-anchor-badge--om" }, conv.anchor.rootMessageId) : null,
+          conv.anchor?.rootMessageId
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  class: `v2-anchor-btn v2-anchor-btn--om${copiedId === conv.anchor.rootMessageId ? " v2-anchor-btn--copied" : ""}`,
+                  "data-action": "copy-anchor",
+                  "data-full-id": conv.anchor.rootMessageId,
+                  title: `点击复制飞书锚点：${conv.anchor.rootMessageId}`,
+                },
+                copiedId === conv.anchor.rootMessageId ? "已复制" : formatShortAnchor(conv.anchor.rootMessageId, "om"),
+              )
+            : null,
           conv.sessionId ? h("span", { class: "v2-badge v2-badge--muted v2-mono" }, `session:${conv.sessionId.slice(0, 8)}`) : null,
           conv.model ? h("span", { class: "v2-badge v2-badge--muted" }, `${conv.provider ? `${conv.provider}/` : ""}${conv.model}`) : null,
         ),
@@ -204,28 +236,59 @@ export function renderConversationsSubViewVNode(conversations = [], sessions = [
           ? h(
               "ol",
               { class: "v2-turn-list" },
-              conv.turns.map((turn) =>
-                h(
+              conv.turns.map((turn) => {
+                const longOut = isLongOutput(turn.output);
+                const expanded = Boolean(expandedTurnIds[turn.turnId]);
+                const isLiveTurn = turn.state === "sending" || turn.state === "running" || turn.state === "queued";
+                return h(
                   "li",
-                  { key: turn.turnId, class: "v2-turn-row", "data-turn-state": turn.state },
+                  {
+                    key: turn.turnId,
+                    class: "v2-turn-row",
+                    "data-turn-state": turn.state,
+                    "data-optimistic": turn.optimistic ? "true" : null,
+                  },
                   h(
                     "div",
                     { class: "v2-timeline-entry__meta" },
+                    isLiveTurn ? h("span", { class: "v2-status-dot v2-status-dot--alive v2-status-dot--live", "aria-hidden": "true" }) : null,
                     h("span", { class: "v2-badge" }, `Turn #${turn.sequence}`),
                     h(
                       "span",
                       {
-                        class: `v2-badge v2-badge--${turn.state === "running" || turn.state === "completed" ? "ok" : turn.state === "blocked" || turn.state === "unknown" ? "warning" : turn.state === "failed" ? "danger" : "muted"}`,
+                        class: `v2-badge v2-badge--${turn.state === "running" || turn.state === "completed" ? "ok" : turn.state === "sending" ? "info" : turn.state === "blocked" || turn.state === "unknown" ? "warning" : turn.state === "failed" ? "danger" : "muted"}`,
                       },
                       TURN_STATE_LABELS[turn.state] || turn.state,
                     ),
                     turn.createdAt ? h("time", { title: turn.createdAt }, formatTimestamp(turn.createdAt)) : null,
                   ),
                   h("p", { class: "v2-turn-row__input" }, turn.text),
-                  turn.output ? h("p", { class: "v2-turn-row__output" }, turn.output) : null,
+                  turn.output
+                    ? h(
+                        "div",
+                        { class: "v2-turn-row__output-wrap" },
+                        h(
+                          "p",
+                          { class: `v2-turn-row__output${longOut && !expanded ? " is-clamped" : ""}` },
+                          turn.output,
+                        ),
+                        longOut
+                          ? h(
+                              "button",
+                              {
+                                type: "button",
+                                class: "v2-turn-row__expand",
+                                "data-action": "toggle-turn-expand",
+                                "data-turn-id": turn.turnId,
+                              },
+                              expanded ? "收起输出" : "展开完整输出",
+                            )
+                          : null,
+                      )
+                    : null,
                   turn.reason ? h("p", { class: "v2-turn-row__reason" }, turn.reason) : null,
-                ),
-              ),
+                );
+              }),
             )
           : h("p", { class: "v2-empty" }, "暂无轮次记录"),
       ),
@@ -236,7 +299,9 @@ export function renderConversationsSubViewVNode(conversations = [], sessions = [
 export function renderSessionsSubViewVNode(sessions = [], activeTopic = null, handoffs = [], handoffUi = {}) {
   const locked = isLocked(activeTopic);
   const isolateRequired = Boolean(handoffUi?.isolateRequired);
+  const showAdvanced = Boolean(handoffUi?.advancedOpen) || isolateRequired;
   const confirmingId = handoffUi?.confirmingHandoffId || null;
+  const busyOp = handoffUi?.busyOp || null;
 
   const handoffBar =
     activeTopic && !locked
@@ -261,25 +326,41 @@ export function renderSessionsSubViewVNode(sessions = [], activeTopic = null, ha
               placeholder: "交接指令（写入 handoff packet 目标与约束）",
               "aria-label": "交接说明",
             }),
-            h("button", { type: "submit", class: "v2-btn--primary v2-btn--compact" }, "准备交接包"),
-          ),
-          h(
-            "div",
-            { class: "v2-handoff-form__opts" },
             h(
-              "label",
-              { class: "v2-handoff-check" },
-              h("input", { type: "checkbox", name: "isolate", checked: isolateRequired }),
-              h("span", null, "隔离 git worktree（独立工作副本，不改动原目录）"),
+              "button",
+              {
+                type: "button",
+                class: "v2-btn--ghost v2-btn--compact",
+                "data-action": "toggle-handoff-advanced",
+                "aria-expanded": String(showAdvanced),
+              },
+              showAdvanced ? "收起隔离选项" : "隔离选项",
             ),
-            h("input", {
-              name: "overrideReason",
-              type: "text",
-              placeholder: isolateRequired ? "必填：说明隔离确认理由后重新准备" : "风险/隔离确认理由（原现场活跃度未知时必填）",
-              "aria-label": "隔离确认理由",
-              required: isolateRequired,
-            }),
+            h(
+              "button",
+              { type: "submit", class: "v2-btn--primary v2-btn--compact", disabled: busyOp === "prepare" },
+              busyOp === "prepare" ? "准备中…" : "准备交接包",
+            ),
           ),
+          showAdvanced
+            ? h(
+                "div",
+                { class: "v2-handoff-form__opts", "data-handoff-advanced": "true" },
+                h(
+                  "label",
+                  { class: "v2-handoff-check" },
+                  h("input", { type: "checkbox", name: "isolate", checked: isolateRequired }),
+                  h("span", null, "隔离 git worktree（独立工作副本，不改动原目录）"),
+                ),
+                h("input", {
+                  name: "overrideReason",
+                  type: "text",
+                  placeholder: isolateRequired ? "必填：说明隔离确认理由后重新准备" : "风险/隔离确认理由（原现场活跃度未知时必填）",
+                  "aria-label": "隔离确认理由",
+                  required: isolateRequired,
+                }),
+              )
+            : null,
           handoffUi?.isolateHint
             ? h("p", { class: "v2-alert v2-alert--warning", "data-handoff-isolate-hint": "true" }, handoffUi.isolateHint)
             : null,
@@ -312,6 +393,7 @@ export function renderSessionsSubViewVNode(sessions = [], activeTopic = null, ha
                   class: "v2-subview-card v2-handoff-card",
                   "data-handoff-id": hf.handoffId,
                   "data-handoff-state": hf.state,
+                  "data-optimistic": hf.optimistic ? "true" : null,
                 },
                 h(
                   "div",
@@ -368,8 +450,9 @@ export function renderSessionsSubViewVNode(sessions = [], activeTopic = null, ha
                               "data-action": "confirm-launch-handoff",
                               "data-work-id": activeTopic.id,
                               "data-handoff-id": hf.handoffId,
+                              disabled: busyOp === `launch:${hf.handoffId}`,
                             },
-                            `确认并启动 ${hf.targetAgent}`,
+                            busyOp === `launch:${hf.handoffId}` ? `正在启动 ${hf.targetAgent}…` : `确认并启动 ${hf.targetAgent}`,
                           ),
                           h(
                             "button",

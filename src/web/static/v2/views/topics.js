@@ -118,34 +118,57 @@ export function captureTopicSelectionChip(topic, selectedText, options = {}) {
   return chip;
 }
 
-function renderFeishuBadgesVNode(topic) {
+function formatAnchorLabel(id, kind = "om") {
+  const raw = String(id || "").trim();
+  if (!raw) return "";
+  if (raw.length <= 14) return raw;
+  const prefix = kind === "omt" ? "线程" : "飞书";
+  return `${prefix} · …${raw.slice(-6)}`;
+}
+
+function renderFeishuBadgesVNode(topic, { copiedId = null, compact = false } = {}) {
   const { omId, omtId } = getFeishuAnchors(topic);
   const badges = [];
   if (omId) {
+    const isCopied = copiedId === omId;
     badges.push(
       h(
-        "span",
-        { key: "om", class: "v2-anchor-badge v2-anchor-badge--om", "data-feishu-anchor": "om", title: "Feishu root message" },
-        omId,
+        "button",
+        {
+          key: "om",
+          type: "button",
+          class: `v2-anchor-btn v2-anchor-btn--om${isCopied ? " v2-anchor-btn--copied" : ""}`,
+          "data-feishu-anchor": "om",
+          "data-action": "copy-anchor",
+          "data-full-id": omId,
+          title: `点击复制完整飞书消息 ID：${omId}`,
+        },
+        isCopied ? "已复制" : formatAnchorLabel(omId, "om"),
       ),
     );
   }
-  if (omtId) {
+  if (omtId && !compact) {
+    const isCopied = copiedId === omtId;
     badges.push(
       h(
-        "span",
-        { key: "omt", class: "v2-anchor-badge v2-anchor-badge--omt", "data-feishu-anchor": "omt", title: "Feishu thread" },
-        omtId,
+        "button",
+        {
+          key: "omt",
+          type: "button",
+          class: `v2-anchor-btn${isCopied ? " v2-anchor-btn--copied" : ""}`,
+          "data-feishu-anchor": "omt",
+          "data-action": "copy-anchor",
+          "data-full-id": omtId,
+          title: `点击复制完整飞书线程 ID：${omtId}`,
+        },
+        isCopied ? "已复制" : formatAnchorLabel(omtId, "omt"),
       ),
     );
-  }
-  if (badges.length === 0) {
-    badges.push(h("span", { key: "none", class: "v2-anchor-badge v2-anchor-badge--none" }, "未绑定飞书锚点"));
   }
   return badges;
 }
 
-function renderWriteLockBadgeVNode(topic) {
+function renderWriteLockBadgeVNode(topic, { quietWhenOpen = false } = {}) {
   const locked = isAgentWriteLocked(topic);
   if (locked) {
     return h(
@@ -157,6 +180,18 @@ function renderWriteLockBadgeVNode(topic) {
         "data-allow-agent-writes": "false",
       },
       "已归档 · 只读",
+    );
+  }
+  if (quietWhenOpen) {
+    return h(
+      "span",
+      {
+        key: "lock",
+        class: "v2-lock-dot-label",
+        "data-write-lock": "open",
+        "data-allow-agent-writes": "true",
+      },
+      "活跃",
     );
   }
   return h(
@@ -264,10 +299,22 @@ function renderLeftPaneVNode(items, activeId, options = {}) {
     const isActive = item.id === activeId;
     const locked = isAgentWriteLocked(item);
     const kind = item.kind || "topic";
+    const isLive = item.activeSession?.state === "alive" || item.runningTaskCount > 0;
+    const isBlocked = item.activeSession?.state === "blocked";
+    const attnCount = typeof item.openAttentionCount === "number" ? item.openAttentionCount : 0;
+    const dotCls = locked
+      ? "v2-status-dot v2-status-dot--locked"
+      : isBlocked
+        ? "v2-status-dot v2-status-dot--blocked"
+        : isLive
+          ? "v2-status-dot v2-status-dot--alive v2-status-dot--live"
+          : attnCount > 0
+            ? "v2-status-dot v2-status-dot--attention"
+            : "v2-status-dot";
     const metaCounts = [];
     if (typeof item.taskCount === "number" && item.taskCount > 0) metaCounts.push(`${item.taskCount} 任务`);
-    if (typeof item.turnCount === "number" && item.turnCount > 0) metaCounts.push(`${item.turnCount} 轮会话`);
-    if (typeof item.openAttentionCount === "number" && item.openAttentionCount > 0) metaCounts.push(`${item.openAttentionCount} 待决`);
+    if (typeof item.turnCount === "number" && item.turnCount > 0) metaCounts.push(`${item.turnCount} 轮`);
+    const feishuBadges = renderFeishuBadgesVNode(item, { copiedId: options.copiedId, compact: true });
     return h(
       "li",
       {
@@ -280,18 +327,24 @@ function renderLeftPaneVNode(items, activeId, options = {}) {
       h(
         "div",
         { class: "v2-topic-row__title-bar" },
-        h("span", { class: "v2-topic-row__title" }, item.title || item.id),
-        h("span", { class: "v2-badge v2-badge--muted" }, WORK_KIND_LABELS[kind] || kind),
+        h(
+          "div",
+          { class: "v2-topic-row__title-wrap" },
+          h("span", { class: dotCls, "aria-hidden": "true" }),
+          h("span", { class: "v2-topic-row__title", title: item.title || item.id }, item.title || item.id),
+        ),
+        h("span", { class: "v2-kind-tag" }, WORK_KIND_LABELS[kind] || kind),
       ),
+      item.summary ? h("p", { class: "v2-topic-row__summary" }, item.summary) : null,
       h(
         "div",
-        { class: "v2-topic-row__badges" },
-        ...renderFeishuBadgesVNode(item),
-        renderWriteLockBadgeVNode(item),
-        renderRuntimePillVNode(item.activeSession),
+        { class: "v2-topic-row__foot" },
+        locked ? renderWriteLockBadgeVNode(item) : renderWriteLockBadgeVNode(item, { quietWhenOpen: true }),
+        attnCount > 0 ? h("span", { class: "v2-topic-row__attn" }, `${attnCount} 待决`) : null,
+        metaCounts.length > 0 ? h("span", null, metaCounts.join(" · ")) : null,
+        ...feishuBadges,
+        isBlocked ? renderRuntimePillVNode(item.activeSession) : null,
       ),
-      metaCounts.length > 0 ? h("div", { class: "v2-topic-row__meta" }, metaCounts.join(" · ")) : null,
-      item.summary ? h("p", { class: "v2-topic-row__summary" }, item.summary) : null,
     );
   });
 
@@ -331,7 +384,7 @@ function renderCenterPaneVNode(activeTopic, timeline = [], workDetail = null, ac
   if (activeSubView === "tasks") {
     bodyNode = renderTasksSubViewVNode(tasks);
   } else if (activeSubView === "conversations") {
-    bodyNode = renderConversationsSubViewVNode(conversations, sessions, activeTopic);
+    bodyNode = renderConversationsSubViewVNode(conversations, sessions, activeTopic, handoffUi);
   } else if (activeSubView === "sessions") {
     bodyNode = renderSessionsSubViewVNode(sessions, activeTopic, handoffs, handoffUi);
   } else {
@@ -352,7 +405,19 @@ function renderCenterPaneVNode(activeTopic, timeline = [], workDetail = null, ac
                   h("span", { class: "v2-badge" }, kindLabel),
                   entry?.actor ? h("span", { class: "v2-timeline-entry__actor" }, entry.actor) : null,
                   entry?.at ? h("time", { class: "v2-timeline-entry__time", title: entry.at }, formatTimestamp(entry.at)) : null,
-                  entry?.feishuRef ? h("span", { class: "v2-anchor-badge" }, entry.feishuRef) : null,
+                  entry?.feishuRef
+                    ? h(
+                        "button",
+                        {
+                          type: "button",
+                          class: "v2-anchor-btn",
+                          "data-action": "copy-anchor",
+                          "data-full-id": entry.feishuRef,
+                          title: `点击复制：${entry.feishuRef}`,
+                        },
+                        formatAnchorLabel(entry.feishuRef, entry.feishuRef.startsWith("omt_") ? "omt" : "om"),
+                      )
+                    : null,
                 ),
                 h("p", { class: "v2-timeline-entry__body" }, entry?.body || entry?.text || ""),
               );
@@ -360,6 +425,8 @@ function renderCenterPaneVNode(activeTopic, timeline = [], workDetail = null, ac
           )
         : h("p", { class: "v2-empty" }, "暂无进展或回流记录");
   }
+
+  const showFollowUpBar = activeSubView === "timeline" || activeSubView === "tasks";
 
   return h(
     "main",
@@ -369,26 +436,31 @@ function renderCenterPaneVNode(activeTopic, timeline = [], workDetail = null, ac
       "data-active-topic-id": activeTopic.id,
       "data-active-subview": activeSubView,
     },
+    handoffUi?.topicsLoading ? h("div", { class: "v2-pane-loading-bar", "aria-label": "加载中" }) : null,
     h(
       "header",
-      { class: "v2-pane-head" },
-      h("h2", null, activeTopic.title || activeTopic.id),
+      { class: "v2-center-head" },
       h(
         "div",
-        { class: "v2-topic-head-badges" },
-        ...renderFeishuBadgesVNode(activeTopic),
-        renderWriteLockBadgeVNode(activeTopic),
-        renderRuntimePillVNode(activeTopic.activeSession),
+        { class: "v2-center-head__top" },
+        h("h2", { class: "v2-center-head__title" }, activeTopic.title || activeTopic.id),
+        h(
+          "div",
+          { class: "v2-topic-head-actions" },
+          activeTopic.kind === "topic" || activeTopic.topicId || !activeTopic.kind
+            ? h("button", { type: "button", class: "v2-btn--ghost v2-btn--compact", "data-action": "open-topic-memory", "data-topic-id": activeTopic.topicId || activeTopic.id }, "记忆文档 →")
+            : null,
+          !locked
+            ? h("button", { type: "button", class: "v2-btn--ghost v2-btn--compact", "data-action": "archive-work", "data-work-id": activeTopic.id }, "归档为只读")
+            : null,
+        ),
       ),
       h(
         "div",
-        { class: "v2-topic-head-actions" },
-        activeTopic.kind === "topic" || activeTopic.topicId || !activeTopic.kind
-          ? h("button", { type: "button", class: "v2-btn--ghost", "data-action": "open-topic-memory", "data-topic-id": activeTopic.topicId || activeTopic.id }, "记忆文档 →")
-          : null,
-        !locked
-          ? h("button", { type: "button", class: "v2-btn--ghost", "data-action": "archive-work", "data-work-id": activeTopic.id }, "归档为只读")
-          : null,
+        { class: "v2-center-head__meta" },
+        renderWriteLockBadgeVNode(activeTopic),
+        ...renderFeishuBadgesVNode(activeTopic, { copiedId: handoffUi?.copiedId }),
+        renderRuntimePillVNode(activeTopic.activeSession),
       ),
     ),
     h(
@@ -405,26 +477,31 @@ function renderCenterPaneVNode(activeTopic, timeline = [], workDetail = null, ac
             "data-subview": tab.id,
             "aria-pressed": String(activeSubView === tab.id),
           },
-          `${tab.label}${subViewCounts[tab.id] > 0 ? ` (${subViewCounts[tab.id]})` : ""}`,
+          tab.label,
+          subViewCounts[tab.id] > 0
+            ? h("span", { class: "v2-subview-tab__count" }, String(subViewCounts[tab.id]))
+            : null,
         ),
       ),
     ),
-    h(
-      "div",
-      { class: "v2-follow-up", key: activeTopic.id },
-      h("input", { "data-field": "topic-continue-prompt", placeholder: "补充推进要求…", "aria-label": "补充推进要求", disabled: locked }),
-      h(
-        "button",
-        {
-          type: "button",
-          class: "v2-btn-continue v2-btn--primary",
-          "data-action": "continue-topic",
-          "data-topic-id": activeTopic.id,
-          disabled: locked,
-        },
-        "继续推进",
-      ),
-    ),
+    showFollowUpBar
+      ? h(
+          "div",
+          { class: "v2-follow-up", key: activeTopic.id },
+          h("input", { "data-field": "topic-continue-prompt", placeholder: "补充推进要求…", "aria-label": "补充推进要求", disabled: locked }),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "v2-btn-continue v2-btn--primary",
+              "data-action": "continue-topic",
+              "data-topic-id": activeTopic.id,
+              disabled: locked,
+            },
+            "继续推进",
+          ),
+        )
+      : null,
     locked
       ? h(
           "div",
@@ -486,8 +563,7 @@ function renderRightPaneVNode(activeTopic, evidence, selectedText = "", chips = 
       "aside",
       { class: "v2-topics-pane v2-topics-pane--right", "data-pane": "topics-evidence", "data-readonly": "true" },
       metaCard,
-      h("header", { class: "v2-pane-head" }, h("h2", null, "来源证据"), h("span", { class: "v2-badge" }, "只读")),
-      h("p", { class: "v2-empty" }, "当前专题暂无关联证据"),
+      h("p", { class: "v2-evidence-quiet" }, "暂无关联证据包，框选正文即可捕获引用芯片。"),
       captureBar,
     );
   }
@@ -590,6 +666,7 @@ export function TopicsViewVNode(state = {}) {
     renderLeftPaneVNode(items, activeTopicId, {
       workFilter: state.workFilter || "all",
       createFormOpen: state.createFormOpen,
+      copiedId: state.handoffUi?.copiedId || null,
     }),
     renderCenterPaneVNode(activeTopic, timeline, workDetail, activeSubView, state.handoffUi || {}),
     renderRightPaneVNode(activeTopic, evidence, selectedText, chips, workDetail, Boolean(state.contractEditorOpen)),

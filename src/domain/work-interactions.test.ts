@@ -293,4 +293,86 @@ describe("UnifiedWorkRepository direct multi-turn conversation & confirmed hando
       f.cleanup();
     }
   });
+
+  test("renders compact copyable Feishu anchor, progressive handoff options, and clamped long turn output", () => {
+    const longOm = "om_11111111111111111111111111111111";
+    const longOut = Array.from({ length: 10 }, (_, i) => `Line ${i + 1}: detailed execution output`).join("\n");
+    const work = {
+      id: "w-ui-craft",
+      workId: "w-ui-craft",
+      kind: "work",
+      title: "node /Users/example/src/demo-bot/dist/index-daemon.js",
+      summary: "验证长标题与长飞书锚点不溢出",
+      state: "active",
+      archived: false,
+      allowAgentWrites: true,
+      feishuRootOmId: longOm,
+      hasContract: false,
+      taskCount: 1,
+      runningTaskCount: 0,
+      conversationCount: 1,
+      turnCount: 1,
+      openAttentionCount: 1,
+      updatedAt: new Date().toISOString(),
+    };
+    const detail = {
+      work,
+      contract: null,
+      note: null,
+      timeline: [],
+      tasks: [],
+      conversations: [
+        {
+          conversationId: "conv-craft-1234",
+          workId: work.id,
+          bindingKey: "bk",
+          channel: "feishu",
+          anchor: { rootMessageId: longOm },
+          createdAt: new Date().toISOString(),
+          turns: [
+            {
+              turnId: "turn-long-1",
+              conversationId: "conv-craft-1234",
+              sequence: 1,
+              text: "检查输出折叠",
+              output: longOut,
+              state: "completed",
+              recoveryAttempts: 0,
+              createdAt: new Date().toISOString(),
+            },
+          ],
+        },
+      ],
+      sessions: [],
+      attentionItems: [],
+      handoffs: [],
+    };
+
+    const convHtml = renderToString(
+      TopicsViewVNode({ works: [work], activeTopicId: work.id, workDetail: detail, activeSubView: "conversations" }),
+    );
+    expect(convHtml).toContain(`data-full-id="${longOm}"`);
+    expect(convHtml).toContain("飞书 · …1d516b");
+    expect(convHtml).toContain('data-action="copy-anchor"');
+    expect(convHtml).toContain("is-clamped");
+    expect(convHtml).toContain("展开完整输出");
+    expect(convHtml).not.toContain('data-field="topic-continue-prompt"');
+
+    const sessDefaultHtml = renderToString(
+      TopicsViewVNode({ works: [work], activeTopicId: work.id, workDetail: detail, activeSubView: "sessions" }),
+    );
+    expect(sessDefaultHtml).toContain('data-action="toggle-handoff-advanced"');
+    expect(sessDefaultHtml).not.toContain('data-handoff-advanced="true"');
+
+    const sessExpandedHtml = renderToString(
+      TopicsViewVNode({
+        works: [work],
+        activeTopicId: work.id,
+        workDetail: detail,
+        activeSubView: "sessions",
+        handoffUi: { isolateRequired: true },
+      }),
+    );
+    expect(sessExpandedHtml).toContain('data-handoff-advanced="true"');
+  });
 });

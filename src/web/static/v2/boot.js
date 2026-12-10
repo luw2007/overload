@@ -311,7 +311,10 @@ export function bootWorkbench({
       if (tab === "focus") {
         await focusCtrl.refresh();
       } else if (tab === "topics") {
+        paneData.handoffUi = { ...(paneData.handoffUi || {}), topicsLoading: true };
+        render();
         const res = await api.getTopics(requestedId ? { topicId: requestedId } : undefined);
+        paneData.handoffUi = { ...(paneData.handoffUi || {}), topicsLoading: false };
         if (stillSelected() && res && typeof res === "object") {
           paneData.topics = Array.isArray(res.topics) ? res.topics : [];
           paneData.works = Array.isArray(res.works) ? res.works : [];
@@ -357,6 +360,10 @@ export function bootWorkbench({
         await refreshPlugins({ reloadPage: false });
       }
     } catch (err) {
+      if (tab === "topics" && paneData.handoffUi?.topicsLoading) {
+        paneData.handoffUi = { ...paneData.handoffUi, topicsLoading: false };
+        render();
+      }
       refreshError(err, `加载 ${tab} 视图失败`, () => refreshPane(tab));
     } finally {
       if (tab === shellState.activeTab) clearTimeout(bootWatchdog);
@@ -524,7 +531,8 @@ export function bootWorkbench({
     });
 
     root.addEventListener("click", async (ev) => {
-      const topicRow = ev.target?.closest?.("[data-topic-id]:not([data-action])");
+      const actionEl = ev.target?.closest?.("[data-action]");
+      const topicRow = !actionEl ? ev.target?.closest?.("[data-topic-id]:not([data-action])") : null;
       if (topicRow && topicRow.dataset.topicId && shellState.activeTab === "topics") {
         return setTab("topics", topicRow.dataset.topicId);
       }
