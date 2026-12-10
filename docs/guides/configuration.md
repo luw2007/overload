@@ -14,7 +14,7 @@ Reconnect and restore receive the current server-selected policy for the convers
 | `reducer_batch_size` | ingest | Maximum journal rows per reducer transaction; default `500`. |
 | `cmux_workstream_path` | ingest | cmux workstream file; default `~/.cmuxterm/workstream.jsonl`. |
 | `prune_interval_ms` | ingest | How often consumed spool bytes are swept; default `3600000`. |
-| `spool_retention_ms` | ingest | How long a fully consumed spool file is kept before the sweep removes it; default `86400000`. Only this host's tree is swept — a pulled tree is a mirror and rsync would refetch it. |
+| `spool_retention_ms` | ingest | How long a fully consumed spool file is kept before the sweep removes it; default `86400000`. Only this host's tree is swept; historical remote-host spool trees are left untouched. |
 | `journal_max_rows` | ingest | Maximum rows retained across the hot and archive journal tables; default `1000000`. Capacity pruning never deletes unprojected rows, discards the oldest projected `heartbeat` rows first, and removes at most one bounded batch per pass so a large backlog cannot hold a long write lock. |
 | `web_port` | web | Loopback dashboard TCP port, integer `1..65535`; resolved as `web_port` > `OVERLOAD_WEB_PORT` > `4870`. Out-of-range config or environment values are reported and ignored. Prefer this key: it is the only one the extension also reads when it resolves the control-plane port, and a LaunchAgent never sees the environment variable. The dashboard's main surface is Now / Inbox / Done Attention; Q1–Q5 are internal classifications reachable only from the diagnosis pages. |
 | `runner_instructions` | orchestrator | Standing project rules appended to every runner brief, as a string or array of strings; default none. They are placed after the contract and the evidence gate and are explicitly subordinate to both, so they cannot license a child to skip committing or to push. Bounded at 20 entries and 4000 characters total; the excess is dropped with a log line. |
@@ -52,8 +52,6 @@ Reconnect and restore receive the current server-selected policy for the convers
 | `OVERLOAD_SESSION_WINDOW_DAYS` | `30` | Session-view lookback in days. Any non-positive or unparseable value falls back to 30. |
 
 Not windowed, by design: Q1 pending requests (decisions waiting on you), `hung` turns (currently stuck), open incidents, explicit single-session lookups (`show`), and write operations.
-
-Remote pull settings are command-line flags to `src/pull/pull.ts`: `--remote`, `--remote-spool`, `--dest`, `--ssh-cmd`, `--rsync-cmd`, `--fail-threshold`, and `--timeout-ms`. Run `bun src/pull/pull.ts --once` with invalid input to print the accepted contract.
 
 The host identity is a separate file: `~/.overload/host`, containing exactly `local` or `devbox`. It is an operator topology label, not a hostname. Most public single-machine installations need no host file.
 

@@ -2,7 +2,7 @@
 
 Overload is a local-first macOS attention control plane for agent work. It compresses agent lifecycle noise into a small set of timely, actionable human decisions. The unit of user work is an Attention item, split into **Now** (act now), **Inbox** (batch later), and **Done** (decided or archived). The Feishu channel projects the same Attention items as cards, and card decisions write back to the local authoritative state — Feishu is an I/O channel, not the source of truth. Append-only SQLite telemetry, classification, stale-session detection, and the loopback dashboard serve that goal.
 
-It is designed for a single operator managing local and SSH-reachable agent sessions. It is not a hosted service or a multi-user control plane. The ingest path is one-way: telemetry only, never a channel back into an agent. Three paths write back. One is always on: the pi-family extension registers its own `ask` tool (overriding omp's built-in `ask`; on pi it sits beside the bundled `ask_user`), and a single-choice ask can be answered from the dashboard's Decide page as well as the terminal — the first answer wins and unblocks the agent. Multi-select and multi-question asks stay terminal-only. The runtime must be restarted after installing the extension for its asks to become answerable. Two further paths are opt-in and disabled until you turn them on. The extension's `approval_gate` pauses a matching bash/write/edit call in any session that installed the extension and waits for a human answer from the loopback answers mailbox. The optional `src/orchestrator/` module launches its own `pi` children and gates them the same way. All three surface as ordinary decisions on the Decide page. These gates are a **workflow** boundary, not a security boundary: on a single-UID machine any same-UID process can bypass them. Product and engineering decisions follow [AGENTS.md](AGENTS.md).
+It is designed for a single operator managing local agent sessions. It is not a hosted service or a multi-user control plane. The ingest path is one-way: telemetry only, never a channel back into an agent. Three paths write back. One is always on: the pi-family extension registers its own `ask` tool (overriding omp's built-in `ask`; on pi it sits beside the bundled `ask_user`), and a single-choice ask can be answered from the dashboard's Decide page as well as the terminal — the first answer wins and unblocks the agent. Multi-select and multi-question asks stay terminal-only. The runtime must be restarted after installing the extension for its asks to become answerable. Two further paths are opt-in and disabled until you turn them on. The extension's `approval_gate` pauses a matching bash/write/edit call in any session that installed the extension and waits for a human answer from the loopback answers mailbox. The optional `src/orchestrator/` module launches its own `pi` children and gates them the same way. All three surface as ordinary decisions on the Decide page. These gates are a **workflow** boundary, not a security boundary: on a single-UID machine any same-UID process can bypass them. Product and engineering decisions follow [AGENTS.md](AGENTS.md).
 
 In channel-owned sessions the approval card also offers `Always` (this rule + canonical resource, rest of the session) and `Full access…` (two-phase owner confirmation; skips configured gates but not OS/sandbox limits, sealed rules or owner checks). Grants are session-bound, revocable from their card or with `/revoke`, and end with the session/runtime/daemon; every covered call leaves a use receipt. See `docs/plans/fast-channel.md`.
 
@@ -10,11 +10,11 @@ On runtimes exposing an abort signal to extensions, cancelling an approval wait 
 
 ## Status
 
-The supported v0 surface is the Bun/SQLite ingest pipeline, CLI, recon, pull, and loopback dashboard. The operator works Now / Inbox / Done Attention items. Pending decisions are read from the dashboard; the default maintenance sender emits one aggregated macOS notification (`osascript`) when a new pending-request or hung-session subject appears, not once per event. The automatic Decision Bot and the Orchestrator are optional advanced features, off by default.
+The supported v0 surface is the Bun/SQLite ingest pipeline, CLI, recon, and loopback dashboard. The operator works Now / Inbox / Done Attention items. Pending decisions are read from the dashboard; the default maintenance sender emits one aggregated macOS notification (`osascript`) when a new pending-request or hung-session subject appears, not once per event. The automatic Decision Bot and the Orchestrator are optional advanced features, off by default. The old devbox → Mac remote spool collection pipeline is retired; existing remote spool files and ledger history remain in place.
 ## Requirements
 
 - macOS 13+ for the supported launchd workflow
-- Optional integrations as needed: pi, omp, or prime-agent; Claude Code; `cmux`; `herdr`; `orca`; SSH and `rsync` for a remote spool
+- Optional integrations as needed: pi, omp, or prime-agent; Claude Code; `cmux`; `herdr`; `orca`
 
 The dashboard listens exclusively on `127.0.0.1:4870`. Do not proxy or bind it to a shared network without adding authentication and reviewing the security boundary.
 
@@ -35,7 +35,7 @@ unanswerable. `scripts/setup.sh` composes the standalone installers below; each 
 on its own and accepts `--dry-run` to preview without changing the system:
 
 ```sh
-scripts/install-launchd.sh --install --actor $USER   # ingest, maintenance, pull, web LaunchAgents
+scripts/install-launchd.sh --install --actor $USER   # ingest, maintenance, web, feishu LaunchAgents
 scripts/install-extension.sh --install   # pi/omp lifecycle telemetry; restart the runtime after
 ```
 

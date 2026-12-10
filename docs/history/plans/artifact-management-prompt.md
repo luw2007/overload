@@ -123,7 +123,7 @@ Session → 输入/执行记录/产物：
 
 ## 四、仓库调研要求
 
-先梳理真实实现，包括 src/pull、src/ingest、src/shared、src/control、src/adapters、src/orchestrator、src/web、src/extension 以及相关 schema、迁移、CLI、测试和 docs。
+先梳理真实实现，包括 src/ingest、src/shared、src/control、src/adapters、src/orchestrator、src/web、src/extension 以及相关 schema、迁移、CLI、测试和 docs。旧 devbox → Mac spool 采集链路及远端 producer 部署入口已退役；保留历史 spool 与数据，不得将其误当作现行远端采集能力或重新启用。
 
 重点核实：
 - 现有 Session 稳定身份、发现、轮询、去重和消失处理。

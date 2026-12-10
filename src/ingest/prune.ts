@@ -12,7 +12,7 @@ export type PruneSummary = { files: number; bytes: number; directories: number }
 
 /** The spool is transport, not history: once the journal owns an event, the
  *  spool bytes behind it are disposable. Only this host's tree is pruned —
- *  a pulled tree is a mirror, and rsync would refetch whatever we deleted. */
+ *  historical remote-host spool trees are left untouched. */
 export async function pruneSpool(db: Database, spoolRoot: string,
   options: { host: string; retentionMs: number; now?: number }): Promise<PruneSummary> {
   const summary: PruneSummary = { files: 0, bytes: 0, directories: 0 };

@@ -1,9 +1,9 @@
 /**
- * test/launchd-contract.test.ts — checked-in launchd/*.plist contract (OPS-05 /
- * OPS-07). Each plist is read with the platform-independent parser below rather
- * than Apple's `plutil -lint`, so the same assertions run on macOS and on Linux
- * CI; scheduling (KeepAlive / StartInterval) and the pull job's arguments are
- * asserted on the parsed values, not on substrings of the file. On macOS
+ * test/launchd-contract.test.ts — checked-in launchd/*.plist contract (OPS-05).
+ * Each plist is read with the platform-independent parser below rather than
+ * Apple's `plutil -lint`, so the same assertions run on macOS and on Linux CI;
+ * scheduling (KeepAlive / StartInterval) is asserted on the parsed values,
+ * not on substrings of the file. On macOS
  * `plutil` is additionally required to agree with the parser. Nothing is
  * loaded, unloaded, or written to ~/Library.
  */
@@ -12,7 +12,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const LAUNCHD = join(import.meta.dir, "../launchd");
-const JOBS = ["ingest", "maintenance", "pull", "web", "orchestrator"];
+const JOBS = ["ingest", "maintenance", "web", "orchestrator"];
 const PLUTIL = "/usr/bin/plutil";
 
 type PlistValue = string | number | boolean | PlistValue[] | { [key: string]: PlistValue };
@@ -231,12 +231,11 @@ describe("plist parse + scheduling (OPS-05)", () => {
     expect(parsePlist(plist("ingest"))).toBeTypeOf("object");
   });
 
-  test("ingest and web are KeepAlive; maintenance and pull run every 60s", () => {
+  test("ingest and web are KeepAlive; maintenance runs every 60s", () => {
     expect(job("ingest").KeepAlive).toBe(true);
     expect(job("web").KeepAlive).toBe(true);
     expect(job("ingest").StartInterval).toBeUndefined();
     expect(job("maintenance").StartInterval).toBe(60);
-    expect(job("pull").StartInterval).toBe(60);
     for (const name of JOBS) expect(job(name).RunAtLoad).toBe(true);
   });
 
@@ -255,20 +254,3 @@ describe("plist parse + scheduling (OPS-05)", () => {
   });
 });
 
-describe("pull job contract (OPS-07)", () => {
-  test("pull.plist runs bun src/pull/pull.ts --once", () => {
-    const command = args("pull").join(" ");
-    expect(command).toContain("src/pull/pull.ts");
-    expect(command).toContain("--once");
-    expect(job("pull").StartInterval).toBe(60);
-  });
-
-  test("README documents pull in both install and uninstall sections", () => {
-    const readme = readFileSync(join(LAUNCHD, "README.md"), "utf8");
-    const uninstall = readme.indexOf("# Uninstall");
-    expect(uninstall).toBeGreaterThanOrEqual(0);
-    const installBlock = readme.slice(0, uninstall);
-    expect(readme).toContain("pull");
-    expect(installBlock).toContain("pull");
-  });
-});

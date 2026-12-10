@@ -47,3 +47,7 @@ docs/architecture/attention-anomaly-signals-design.md
 
 # Artideck local review artifacts
 .artideck/
+
+# Local orchestrator runtime state
+.orchestrator/
+

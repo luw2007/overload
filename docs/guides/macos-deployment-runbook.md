@@ -37,12 +37,9 @@ fails at daemon runtime, not at install time — check `bun --version` yourself 
 `@larksuiteoapi/node-sdk@1.73.3` is the only entry in `package.json` dependencies. Run
 `bun install` in the checkout.
 
-**None of the four installed LaunchAgents need it.** Only `src/adapters/feishu.ts` imports the
-SDK; `ingest`, `pull`, `recon`, `waits/cli` and `notify/nudge` never reach `src/adapters/`, and
-`src/web/server.ts` imports only `src/adapters/store.ts`, which has no SDK import. The SDK
-matters if you run the Feishu adapter daemon (`src/adapters/daemon.ts`, not a LaunchAgent), and
-it matters for the test suite — `src/adapters/feishu.test.ts` fails at module load without
-`node_modules` and reports as one failing file rather than N skipped tests.
+The default Feishu LaunchAgent runs `src/adapters/daemon.ts` and uses the SDK.
+Install runtime dependencies before starting it; pass `--without-feishu` to
+`install-launchd.sh` only when intentionally omitting that channel.
 
 ### Test-only, not deploy
 
@@ -68,8 +65,8 @@ The installer does **not** set `0700` on `~/.overload` — `ingest` does, on its
 `doctor`'s `permissions:dir` / `permissions:db` checks can only pass after ingest has started
 once. A `WARN` there immediately after install is expected, not a defect.
 
-Service logs: `/tmp/overload-{ingest,maintenance,pull,web}.{log,err}`
-(`install-launchd.sh:112-113`). Only the optional orchestrator logs into `~/.overload/logs/`.
+Core service logs: `/tmp/overload-{ingest,maintenance,web}.{log,err}`.
+Feishu and optional orchestrator/pulse logs are under `~/.overload/logs/`.
 
 ### Environment variables — read this before setting any
 
@@ -160,7 +157,7 @@ is the only server the extension can post to. It hosts it **only when the port i
 the `web` LaunchAgent already holds it, the daemon logs `adapter: control plane already served
 on 127.0.0.1:<port>; not hosting a second one` and runs without one, because every instance is
 the same view over one control database. The adapter is a separate process from the `web`
-agent and not part of this install.
+agent and is installed as `app.overload.feishu` unless `--without-feishu` is passed.
 
 ## 2. Command sequence
 
@@ -171,7 +168,7 @@ bun install                       # 2. the one runtime dependency
 sh scripts/setup.sh --dry-run     # 3. preview, changes nothing
 sh scripts/setup.sh --actor luw2007   # 4. the install
 # 5. restart pi and omp so they load the extension
-# 6. wait ~60s for the first maintenance and pull ticks
+# 6. wait ~60s for the first maintenance tick
 bun src/cli/overload.ts doctor    # 7. verify
 ```
 
@@ -211,10 +208,10 @@ step 4.
 Until both runtimes restart, no session telemetry is emitted and `doctor`'s
 `telemetry:liveness` will not go OK.
 
-**6 — wait.** `maintenance` and `pull` are `StartInterval` 60s jobs (`install-launchd.sh:98-99`).
-`heartbeat:ingest` fails above 30s old and `heartbeat:pull` warns above 90s
-(`src/cli/doctor.ts:53-54`). Running `doctor` immediately after install reports failures that
-resolve themselves within about a minute.
+**6 — wait.** `maintenance` is a `StartInterval` 60s job.
+`heartbeat:ingest` fails above 30s old. Running `doctor` immediately after install
+may report startup failures; allow ingest and maintenance to run first. The
+retired pull job and its heartbeat are no longer health-check requirements.
 
 ## 3. Verification — what `doctor` does and does not check
 
@@ -229,15 +226,13 @@ code. A healthy first install, once ingest has run and the runtimes have restart
 [OK] launchd:ingest: running
 [OK] launchd:web: running
 [OK] launchd:maintenance: last run succeeded
-[OK] launchd:pull: last run succeeded
 [OK] heartbeat:ingest: 3s old
-[OK] heartbeat:pull: 41s old
 [OK] telemetry:liveness: last session event 2m ago
 [OK] permissions:dir: 0700
 [OK] permissions:db: 0600
 ```
 
-Acceptable variations on a brand-new install: `launchd:maintenance` / `launchd:pull` as
+Acceptable variations on a brand-new install: `launchd:maintenance` as
 `loaded, not yet run` (`:100-101`), and `telemetry:liveness` as `WARN … no session events
 recorded (no corroborating activity evidence — may just be idle)` until an agent session
 actually runs. That WARN becomes a `FAIL` when `telemetry_gap` rows prove a live agent process
@@ -292,7 +287,7 @@ was installed, plus any legacy `works.*.overload.*.plist`
 ### What rollback leaves behind
 
 Nothing in either uninstall path touches state. All of this survives and will be reused by a
-later reinstall:
+later reinstall. The retired devbox collection pipeline is not re-enabled:
 
 - `~/.overload/ledger.db` and its `-wal` / `-shm` sidecars
 - `~/.overload/orchestrator-answers.db` — the control database: works, contracts, attention,
@@ -300,6 +295,8 @@ later reinstall:
 - `~/.overload/config.json`, `nudge.state` (`src/notify/nudge.ts:425`),
   `watchdog.state` (`scripts/watchdog.sh:6`)
 - `~/.overload/ingest.heartbeat`, `~/.overload/pull.heartbeat`, `~/.overload/logs/`
+- Historical `~/.overload/spool/devbox/`, local pull admin spool events, and
+  `~/.overload/pull-state.json` / `pull.lock` (if present)
 - `/tmp/overload-*.log` and `/tmp/overload-*.err`
 - `~/.pi/agent/extensions/` and `~/.omp/agent/extensions/` themselves — only the `overload.ts`
   file inside each is removed
@@ -340,7 +337,9 @@ owner-gated §6 procedure is for. **Do not perform it as part of this deploy.**
 
 ## 6. What the Linux dry run proves, and what it cannot
 
-Validated in the integration worktree on Linux:
+Historical Linux dry-run evidence below predates retirement of the devbox pull
+pipeline. It is not the current label set: new installs omit `app.overload.pull`
+and include `app.overload.feishu` by default. The original output is preserved:
 
 ```
 $ sh scripts/setup.sh --dry-run
@@ -359,7 +358,7 @@ Exit 0, with the missing-`launchctl` note on stderr. (`note: bun not found` woul
 line; bun is present here.)
 
 **Proved:** argument parsing in both scripts, the checkout validation, that `setup.sh` composes
-the two installers in the documented order, the exact label set and target paths, and that the
+the two installers in the documented order, the then-supported label set and target paths, and that the
 off-macOS preview path works at all — that last is t-0005's fix; before it, `--dry-run` exited 1
 off macOS.
 

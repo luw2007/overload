@@ -8,7 +8,7 @@ usage() {
 Usage: setup.sh [--actor NAME] [--dry-run]
 
 Runs, in order:
-  1. install-launchd.sh --install    (ingest, maintenance, pull, web)
+  1. install-launchd.sh --install    (ingest, maintenance, web, feishu)
   2. install-extension.sh --install  (pi, omp lifecycle telemetry)
 
 --actor NAME (or OVERLOAD_ACTOR in the environment) is the operator identity the web dashboard

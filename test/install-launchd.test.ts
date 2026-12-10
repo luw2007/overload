@@ -54,12 +54,29 @@ function bootstrappedNames(root: string): string[] {
 }
 
 describe("portable launchd installer", () => {
-  test("installs five jobs by default", async () => {
+  test("installs four jobs and retires pull without touching historical data or unrelated agents", async () => {
     const { root, project, agents } = fixture();
+    const retiredPull = join(agents, "app.overload.pull.plist");
+    writeFileSync(retiredPull, "retired pull");
+    const unrelatedAgent = join(agents, "app.unrelated.agent.plist");
+    writeFileSync(unrelatedAgent, "unrelated agent");
+    const state = join(root, "home", ".overload");
+    const remoteSpool = join(state, "spool", "devbox", "pi-1-history");
+    const adminSpool = join(state, "spool", "local", "overload-pull-1-history");
+    mkdirSync(remoteSpool, { recursive: true });
+    mkdirSync(adminSpool, { recursive: true });
+    const history = new Map([
+      [join(remoteSpool, "seg-pi-1-history-1.ndjson"), "historical remote event\n"],
+      [join(adminSpool, "seg-overload-pull-1-history-1.ndjson"), "historical source incident\n"],
+      [join(state, "ledger.db"), "historical ledger bytes"],
+      [join(state, "pull-state.json"), '{"failures":4,"outage_reported":true}'],
+      [join(state, "pull.heartbeat"), "historical heartbeat"],
+    ]);
+    for (const [path, content] of history) writeFileSync(path, content);
     const installed = await run(root, ["--install", "--actor", "test-operator", "--project-dir", project]);
     expect(installed).toMatchObject({ exitCode: 0, stderr: "" });
 
-    const names = ["ingest", "maintenance", "pull", "web", "feishu"];
+    const names = ["ingest", "maintenance", "web", "feishu"];
     expect(bootstrappedNames(root)).toEqual(names);
     for (const name of names) {
       const path = join(agents, `app.overload.${name}.plist`);
@@ -73,25 +90,32 @@ describe("portable launchd installer", () => {
     expect(existsSync(join(agents, "app.overload.orchestrator.plist"))).toBe(false);
     expect(existsSync(join(agents, "works.example.overload.notifier.plist"))).toBe(false);
 
+    expect(existsSync(retiredPull)).toBe(false);
+    expect(readFileSync(join(root, "launchctl.log"), "utf8"))
+      .toContain(`bootout gui/${process.getuid!()} ${retiredPull}`);
+    expect(readFileSync(unrelatedAgent, "utf8")).toBe("unrelated agent");
+    for (const [path, content] of history) expect(readFileSync(path, "utf8")).toBe(content);
     // launchd inherits nothing from the installing shell, so the web server's trusted actor only
     // exists if it is written into its plist. Without it every decision on /decide is unanswerable.
     expect(readFileSync(join(agents, "app.overload.web.plist"), "utf8"))
       .toContain("<key>OVERLOAD_ACTOR</key><string>test-operator</string>");
     // No other job has a caller identity to assert, so none of them carries one.
-    for (const name of ["ingest", "maintenance", "pull"]) {
-      expect(readFileSync(join(agents, `app.overload.${name}.plist`), "utf8")).not.toContain("OVERLOAD_ACTOR");
+    for (const name of ["ingest", "maintenance"]) {
+      expect(readFileSync(join(agents, `app.overload.${name}.plist`), "utf8")).not.toContain("<key>OVERLOAD_ACTOR</key>");
     }
 
     const removed = await run(root, ["--uninstall", "--project-dir", project]);
     expect(removed).toMatchObject({ exitCode: 0, stderr: "" });
     for (const name of names) expect(existsSync(join(agents, `app.overload.${name}.plist`))).toBe(false);
+    expect(readFileSync(unrelatedAgent, "utf8")).toBe("unrelated agent");
+    for (const [path, content] of history) expect(readFileSync(path, "utf8")).toBe(content);
   });
 
-  test("installs orchestrator only with --with-orchestrator and uninstall removes all six", async () => {
+  test("installs orchestrator only with --with-orchestrator and uninstall removes all five", async () => {
     const { root, project, agents } = fixture();
-    const names = ["ingest", "maintenance", "pull", "web", "feishu", "orchestrator"];
     const installed = await run(root, ["--install", "--with-orchestrator", "--actor", "test-operator", "--project-dir", project]);
     expect(installed).toMatchObject({ exitCode: 0, stderr: "" });
+    const names = ["ingest", "maintenance", "web", "feishu", "orchestrator"];
     expect(bootstrappedNames(root)).toEqual(names);
     for (const name of names) expect(existsSync(join(agents, `app.overload.${name}.plist`))).toBe(true);
 
@@ -150,9 +174,8 @@ describe("portable launchd installer", () => {
     script(join(root, "bin", "plutil"), 'case "$2" in\n  *orchestrator.plist) exit 1;;\nesac\nexit 0');
     const failed = await run(root, ["--install", "--with-orchestrator", "--actor", "test-operator", "--project-dir", project]);
     expect(failed.exitCode).toBe(1);
-    expect(bootstrappedNames(root)).toEqual(["ingest", "maintenance", "pull", "web", "feishu"]);
+    expect(bootstrappedNames(root)).toEqual(["ingest", "maintenance", "web", "feishu"]);
   });
-
   test("installs pulse with --with-pulse, injects OVERLOAD_ACTOR, and retires legacy watch/brief plists", async () => {
     const { root, project, agents } = fixture();
     writeFileSync(join(agents, "app.overload.watch.plist"), "retired watch");
@@ -160,7 +183,7 @@ describe("portable launchd installer", () => {
 
     const installed = await run(root, ["--install", "--with-pulse", "--actor", "pulse-operator", "--project-dir", project]);
     expect(installed).toMatchObject({ exitCode: 0, stderr: "" });
-    expect(bootstrappedNames(root)).toEqual(["ingest", "maintenance", "pull", "web", "feishu", "pulse"]);
+    expect(bootstrappedNames(root)).toEqual(["ingest", "maintenance", "web", "feishu", "pulse"]);
 
     expect(existsSync(join(agents, "app.overload.watch.plist"))).toBe(false);
     expect(existsSync(join(agents, "app.overload.brief.plist"))).toBe(false);

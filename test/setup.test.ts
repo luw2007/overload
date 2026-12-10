@@ -1,7 +1,6 @@
 /**
- * test/setup-deploy.test.ts — one-shot setup composition (INS-05) and the
- * devbox dry-run contract (DEP-01/DEP-02). Both are dry-run paths, so no launchd
- * job is touched and no ssh/scp is actually executed; an isolated HOME keeps
+ * test/setup.test.ts — one-shot setup composition (INS-05).
+ * Dry-run paths touch no launchd job; an isolated HOME keeps
  * ~/.pi / ~/.omp / LaunchAgents untouched.
  */
 import { afterEach, describe, expect, test } from "bun:test";
@@ -43,27 +42,3 @@ describe("setup.sh composition (INS-05)", () => {
   });
 });
 
-describe("deploy-devbox.sh dry-run (DEP-01 / DEP-02)", () => {
-  test("--dry-run previews pi+omp scp, mkdir/chmod 700, host=devbox 0600; no prime", async () => {
-    const out = await sh("scripts/deploy-devbox.sh", ["--dry-run"]);
-    expect(out.exitCode).toBe(0);
-    // every previewed command is a no-op dry-run line
-    for (const line of out.stdout.split("\n")) {
-      if (line.trim() && !line.startsWith("devbox extension preparation complete")) expect(line.startsWith("+ ")).toBe(true);
-    }
-    expect(out.stdout).toContain(".pi/agent/extensions/overload.ts");
-    expect(out.stdout).toContain(".omp/agent/extensions/overload.ts");
-    expect(out.stdout).toContain("chmod 700");
-    expect(out.stdout).toContain("printf \"%s\\n\" devbox");
-    expect(out.stdout).toContain("chmod 600");
-    expect(out.stdout).not.toContain(".prime");
-  });
-  test("unknown arg and extra arg both usage exit 2", async () => {
-    const bad = await sh("scripts/deploy-devbox.sh", ["--force"]);
-    expect(bad.exitCode).toBe(2);
-    expect(bad.stderr).toContain("usage:");
-    const extra = await sh("scripts/deploy-devbox.sh", ["--dry-run", "extra"]);
-    expect(extra.exitCode).toBe(2);
-    expect(extra.stderr).toContain("usage:");
-  });
-});

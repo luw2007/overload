@@ -81,7 +81,7 @@ scripts/install-launchd.sh --install --actor NAME
 inherit nothing from your login shell, and without one `/api/context/decision-package` and
 `/api/waits` answer `501`, so `/decide` loads but no decision can be answered. It must equal the
 `decision_owner` on the works you decide. The installer writes four user LaunchAgents by default:
-ingest, maintenance, pull, and web. The optional fifth, orchestrator, is written only with `--with-orchestrator`; `--uninstall` removes all five. No Decision Bot daemon is installed as a LaunchAgent — the bot never runs as a standalone service; when explicitly opted in it is driven on demand or by a foreground `decision-bot run`. It derives absolute paths for the current checkout and `bun`, so moving or upgrading the checkout requires a reinstall:
+ingest, maintenance, web, and feishu (omit Feishu with `--without-feishu`). Orchestrator and pulse are included only with `--with-orchestrator` and `--with-pulse`; `--uninstall` removes all supported jobs and leftover retired pull jobs without deleting data. No Decision Bot daemon is installed as a LaunchAgent — the bot never runs as a standalone service; when explicitly opted in it is driven on demand or by a foreground `decision-bot run`. It derives absolute paths for the current checkout and `bun`, so moving or upgrading the checkout requires a reinstall:
 
 ```sh
 scripts/install-launchd.sh --uninstall
@@ -107,8 +107,8 @@ scripts/install-extension.sh --uninstall
 
 Restart the runtime after installing; extensions load at process start
 only. Prime is intentionally excluded — its extension-directory convention
-is unverified. For a devbox, use `scripts/deploy-devbox.sh` instead (scp
-over SSH rather than a local copy).
+is unverified. The old devbox producer deployment and remote spool pull pipeline
+are retired; historical spool and ledger data are retained.
 
 `scripts/setup.sh [--dry-run]` runs `install-launchd.sh` and
 `install-extension.sh` in one pass.
@@ -170,11 +170,11 @@ ingested; recon never writes a `session_ended` on another host's behalf.
 Remote-probe failures are aggregated per host as
 `source_outage` (`host_probe:<host>`) and produce one `source_recovered` when
 the probe works again. A dead emitter is drained only after recon checks the
-pulled spool tree for that incarnation's host, `spool/<host>/<emitter>`.
+recorded spool tree for that incarnation's host, `spool/<host>/<emitter>`.
 
 `doctor` is a read-only checklist (never installs or fixes anything): ledger
-reachability, pi/omp extension presence, the four LaunchAgent states,
-ingest/pull heartbeat freshness, whether recorded session activity is
+reachability, pi/omp extension presence, supported LaunchAgent states,
+ingest heartbeat freshness, whether recorded session activity is
 actually live (cross-checked against `telemetry_gap` evidence — the
 signature of a missing extension), and `~/.overload` permissions. Each line
 is `OK`, `WARN`, or `FAIL`; the command exits 1 if anything is `FAIL`.

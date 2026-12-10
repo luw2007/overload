@@ -121,7 +121,7 @@ export function commMatchesRuntime(comm: string, runtime: string | null): boolea
 /** Signals the whole process group via kill(2). Never shell out to /bin/kill
  *  for this: procps-ng kill misreads a negative PGID as a signal spec, sweeps
  *  the wrong group and still exits 0, so the sweep silently does nothing on
- *  Linux. Same contract as pull.ts killProcessTree. */
+ *  Linux. */
 export async function killGroup(proc: { pid: number }, signal: "TERM" | "KILL"): Promise<void> {
   try {
     process.kill(-proc.pid, `SIG${signal}`);

@@ -6,7 +6,7 @@ usage() {
   cat <<'EOF'
 Usage: scripts/install-launchd.sh [--install|--uninstall|--status] --actor NAME [--project-dir PATH] [--state-dir PATH] [--render-dir PATH] [--dry-run] [--with-orchestrator] [--with-pulse] [--with-feishu|--without-feishu]
 
-Installs, removes, or checks status of Overload LaunchAgents for the current user (core jobs include ingest, maintenance, pull, web, and feishu; pass --with-orchestrator to include optional orchestrator job, and --with-pulse to include unified proactive pulse job).
+Installs, removes, or checks status of Overload LaunchAgents for the current user (core jobs include ingest, maintenance, web, and feishu; pass --with-orchestrator to include optional orchestrator job, and --with-pulse to include unified proactive pulse job).
 Pending decisions surface in Feishu and loopback web dashboard; maintenance job emits one aggregated macOS notification.
 
 --actor NAME (or OVERLOAD_ACTOR in the environment) is required to install. It is the trusted operator
@@ -125,12 +125,12 @@ prefix=app.overload
 # Older installs used a reverse-DNS prefix ending in .overload; any leftover
 # plist matching this glob is unloaded and removed on install/uninstall.
 legacy_glob='works.*.overload.*.plist'
-retired_proactive_labels='watch brief tasks'
-labels='ingest maintenance pull web'
+retired_labels='watch brief tasks pull'
+labels='ingest maintenance web'
 if [ "$with_feishu" -eq 1 ]; then labels="$labels feishu"; fi
 if [ "$with_orchestrator" -eq 1 ]; then labels="$labels orchestrator"; fi
 if [ "$with_pulse" -eq 1 ]; then labels="$labels pulse"; fi
-all_labels='ingest maintenance pull web feishu orchestrator pulse'
+all_labels='ingest maintenance web feishu orchestrator pulse'
 uid=$(id -u)
 
 xml_escape() {
@@ -151,7 +151,6 @@ write_plist() {
   case "$name" in
     ingest) arguments="<string>$(xml_escape "$bun_path")</string><string>$(xml_escape "$project_dir/src/ingest/ingest.ts")</string>"; schedule='<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>' ;;
     maintenance) arguments="<string>$(xml_escape "$project_dir/scripts/maintenance.sh")</string>"; schedule='<key>RunAtLoad</key><true/><key>StartInterval</key><integer>60</integer>' ;;
-    pull) arguments="<string>$(xml_escape "$bun_path")</string><string>$(xml_escape "$project_dir/src/pull/pull.ts")</string><string>--once</string>"; schedule='<key>RunAtLoad</key><true/><key>StartInterval</key><integer>60</integer>' ;;
     web) arguments="<string>$(xml_escape "$bun_path")</string><string>$(xml_escape "$project_dir/src/web/server.ts")</string>"; schedule='<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>' ;;
     feishu) arguments="<string>$(xml_escape "$bun_path")</string><string>$(xml_escape "$project_dir/src/adapters/daemon.ts")</string><string>--state-dir</string><string>$(xml_escape "$state_dir")</string>"; schedule='<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>' ;;
     orchestrator) arguments="<string>$(xml_escape "$bun_path")</string><string>$(xml_escape "$project_dir/src/orchestrator/orchestrator.ts")</string>"; schedule='<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>' ;;
@@ -203,7 +202,7 @@ if [ "$dry_run" -eq 1 ]; then
     [ -e "$target" ] || continue
     printf 'remove-legacy %s %s\n' "$(basename "$target" .plist)" "$target"
   done
-  for retired in $retired_proactive_labels; do
+  for retired in $retired_labels; do
     target=$agents_dir/$prefix.$retired.plist
     [ -e "$target" ] || continue
     printf 'remove-legacy %s %s\n' "$prefix.$retired" "$target"
@@ -221,13 +220,13 @@ if [ -n "$render_dir" ]; then
 fi
 
 mkdir -p "$agents_dir" "$logs_dir"
-# Remove any leftover jobs from older reverse-DNS prefixes or retired watch/brief jobs.
+# Remove leftover jobs from older reverse-DNS prefixes and retired jobs, never their data.
 for target in "$agents_dir"/$legacy_glob; do
   [ -e "$target" ] || continue
   launchctl bootout "gui/$uid" "$target" >/dev/null 2>&1 || true
   rm -f "$target"
 done
-for retired in $retired_proactive_labels; do
+for retired in $retired_labels; do
   target=$agents_dir/$prefix.$retired.plist
   [ -e "$target" ] || continue
   launchctl bootout "gui/$uid" "$target" >/dev/null 2>&1 || true

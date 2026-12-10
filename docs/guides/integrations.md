@@ -137,9 +137,9 @@ Orca worktrees carrying `parentWorktreeId` contribute `orca:<id>` lineage:
 a session whose origin is still `unknown` at attachment time adopts it as
 its origin, so agent-spawned worktrees classify as agent work.
 
-## Remote spool pull
+## Retired devbox spool collection
 
-The optional pull job copies a remote spool through SSH and `rsync`. Configure the remote, spool path, destination, command paths, failure threshold, and timeout as CLI flags to `src/pull/pull.ts` (see [configuration.md](configuration.md)). `scripts/deploy-devbox.sh` installs the pi/omp extension onto a reachable remote host over SSH; set `OVERLOAD_REMOTE` (and optionally `OVERLOAD_HOST_ID`) to target a host other than the default.
+The old devbox → Mac SSH/rsync spool collection pipeline and its remote extension deployment script are retired. New installations do not schedule remote pulls or install devbox producers. Existing remote spool files, local pull admin events, and ledger history remain in place; generic host identities, remote liveness probes, and source incident handling still apply to historical records. Local lifecycle telemetry and integrations are unchanged.
 
 ## Context handoff
 
