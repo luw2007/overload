@@ -16,6 +16,7 @@ import {
   resolveControlDbPath,
 } from "../proactive/types";
 import { loadWebConfig, startWebServer } from "../web/server";
+import { ACP_AGENT_PRESETS, AcpRuntime, parseAcpCommand } from "./acp";
 import { acquireAppLock } from "./app-lock";
 import { buildSecurityGateCardV2 } from "./cards-v2";
 import { CoordinatorBridge } from "./coordinator";
@@ -576,6 +577,14 @@ async function startLockedDaemon(
   const channelRegistry = options?.channelFactories ?? defaultChannelFactories;
   const runtimeRegistry = options?.runtimeFactories ?? {
     pi: () => new PiRuntime({ controlPath: paths.controlPath }),
+    acp: () => {
+      const configured = process.env.OVERLOAD_ACP_COMMAND?.trim();
+      const command = configured ? parseAcpCommand(configured) : [...ACP_AGENT_PRESETS.omp!];
+      return new AcpRuntime({ kind: "acp", command });
+    },
+    omp: () => new AcpRuntime({ kind: "omp", command: ACP_AGENT_PRESETS.omp! }),
+    gemini: () => new AcpRuntime({ kind: "gemini", command: ACP_AGENT_PRESETS.gemini! }),
+    opencode: () => new AcpRuntime({ kind: "opencode", command: ACP_AGENT_PRESETS.opencode! }),
   };
 
   let db: Database | undefined;
