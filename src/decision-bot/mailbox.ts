@@ -3,6 +3,7 @@ import { chmodSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { isHardOwnerOnlyEffect } from "../control/decision-class";
 import { ensureControlSchema, getAttention } from "../control/store";
 import type { AttentionItem } from "../control/types";
 import {
@@ -280,6 +281,9 @@ export function consumeDecisionResult(db: Database, input: ConsumeInput): Consum
       if (!work || work.revision !== target.contractRevision) return reject("contract_invalid");
       const contract = JSON.parse(work.contract ?? "null");
       if (contract?.scope?.human_only_effects?.includes(target.effect)) target.decisionMode = "human_only";
+    }
+    if (isHardOwnerOnlyEffect(target.effect)) {
+      target.decisionMode = "human_only";
     }
     const effectiveVersion = target.targetVersion;
     const human = findConsumableHumanAnswer(

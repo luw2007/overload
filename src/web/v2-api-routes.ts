@@ -42,6 +42,7 @@ import {
   handleWorkHandoff,
   handleWorkHandoffAbandon,
   handleWorkHandoffLaunch,
+  handleWorkOverlapCheck,
   handleWorksList,
   handleWorkStop,
   handleWorkTurnSend,
@@ -344,6 +345,9 @@ export async function handleV2ApiRoute(req: Request, ctx: V2ApiRouteContext): Pr
   }
   if (pathname === "/api/v2/focus/check-unknown") {
     return req.method === "POST" ? handleFocusCheckUnknown(req, toFocusRouteDeps(ctx)) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+  }
+  if (pathname === "/api/v2/works/overlap") {
+    return req.method === "GET" ? handleWorkOverlapCheck(req, url, toWorkRouteDeps(ctx)) : jsonRes({ ok: false, error: "method_not_allowed" }, 405);
   }
   if (pathname === "/api/v2/works") {
     const workDeps = toWorkRouteDeps(ctx);

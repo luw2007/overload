@@ -13,6 +13,7 @@ import { ensurePersonalAgentSchema } from "../personal-agent/schema";
 import { archiveTopicWithWriteLock, PersonalTopicService } from "../personal-agent/topics";
 import { ProactiveStore } from "../proactive/store";
 import { tableExists } from "../shared/sqlite-helpers";
+import { findPlanOverlaps, type PlanOverlapMatch } from "./plan-overlap";
 import type { UnifiedWorkDetail } from "./types";
 
 export interface WorkMutationContext {
@@ -53,11 +54,12 @@ function slugifyId(title: string): string {
 export function createUnifiedWork(
   ctx: WorkMutationContext,
   input: CreateUnifiedWorkInput,
-): { ok: true; workId: string; taskId?: string } | { ok: false; error: string } {
+): { ok: true; workId: string; taskId?: string; overlapWarnings?: readonly PlanOverlapMatch[] } | { ok: false; error: string } {
   const title = String(input.title || "").trim();
   if (!title || title.length > 80 || /[\r\n]/.test(title)) {
     return { ok: false, error: "invalid_title" };
   }
+  const overlapWarnings = findPlanOverlaps(ctx.db, { title, limit: 3 });
   const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
   const invocationId = input.invocationId?.trim() || `work-create-${Date.now()}-${randomUUID().slice(0, 6)}`;
   const nowIso = ctx.nowIso();
@@ -69,7 +71,7 @@ export function createUnifiedWork(
       { title, source: input.source || "web", candidate: input.candidate ?? false },
       nowMs,
     );
-    return { ok: true, workId: created.work_id };
+    return { ok: true, workId: created.work_id, ...(overlapWarnings.length > 0 ? { overlapWarnings } : {}) };
   }
 
   ensurePersonalAgentSchema(ctx.db);
@@ -92,7 +94,12 @@ export function createUnifiedWork(
         );
       } catch {}
     }
-    return { ok: true, workId: started.topicId, taskId: started.taskId };
+    return {
+      ok: true,
+      workId: started.topicId,
+      taskId: started.taskId,
+      ...(overlapWarnings.length > 0 ? { overlapWarnings } : {}),
+    };
   }
 
   const workId = slugifyId(title);
@@ -117,7 +124,7 @@ export function createUnifiedWork(
       );
     } catch {}
   }
-  return { ok: true, workId };
+  return { ok: true, workId, ...(overlapWarnings.length > 0 ? { overlapWarnings } : {}) };
 }
 
 export function continueUnifiedWork(

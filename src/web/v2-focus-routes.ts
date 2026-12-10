@@ -1,11 +1,14 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import { classifyDecisionClass, requiresTwoStepArmForClass } from "../control/decision-class";
 import {
   listDispatchAttemptsForAttention,
   reconcileUnknownAttempt,
   reserveDispatchAttempt,
   settleDispatchAttempt,
 } from "../control/dispatch-attempts";
+import { schedulePostDecisionLivenessCheck } from "../control/post-decision-liveness";
+import { findPlanOverlaps } from "../domain/plan-overlap";
 import { actOnAttention, getAttention } from "../control/store";
 import { writeHumanAnswer } from "../decision-bot/mailbox";
 import { markWorkNoteVerified } from "../personal-agent/memory";
@@ -65,18 +68,17 @@ function safeJsonParse(raw: unknown): unknown {
   }
 }
 
-function normalizeOverlapKey(text: string): string {
-  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().slice(0, 48);
-}
-
 function deriveWhyOwner(row: Record<string, unknown>, evidence: Record<string, unknown> | null): string {
-  const explicit = typeof evidence?.why_owner === "string" ? evidence.why_owner.trim() : "";
-  if (explicit) return explicit;
-  const text = `${String(row.trigger || "")} ${String(row.impact || "")} ${String(row.conclusion || "")}`.toLowerCase();
-  if (/外发|send|publish|deploy|drop|delete|rm |不可逆|irreversible|资金|payment/.test(text)) {
-    return /外发|send|publish|群|feishu|lark|github/.test(text) ? "outward" : "irreversible";
-  }
-  return String(row.decision_mode || "") === "human_only" ? "human_only" : "direction";
+  const verdict = classifyDecisionClass({
+    explicit: typeof evidence?.why_owner === "string" ? evidence.why_owner : null,
+    effect: typeof evidence?.effect === "string" ? evidence.effect : null,
+    trigger: typeof row.trigger === "string" ? row.trigger : null,
+    impact: typeof row.impact === "string" ? row.impact : null,
+    conclusion: typeof row.conclusion === "string" ? row.conclusion : null,
+    decisionMode: typeof row.decision_mode === "string" ? row.decision_mode : null,
+    approvalId: typeof row.approval_id === "string" ? row.approval_id : null,
+  });
+  return verdict.decisionClass;
 }
 
 function deriveFollowUpStage(state: string, effectState: string): string {
@@ -463,6 +465,27 @@ export async function handleFocusDecision(req: Request, deps: FocusRouteDeps): P
       state: "resolved",
       actor: auth.session.actor,
     });
+    if (normalized === "approve" && item.approval_id) {
+      schedulePostDecisionLivenessCheck(
+        deps.db,
+        {
+          attentionItemId: itemId,
+          approvalId: item.approval_id,
+          consumerOwner: item.consumer_owner,
+          sessionId: typeof item.evidence?.session_id === "string" ? item.evidence.session_id : null,
+        },
+        (outcome) => {
+          if (outcome.reopenedForJump) {
+            deps.publishFocusEvent({
+              itemId,
+              event: "liveness_still_blocked",
+              recommendedAction: "jump_terminal",
+              checkedAt: outcome.checkedAt,
+            });
+          }
+        },
+      );
+    }
     deps.publishFocusEvent({ itemId, decision: normalized, state: "resolved", revision: nextRevision, decisionSource: "web" });
     return jsonRes({
       ok: true,
@@ -485,21 +508,6 @@ export function handleFocusList(req: Request, deps: FocusRouteDeps): Response {
   const now = Date.now();
   const items: Array<Record<string, unknown>> = [];
   const doneItems: Array<Record<string, unknown>> = [];
-  const activeTitles = new Map<string, { id: string; title: string }>();
-
-  if (tableExists(deps.db, "control_works")) {
-    try {
-      const workRows = deps.db.query<{ work_id: string; title: string }, []>(
-        "SELECT work_id, title FROM control_works WHERE state IN ('candidate', 'active') ORDER BY updated_at DESC LIMIT 80",
-      ).all();
-      for (const w of workRows) {
-        const key = normalizeOverlapKey(String(w.title || ""));
-        if (key.length >= 6 && !activeTitles.has(key)) {
-          activeTitles.set(key, { id: String(w.work_id), title: String(w.title) });
-        }
-      }
-    } catch {}
-  }
 
   if (tableExists(deps.db, "control_attention")) {
     const openRows = deps.db.query<Record<string, unknown>, []>(
@@ -562,20 +570,18 @@ export function handleFocusList(req: Request, deps: FocusRouteDeps): Response {
         row.effect_detail ? String(row.effect_detail) : "",
       ].filter(Boolean);
       const whyOwner = deriveWhyOwner(row, evidenceObj);
-      const isHighRiskGate =
-        Boolean(row.approval_id)
-        || whyOwner === "irreversible"
-        || whyOwner === "outward"
-        || whyOwner === "money";
-      const category = isHighRiskGate ? "gate" : rawUrgency === "now" || rawUrgency === "urgent" ? "now" : "gate";
-      const riskLevel =
-        whyOwner === "irreversible" || whyOwner === "outward" || whyOwner === "money"
-          ? "high"
-          : row.approval_id
-            ? "high"
-            : "medium";
+      const stillBlockedForJump = evidenceObj?.still_blocked_after_decision === true || row.effect_detail === "still_blocked_after_decision";
+      const isHighRiskGate = !stillBlockedForJump && (Boolean(row.approval_id) || requiresTwoStepArmForClass(whyOwner));
+      const category = isHighRiskGate ? "gate" : rawUrgency === "now" || rawUrgency === "urgent" || stillBlockedForJump ? "now" : "gate";
+      const riskLevel = requiresTwoStepArmForClass(whyOwner) || Boolean(row.approval_id) ? "high" : "medium";
       const externalMessageId =
         typeof evidenceObj?.external_message_id === "string" ? evidenceObj.external_message_id : undefined;
+      const livenessCheckedAt =
+        typeof evidenceObj?.liveness_checked_at === "number" ? evidenceObj.liveness_checked_at : undefined;
+      const postDecisionLiveness =
+        typeof evidenceObj?.post_decision_liveness === "string" ? evidenceObj.post_decision_liveness : undefined;
+      const recommendedAction =
+        typeof evidenceObj?.recommended_action === "string" ? evidenceObj.recommended_action : undefined;
 
       const clarifications = Array.isArray(evidenceObj?.clarifications) ? evidenceObj.clarifications : [];
       const latestAttempts = effectState === "unknown" ? listDispatchAttemptsForAttention(deps.db, itemId) : [];
@@ -607,6 +613,9 @@ export function handleFocusList(req: Request, deps: FocusRouteDeps): Response {
         ...(row.work_id ? { topicId: String(row.work_id) } : {}),
         ...(row.source_link ? { sourceLink: String(row.source_link) } : {}),
         ...(externalMessageId ? { externalMessageId } : {}),
+        ...(livenessCheckedAt ? { livenessCheckedAt } : {}),
+        ...(postDecisionLiveness ? { postDecisionLiveness } : {}),
+        ...(recommendedAction ? { recommendedAction } : {}),
         ...(createdAtIso ? { createdAt: createdAtIso, waitingSince: updatedAtIso || createdAtIso } : {}),
       };
       if (isClosed) doneItems.push(projected);
@@ -622,12 +631,10 @@ export function handleFocusList(req: Request, deps: FocusRouteDeps): Response {
       const taskTitle = String(row.title || taskId);
       const taskStatus = String(row.status || "");
       const isDeferred = taskStatus === "retry_wait" || taskStatus === "paused";
-      const normTitle = normalizeOverlapKey(taskTitle);
-      const overlapMatch = normTitle.length >= 6 ? activeTitles.get(normTitle) : undefined;
-      const overlapWarning =
-        overlapMatch && overlapMatch.id !== taskId
-          ? { workId: overlapMatch.id, title: overlapMatch.title }
-          : undefined;
+      const overlapMatch = findPlanOverlaps(deps.db, { title: taskTitle, excludeIds: [taskId], limit: 1 })[0];
+      const overlapWarning = overlapMatch
+        ? { workId: overlapMatch.workId, title: overlapMatch.title, kind: overlapMatch.kind, matchReason: overlapMatch.matchReason }
+        : undefined;
       items.push({
         id: `task:${taskId}`,
         category: "now",

@@ -1,6 +1,7 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { findPlanOverlaps } from "../domain/plan-overlap";
 import { UnifiedWorkRepository } from "../domain/work-repository";
 import type { LaunchExecutor } from "../manage/launch";
 import { PersonalTopicService } from "../personal-agent/topics";
@@ -70,6 +71,20 @@ export function handleWorksList(req: Request, url: URL, deps: WorkRouteDeps): Re
   return jsonRes({ ok: true, works, activeWorkId, detail, executionFabric }, 200);
 }
 
+export function handleWorkOverlapCheck(req: Request, url: URL, deps: WorkRouteDeps): Response {
+  const session = verifyOperatorSession(req, deps.auth);
+  if (!session.ok) return jsonRes({ ok: false, error: "unauthorized", reason: session.reason }, 401);
+  const title = (url.searchParams.get("title") || "").trim();
+  const repo = url.searchParams.get("repo")?.trim() || undefined;
+  const excludeId = url.searchParams.get("excludeId")?.trim();
+  const overlaps = findPlanOverlaps(deps.db, {
+    title,
+    repo,
+    excludeIds: excludeId ? [excludeId] : undefined,
+  });
+  return jsonRes({ ok: true, overlaps }, 200);
+}
+
 export async function handleWorkCreate(req: Request, deps: WorkRouteDeps): Promise<Response> {
   const auth = requireOperatorMutationAuth(req, deps.auth);
   if (!auth.ok) return auth.response;
@@ -89,7 +104,15 @@ export async function handleWorkCreate(req: Request, deps: WorkRouteDeps): Promi
     return jsonRes({ ok: false, error: result.error }, 400);
   }
   deps.publishEvent?.("work_created", { workId: result.workId, ...(result.taskId ? { taskId: result.taskId } : {}) });
-  return jsonRes({ ok: true, workId: result.workId, ...(result.taskId ? { taskId: result.taskId } : {}) }, 201);
+  return jsonRes(
+    {
+      ok: true,
+      workId: result.workId,
+      ...(result.taskId ? { taskId: result.taskId } : {}),
+      ...(result.overlapWarnings?.length ? { overlapWarnings: result.overlapWarnings } : {}),
+    },
+    201,
+  );
 }
 
 export async function handleWorkContinue(req: Request, workId: string, deps: WorkRouteDeps): Promise<Response> {
