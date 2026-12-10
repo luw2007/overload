@@ -283,3 +283,47 @@ test("P1-2: coordinator invocation enforces 6-tool shell-free INV-01 allowlist b
   const overrideTools = overrideArgv[overrideArgv.indexOf("--tools") + 1]!.split(",");
   expect(overrideTools).toEqual(["dispatch_topic", "query_topic_status"]);
 });
+
+test("buildPiBrokerInvocation appends soulPath before profilePath when present", () => {
+  const root = mkdtempSync(join(tmpdir(), "broker-soul-"));
+  try {
+    const soulPath = join(root, "SOUL.md");
+    const profilePath = join(root, "USER_PROFILE.md");
+    writeFileSync(soulPath, "## Soul\nBe direct.");
+    writeFileSync(profilePath, "# Profile\nOwner");
+    const argv = buildPiBrokerInvocation({
+      runtimeRoot: root,
+      metadataPath: join(root, "metadata", "s.json"),
+      socketPath: join(root, "sockets", "s.sock"),
+      sessionId: "s",
+      ownerId: "o",
+      ownerToken: "t",
+      cwd: root,
+      command: "pi",
+      stderrLimit: 1024,
+      soulPath,
+      profilePath,
+    });
+    const appended: string[] = [];
+    for (let i = 0; i < argv.length; i++) {
+      if (argv[i] === "--append-system-prompt") appended.push(argv[i + 1]!);
+    }
+    expect(appended).toEqual([soulPath, profilePath]);
+
+    const missingArgv = buildPiBrokerInvocation({
+      runtimeRoot: root,
+      metadataPath: join(root, "metadata", "s2.json"),
+      socketPath: join(root, "sockets", "s2.sock"),
+      sessionId: "s2",
+      ownerId: "o",
+      ownerToken: "t",
+      cwd: root,
+      command: "pi",
+      stderrLimit: 1024,
+      soulPath: join(root, "missing.md"),
+    });
+    expect(missingArgv).not.toContain("--append-system-prompt");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

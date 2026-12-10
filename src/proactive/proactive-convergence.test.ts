@@ -11,13 +11,15 @@ import { getAttention, listAttention } from "../control/store";
 import { writeHumanAnswer } from "../decision-bot/mailbox";
 import { openStore as openOrchestratorStore } from "../control/store";
 import { decideAndExecuteApproval } from "./actions";
+import { buildBriefPiArgs } from "./brief";
 import { collectLocalInbox, filterExternalUrgentSignals, ingestSignalsToStore, type CollectedSignals } from "./collect";
+import { PersonalMemoryStore, materializeSoulFile } from "../personal-agent/memory";
 import { assertLarkDocumentUrl, isPrivateAddress, parseLarkUrl, runReadTool } from "./evidence-broker";
 import { validateGithubAction } from "./github-action";
 import { ModelSemanticError, ModelSession, rememberTaskRoute, resolveTaskRoute, routeAdmission } from "./model-routing";
 import { proactiveAttentionId, projectOutboxApproval, reconcileProactiveOutbox } from "./outbox-bridge";
 import { runProactivePulse } from "./pulse";
-import { executeProactiveTask } from "./runtime";
+import { buildPiJsonPromptArgs, executeProactiveTask } from "./runtime";
 import { bindLocalDelivery, checkpoint, extractActualModelUsage, policyBlockedMessage, validateArtifact, validateBlockedReply } from "./runtime-state";
 import { ProactiveScheduler } from "./scheduler";
 import { importLegacyProactiveDb, ProactiveStore } from "./store";
@@ -546,5 +548,29 @@ describe("proactive × overload unified architecture: single DB, outbox->decide+
         rmSync(dir, { recursive: true, force: true });
       }
     },
+  );
+
+  test(
+    "materializes soul/default for daily brief and proactive pi prompt invocations",
+    withTempEnv((dir, _config, store) => {
+      const mem = new PersonalMemoryStore(store.database);
+      const core = mem.ensureCoreDocuments();
+      expect(materializeSoulFile(store.database, dir)).toBeUndefined();
+
+      const saved = mem.replace("soul", "default", { text: "## Soul\nPlain speech." }, core.soul.revision, { actor: "owner" });
+      expect(saved.status).toBe("saved");
+
+      const soulPath = materializeSoulFile(store.database, dir);
+      expect(soulPath).toBe(join(dir, "SOUL.md"));
+      expect(readFileSync(soulPath!, "utf8")).toBe("## Soul\nPlain speech.");
+
+      const briefArgs = buildBriefPiArgs("brief prompt", "magpie/codex-gpt/gpt-6.2-sol", soulPath);
+      expect(briefArgs).toContain("--append-system-prompt");
+      expect(briefArgs[briefArgs.indexOf("--append-system-prompt") + 1]).toBe(soulPath);
+
+      const jsonArgs = buildPiJsonPromptArgs("plan prompt", "magpie/codex-gpt/gpt-6.2-sol", soulPath);
+      expect(jsonArgs).toContain("--append-system-prompt");
+      expect(jsonArgs[jsonArgs.indexOf("--append-system-prompt") + 1]).toBe(soulPath);
+    }),
   );
 });

@@ -6,6 +6,8 @@ import type { AgentRuntime, CommandReceipt, RuntimeEvent, RuntimePolicy, Session
 import { validateRequiredRuntimePolicy } from "./runtime-config";
 import { brokerMetadataPath, brokerSocketPath, connectPiBroker, readBrokerMetadata, runPiBroker, stopPiBroker, type BrokerMetadata, type PiBrokerClient, type PiBrokerConfig } from "./pi-broker";
 import {processLiveness} from './pi-broker';
+import { materializeSoulFile } from "../personal-agent/memory";
+import { resolveControlDbPath } from "../proactive/types";
 
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
@@ -32,6 +34,8 @@ export type PiRuntimeOptions = {
   commandTimeoutMs?: number;
   connectTimeoutMs?: number;
   stderrLimit?: number;
+  controlPath?: string;
+  soulPath?: string;
   spawnBroker?: (config: PiBrokerConfig) => Promise<void>;
 };
 
@@ -166,6 +170,8 @@ export class PiRuntime implements AgentRuntime {
   private readonly commandTimeoutMs: number;
   private readonly connectTimeoutMs: number;
   private readonly stderrLimit: number;
+  private readonly controlPath?: string;
+  private readonly soulPath?: string;
   private readonly spawnBroker: (config: PiBrokerConfig) => Promise<void>;
 
   constructor(options: PiRuntimeOptions = {}) {
@@ -174,8 +180,17 @@ export class PiRuntime implements AgentRuntime {
     this.commandTimeoutMs = options.commandTimeoutMs ?? 30_000;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 5_000;
     this.stderrLimit = options.stderrLimit ?? 64 * 1024;
+    this.controlPath = options.controlPath;
+    this.soulPath = options.soulPath;
     this.spawnBroker = options.spawnBroker ?? (config => this.spawnDefaultBroker(config));
     mkdirSync(this.runtimeRoot, { recursive: true, mode: 0o700 });
+  }
+
+  private resolveSoulPath(): string | undefined {
+    if (this.soulPath !== undefined) {
+      return this.soulPath && existsSync(this.soulPath) ? this.soulPath : undefined;
+    }
+    return materializeSoulFile(this.controlPath ?? resolveControlDbPath(), this.runtimeRoot);
   }
 
   async start(request: StartRequest): Promise<SessionHandle> {
@@ -200,6 +215,7 @@ export class PiRuntime implements AgentRuntime {
       coordinator:request.coordinator,readOnly:request.readOnly,configPath:request.configPath??process.env.OVERLOAD_CONFIG_PATH,requiredApprovalGate:request.requiredApprovalGate===true,approvalRoot:request.approvalRoot,permissionSecret:request.permissionSecret,
       ...(request.provider ? { provider: request.provider } : {}),
       ...(request.model ? { model: request.model } : {}),
+      ...(() => { const soulPath = this.resolveSoulPath(); return soulPath ? { soulPath } : {}; })(),
       ...(existsSync(defaultProfilePath) ? { profilePath: defaultProfilePath } : {}),
     };
     await this.spawnBroker(config);
@@ -250,6 +266,8 @@ export class PiRuntime implements AgentRuntime {
       command: this.command,
       stderrLimit: this.stderrLimit,
       sessionFile,
+      ...(() => { const soulPath = this.resolveSoulPath() ?? metadata.soulPath; return soulPath ? { soulPath } : {}; })(),
+      ...(metadata.profilePath ? { profilePath: metadata.profilePath } : {}),
       coordinator:metadata.coordinator,readOnly:metadata.readOnly,provider:metadata.provider,model:metadata.model,configPath:metadata.configPath,requiredApprovalGate:metadata.requiredApprovalGate,approvalRoot:metadata.approvalRoot,permissionSecret:policy.permissionSecret,
     };
     await this.spawnBroker(config);

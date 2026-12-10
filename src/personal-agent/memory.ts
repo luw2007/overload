@@ -1,4 +1,7 @@
-import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { runImmediate } from "../shared/sqlite-helpers";
 import {
   applyMemoryPatchOperations,
@@ -434,4 +437,51 @@ export class PersonalMemoryStore {
       upcoming: ensure("upcoming", "default", "Upcoming Reminders & Recurring Tasks (UPCOMING)", JSON.stringify({ version: 1, items: [] }, null, 2)),
     };
   }
+}
+
+/** Reads `soul/default` text from an open Control DB; returns trimmed text or undefined when absent/empty. */
+export function readSoulText(db: Database): string | undefined {
+  const hasTable = Boolean(
+    db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_memory_docs'").get(),
+  );
+  if (!hasTable) return undefined;
+  const row = db
+    .query<{ text: string }, []>(
+      "SELECT text FROM personal_memory_docs WHERE resource='soul' AND doc_id='default' AND deleted=0",
+    )
+    .get();
+  const trimmed = row?.text?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+/**
+ * Materializes `soul/default` from a Control DB (open handle or SQLite path) into `<targetDir>/SOUL.md`
+ * (mode 0o600, atomic write only when content changed) for `pi --append-system-prompt`.
+ */
+export function materializeSoulFile(
+  source: Database | string,
+  targetDir: string,
+): string | undefined {
+  let text: string | undefined;
+  if (typeof source === "string") {
+    if (!existsSync(source)) return undefined;
+    const db = new Database(source, { readonly: true });
+    try {
+      text = readSoulText(db);
+    } finally {
+      db.close();
+    }
+  } else {
+    text = readSoulText(source);
+  }
+  if (!text) return undefined;
+  const targetPath = join(targetDir, "SOUL.md");
+  if (existsSync(targetPath) && readFileSync(targetPath, "utf8") === text) {
+    return targetPath;
+  }
+  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(tmpPath, text, { mode: 0o600 });
+  renameSync(tmpPath, targetPath);
+  return targetPath;
 }

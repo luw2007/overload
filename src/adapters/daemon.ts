@@ -96,9 +96,6 @@ export interface StartAdapterDaemonOptions {
 const defaultChannelFactories: Record<string, ChannelFactory> = {
   feishu: (config) => new FeishuChannel(config),
 };
-const defaultRuntimeFactories: Record<string, RuntimeFactory> = {
-  pi: () => new PiRuntime(),
-};
 
 function required(name: string): string {
   const value = process.env[name];
@@ -569,7 +566,9 @@ async function startLockedDaemon(
   options: StartAdapterDaemonOptions | undefined,
 ) {
   const channelRegistry = options?.channelFactories ?? defaultChannelFactories;
-  const runtimeRegistry = options?.runtimeFactories ?? defaultRuntimeFactories;
+  const runtimeRegistry = options?.runtimeFactories ?? {
+    pi: () => new PiRuntime({ controlPath: paths.controlPath }),
+  };
 
   let db: Database | undefined;
   let web: { stop(closeActiveConnections?: boolean): unknown } | null | undefined;

@@ -1,9 +1,11 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { buildPiRunnerInvocation, PiRuntime } from "./pi";
 import { brokerMetadataPath, brokerSocketPath, type PiBrokerConfig } from "./pi-broker";
+import { PersonalMemoryStore } from "../personal-agent/memory";
 
 test("buildPiRunnerInvocation wraps pi prompt in cmux new-workspace with parent origin", () => {
   const inv = buildPiRunnerInvocation("task-1", "attempt-2", "/worktree", "/tmp/prompt.txt");
@@ -394,6 +396,57 @@ test("ordinary restore preserves metadata config when neither metadata nor polic
       requiredApprovalGate: false,
     });
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("PiRuntime materializes soul/default from controlPath on start and refreshes on restore", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-soul-")));
+  const controlPath = join(root, "orchestrator-answers.db");
+  const db = new Database(controlPath);
+  const mem = new PersonalMemoryStore(db);
+  const core = mem.ensureCoreDocuments();
+  const saved1 = mem.replace("soul", "default", { text: "## Soul v1\nDirect friend." }, core.soul.revision, { actor: "owner" });
+  expect(saved1.status).toBe("saved");
+
+  const configs: PiBrokerConfig[] = [];
+  const runtime = new PiRuntime({
+    runtimeRoot: root,
+    controlPath,
+    spawnBroker: async (config) => {
+      configs.push(config);
+      throw new Error("captured-spawn");
+    },
+  });
+
+  try {
+    await expect(
+      runtime.start({ sessionId: "soul-s1", ownerId: "owner", cwd: root }),
+    ).rejects.toThrow("captured-spawn");
+    expect(configs[0]?.soulPath).toBe(join(root, "SOUL.md"));
+    expect(readFileSync(configs[0]!.soulPath!, "utf8")).toBe("## Soul v1\nDirect friend.");
+
+    const saved2 = mem.replace(
+      "soul",
+      "default",
+      { text: "## Soul v2\nNo unasked tests." },
+      saved1.status === "saved" ? saved1.revision : "2",
+      { actor: "owner" },
+    );
+    expect(saved2.status).toBe("saved");
+
+    mkdirSync(join(root, "metadata"), { recursive: true });
+    writeFileSync(
+      brokerMetadataPath(root, "soul-s1"),
+      JSON.stringify({ ...configs[0], state: "stopped", sessionFile: join(root, "session.jsonl") }),
+    );
+    await expect(
+      runtime.restore({ runtimeKind: "pi", sessionId: "soul-s1", ownerId: "owner", cwd: root }, {}),
+    ).rejects.toThrow("captured-spawn");
+    expect(configs[1]?.soulPath).toBe(join(root, "SOUL.md"));
+    expect(readFileSync(configs[1]!.soulPath!, "utf8")).toBe("## Soul v2\nNo unasked tests.");
+  } finally {
+    db.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -100,6 +100,7 @@ export type PiBrokerConfig = {
   requiredApprovalGate?:boolean;
   approvalRoot?:string;
   permissionSecret?:string;
+  soulPath?:string;
   profilePath?:string;
   /** Controlled test-only override for coordinator tool list; production defaults to the 6-tool INV-01 allowlist. */
   testAllowedTools?: readonly string[];
@@ -131,6 +132,7 @@ export function buildPiBrokerInvocation(config: PiBrokerConfig): string[] {
     argv.push("--tools", "read,grep,find,ls");
   }
   if (config.coordinator) argv.push("-e", join(import.meta.dir, "../extension/coordinator.ts"));
+  if (config.soulPath && existsSync(config.soulPath)) argv.push("--append-system-prompt", config.soulPath);
   if (config.profilePath && existsSync(config.profilePath)) argv.push("--append-system-prompt", config.profilePath);
   return argv;
 }

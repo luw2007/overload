@@ -14,6 +14,7 @@ import {
 } from "../control/store";
 import { registerTarget } from "../decision-bot/mailbox";
 import { ensureSessionSecret } from "../decision-bot/permission-grants";
+import { materializeSoulFile } from "../personal-agent/memory";
 import { ModelSemanticError, type ModelSession } from "./model-routing";
 import {
   buildEvidenceBundle,
@@ -254,12 +255,14 @@ export async function executeScopedReadTaskWithPiRuntime(
 ): Promise<Record<string, unknown>> {
   const targetCwd = task.cwd && existsSync(task.cwd) ? await realpath(task.cwd) : await realpath(config.stateDir);
   const runtimeRoot = join(config.stateDir, "runtime", "pi-broker");
+  const soulPath = materializeSoulFile(store.database, runtimeRoot);
   const runtime: AgentRuntime =
     deps?.runtime
     ?? new PiRuntime({
       runtimeRoot,
       command: PI_BIN,
       commandTimeoutMs: Math.min(60_000, config.maxRunSeconds * 1000),
+      soulPath: soulPath ?? "",
     });
 
   type ReadOnlyTerminalKind = "completed" | "failed" | "unknown" | "blocked";
@@ -373,12 +376,14 @@ export async function executeCodeTaskWithPiBroker(
     await writeFile(join(workspace, "EVIDENCE.json"), sourceEvidence, { mode: 0o600 });
 
     const runtimeRoot = join(config.stateDir, "runtime", "pi-broker");
+    const soulPath = materializeSoulFile(store.database, runtimeRoot);
     const runtime: AgentRuntime =
       deps?.runtime
       ?? new PiRuntime({
         runtimeRoot,
         command: PI_BIN,
         commandTimeoutMs: Math.min(60_000, config.maxRunSeconds * 1000),
+        soulPath: soulPath ?? "",
       });
 
     const gateConfigPath = await ensureWorkspaceGateConfig(config.stateDir, task.id, workspace);

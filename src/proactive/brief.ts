@@ -45,6 +45,7 @@ import { findInvestDomain, loadDomains, matchDomainForSignal, type DomainConfig 
 import { filterSignalsForInitiative, loadProactivePolicy, type InitiativeLevel } from "./initiative";
 import { ProactiveStore } from "./store";
 import { defaultProactiveStateDir, loadProactiveConfig } from "./types";
+import { materializeSoulFile } from "../personal-agent/memory";
 
 const OVERLOAD_DIR = join(homedir(), ".overload");
 const PROFILE_PATH = join(OVERLOAD_DIR, "USER_PROFILE.md");
@@ -421,11 +422,17 @@ export function buildInteractiveBriefCard(
   return enforceCardByteBudget(raw, undefined, BRIEF_MAX_CARD_BYTES);
 }
 
-async function synthesizeWithPi(prompt: string, model?: string): Promise<string> {
+export function buildBriefPiArgs(prompt: string, model?: string, soulPath?: string): string[] {
   const args = [PI_BIN, "-p", "--no-extensions", "--no-tools", "--no-session"];
   if (model && model.trim()) args.push("--model", model.trim());
+  if (soulPath && existsSync(soulPath)) args.push("--append-system-prompt", soulPath);
   if (existsSync(PROFILE_PATH)) args.push("--append-system-prompt", PROFILE_PATH);
   args.push(prompt);
+  return args;
+}
+
+async function synthesizeWithPi(prompt: string, model?: string, soulPath?: string): Promise<string> {
+  const args = buildBriefPiArgs(prompt, model, soulPath);
   const proc = Bun.spawn(args, {
     cwd: OVERLOAD_DIR,
     stdout: "pipe",
@@ -530,7 +537,8 @@ export async function runDailyBrief(
   const initiativeLevel = options?.initiativeLevel ?? policy.initiativeLevel;
   const skipEmptyBrief = options?.skipEmptyBrief ?? policy.skipEmptyBrief;
   const collect = options?.collectFn ?? collectHighSignal;
-  const synthesize = options?.synthesizeFn ?? synthesizeWithPi;
+  const soulPath = materializeSoulFile(store.database, cfg.stateDir);
+  const synthesize = options?.synthesizeFn ?? ((p: string, m?: string) => synthesizeWithPi(p, m, soulPath));
   const send = options?.sendCard ?? sendFeishuInteractiveCard;
 
   try {

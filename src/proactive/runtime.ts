@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { PersonalTopicService } from "../personal-agent/topics";
+import { materializeSoulFile } from "../personal-agent/memory";
 import { READ_TOOL_CATALOG, runReadTool, type ReadToolRequest } from "./evidence-broker";
 import { ModelSemanticError, ModelSession, relevantContext } from "./model-routing";
 import {
@@ -59,11 +60,17 @@ function parseJsonResponse(raw: string): Record<string, unknown> {
   return parsed;
 }
 
-export async function runPiJsonPrompt(prompt: string, signal: AbortSignal, model?: string): Promise<string> {
-  if (signal.aborted) throw new Error("Cancelled");
+export function buildPiJsonPromptArgs(prompt: string, model?: string, soulPath?: string): string[] {
   const args = [PI_BIN, "--print", "--no-session", "--no-tools", "--no-extensions", "--no-skills", "--no-prompt-templates"];
   if (model && model.trim()) args.push("--model", model.trim());
+  if (soulPath && existsSync(soulPath)) args.push("--append-system-prompt", soulPath);
   args.push(prompt);
+  return args;
+}
+
+export async function runPiJsonPrompt(prompt: string, signal: AbortSignal, model?: string, soulPath?: string): Promise<string> {
+  if (signal.aborted) throw new Error("Cancelled");
+  const args = buildPiJsonPromptArgs(prompt, model, soulPath);
   const proc = Bun.spawn(args, {
     stdout: "pipe",
     stderr: "pipe",
@@ -158,8 +165,9 @@ export async function executeProactiveTask(
   }
 
   const session = new ModelSession({ routing: config.routing, maxRunSeconds: config.maxRunSeconds }, store, task, run, signal);
+  const soulPath = materializeSoulFile(store.database, config.stateDir);
   const callPrompt = (prompt: string, sig: AbortSignal, model?: string) =>
-    invokeModel ? invokeModel(prompt, sig) : runPiJsonPrompt(prompt, sig, model);
+    invokeModel ? invokeModel(prompt, sig) : runPiJsonPrompt(prompt, sig, model, soulPath);
 
   try {
     // 3. Workspace code task executed via Overload native `pi-broker` (`category: 'code'`)
