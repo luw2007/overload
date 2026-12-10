@@ -19,8 +19,14 @@ export function extractFormValue(raw: unknown): Record<string, unknown> | undefi
   const rawEvent = field(raw, "event") ?? raw;
   const rawAction = field(rawEvent, "action") ?? field(raw, "action");
   const fv = field(rawAction, "form_value");
-  if (!fv || typeof fv !== "object" || Array.isArray(fv)) return undefined;
-  return fv as Record<string, unknown>;
+  if (fv && typeof fv === "object" && !Array.isArray(fv)) {
+    return fv as Record<string, unknown>;
+  }
+  const iv = field(rawAction, "input_value");
+  if (typeof iv === "string" && iv.trim()) {
+    return { answer: iv.trim() };
+  }
+  return undefined;
 }
 
 export const DEFAULT_FORM_SUBMIT_BUTTON_NAMES: readonly string[] = [

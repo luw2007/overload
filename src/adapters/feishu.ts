@@ -15,7 +15,6 @@ import {
   type FeishuCardCallbackResponse,
 } from "./feishu-cardkit";
 import {
-  actionValue,
   assertValidFeishuReplyTo,
   classifyFeishuError,
   createNativeFeishuTransport,
@@ -66,7 +65,7 @@ import {
   recordFeishuAmbientOrVipSignal,
   resolveStructuredOutboundCard,
 } from "./feishu-v2-ops";
-import { handleCliAskQuoteReply } from "./feishu-cli-ask";
+import { handleCliAskQuoteReply, resolveCardActionValue } from "./feishu-cli-ask";
 import {
   createFeishuBoundThreadLookup,
   createFeishuOutboundLookup,
@@ -580,7 +579,8 @@ export class FeishuChannel implements ChannelAdapter {
 
   private async handleAction(action: FeishuSdkAction): Promise<FeishuCardCallbackResponse | void> {
     if (!this.accept) return;
-    const value = actionValue(action.action.value);
+    const value = resolveCardActionValue(this.config.db, action);
+    if (!value) return;
     if (value.kind === "proactive_action") {
       // Serialize the synchronous read/choose/update flow per card so concurrent updates
       // cannot overwrite one another with an older projection.

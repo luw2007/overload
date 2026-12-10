@@ -3,7 +3,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { tryAnswerCliAskByQuote } from "../adapters/feishu-cli-ask";
+import { resolveMissingFormActionValue, tryAnswerCliAskByQuote } from "../adapters/feishu-cli-ask";
+import { extractFormValue } from "../adapters/feishu-forms";
 import { buildOutboundDecisionCardV2 } from "../adapters/feishu-v2-ops";
 import { ensureAdapterSchema } from "../adapters/store";
 import type { ChannelAdapter, ChannelAddress, ChannelMessage, DeliveryReceipt } from "../adapters/types";
@@ -166,6 +167,11 @@ describe("overload ask core & session re-entry", () => {
       const v2Card = buildOutboundDecisionCardV2(sent[0]!);
       expect(v2Card).not.toBeNull();
       expect(JSON.stringify(v2Card)).toContain("ask_form_submit");
+      const formEl = ((v2Card as { body: { elements: Array<{ tag: string; elements?: Array<Record<string, unknown>> }> } }).body.elements).find((el) => el.tag === "form");
+      const submitBtn = formEl?.elements?.find((el) => el.tag === "button");
+      expect(Array.isArray(submitBtn?.behaviors)).toBe(true);
+      expect((submitBtn?.behaviors as Array<{ type: string; value?: { kind?: string } }>)[0]?.type).toBe("callback");
+      expect((submitBtn?.behaviors as Array<{ type: string; value?: { kind?: string } }>)[0]?.value?.kind).toBe("ask_form_submit");
 
       // Terminal patch replaces om_ask_1 and displays the submitted answer.
       expect(sent[1]!.replaceMessageId).toBe("om_ask_1");
@@ -577,6 +583,58 @@ describe("overload ask core & session re-entry", () => {
         receivedAtMs: now + 500,
       });
       expect(stale.kind).toBe("stale");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("recovers form submit and inline input Enter callbacks when Feishu omits action.value", async () => {
+    const { db } = createTempDb();
+    const { channel } = createFakeChannel();
+    const now = 1_700_000_000_000;
+    try {
+      const dispatched = await runAskCore(
+        {
+          prompt: "确认回滚窗口（分钟）",
+          session: "form-fallback-1",
+          noWait: true,
+          timeoutMs: 60_000,
+        },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now,
+        },
+      );
+      expect(dispatched.status).toBe("waiting");
+      const msgId = dispatched.messageId!;
+
+      // Case 1: Feishu form_value present, action.value undefined (legacy form card without behaviors)
+      const recoveredForm = resolveMissingFormActionValue(db, {
+        messageId: msgId,
+        chatId: DEFAULT_TARGET.address.chatId,
+        operator: { openId: DEFAULT_TARGET.owner },
+        action: { tag: "button", value: undefined as never },
+        raw: { event: { action: { tag: "button", form_value: { answer: "30" } } } },
+      });
+      expect(recoveredForm?.kind).toBe("ask_form_submit");
+      expect(recoveredForm?.itemId).toBe("cli-ask:form-fallback-1:t1");
+      expect(typeof recoveredForm?.materialFingerprint).toBe("string");
+
+      // Case 2: Pressing Enter inside <input> sends input_value without form_value
+      const inputRaw = { event: { action: { tag: "input", input_value: "45" } } };
+      expect(extractFormValue(inputRaw)).toEqual({ answer: "45" });
+      const recoveredInput = resolveMissingFormActionValue(db, {
+        messageId: msgId,
+        chatId: DEFAULT_TARGET.address.chatId,
+        operator: { openId: DEFAULT_TARGET.owner },
+        action: { tag: "input", value: undefined as never },
+        raw: inputRaw,
+      });
+      expect(recoveredInput?.kind).toBe("ask_form_submit");
+      expect(recoveredInput?.itemId).toBe("cli-ask:form-fallback-1:t1");
     } finally {
       db.close();
     }

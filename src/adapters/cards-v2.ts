@@ -648,6 +648,7 @@ export function buildFormAskCardV2(input: FormAskCardV2Input): FeishuCardV2 {
       action_type: "form_submit",
       form_action_type: "submit",
       value: payload,
+      behaviors: [{ type: "callback", value: payload }],
     });
 
     const cleanFormId = input.cardId.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 32) || "default";

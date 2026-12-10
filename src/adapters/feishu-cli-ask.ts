@@ -1,13 +1,14 @@
 import type { Database } from "bun:sqlite";
-import { getAttention } from "../control/store";
+import { getAttention, getAttentionMaterial } from "../control/store";
 import { writeHumanAnswer } from "../decision-bot/mailbox";
 import { buildReplyCard } from "./feishu-cardkit";
-import type { FeishuChannelConfig, FeishuSdkMessage } from "./feishu-helpers";
-import type { FeishuInboundEvent } from "./feishu-router";
+import { extractFormValue } from "./feishu-forms";
+import { actionValue, type FeishuChannelConfig, type FeishuSdkAction, type FeishuSdkMessage } from "./feishu-helpers";
 import {
   isFeishuChannelOwnerAuthorized,
   resolveFeishuChannelOwnerIds,
 } from "./feishu-proactive-action";
+import type { FeishuInboundEvent } from "./feishu-router";
 import { ensureAdapterSchema } from "./store";
 import type { ChannelAddress } from "./types";
 
@@ -177,4 +178,70 @@ export async function handleCliAskQuoteReply(params: {
     return true;
   }
   return false;
+}
+
+/**
+ * Resolves a CardKit 2.0 form submit or inline `<input>` callback whose `action.value` was
+ * omitted by Feishu (e.g., pressing Enter inside `<input>` or submitting a legacy form card
+ * without `behaviors`) by looking up the bound `channel_card_bindings` row by `messageId`.
+ * Returns `null` when the callback is a benign non-action input event with no bound form.
+ */
+export function resolveMissingFormActionValue(
+  db: Database | undefined,
+  action: FeishuSdkAction,
+): Record<string, unknown> | null {
+  const formValue = extractFormValue(action.raw) ?? extractFormValue(action);
+  if (!formValue || !db || !action.messageId) return null;
+  ensureAdapterSchema(db);
+  const binding = db
+    .query(
+      `SELECT b.item_id, b.card_id, b.last_revision, b.material_fingerprint, c.address
+       FROM channel_card_bindings b
+       JOIN conversations c ON c.id = b.conversation_id
+       WHERE b.message_id = ?
+       LIMIT 1`,
+    )
+    .get(action.messageId) as {
+    item_id: string;
+    card_id: string | null;
+    last_revision: number;
+    material_fingerprint: string | null;
+    address: string;
+  } | null;
+  if (!binding) return null;
+  const item = getAttention(db, binding.item_id);
+  if (!item) return null;
+  const materialFingerprint =
+    binding.material_fingerprint ?? getAttentionMaterial(db, item.item_id)?.fingerprint;
+  let parsedAddr: Partial<ChannelAddress> = {};
+  try {
+    parsedAddr = JSON.parse(binding.address) as Partial<ChannelAddress>;
+  } catch {}
+  return {
+    kind: "ask_form_submit",
+    action: "submit_ask_form",
+    itemId: item.item_id,
+    askId: item.item_id,
+    revision: item.revision,
+    ...(binding.card_id ? { cardId: binding.card_id } : {}),
+    ...(materialFingerprint ? { materialFingerprint } : {}),
+    ...(parsedAddr.rootMessageId ? { rootMessageId: parsedAddr.rootMessageId } : {}),
+    ...(parsedAddr.threadId ? { threadId: parsedAddr.threadId } : {}),
+    title: item.conclusion.slice(0, 80),
+    prompt: (item.impact ? `${item.conclusion}\n${item.impact}` : item.conclusion).slice(0, 300),
+  };
+}
+
+export function resolveCardActionValue(
+  db: Database | undefined,
+  action: FeishuSdkAction,
+): Record<string, unknown> | null {
+  const raw = action.action.value;
+  if (
+    (typeof raw === "string" && raw.trim().length > 0) ||
+    (Boolean(raw) && typeof raw === "object" && !Array.isArray(raw))
+  ) {
+    return actionValue(raw);
+  }
+  return resolveMissingFormActionValue(db, action);
 }
