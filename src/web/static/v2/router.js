@@ -26,6 +26,7 @@ const VALID_WORK_SUBVIEWS = new Set(["timeline", "tasks", "conversations", "sess
 const VALID_WORK_FILTERS = new Set(["all", "topic", "work", "live"]);
 const VALID_GOV_FILTERS = new Set(["all", "health", "fabric", "sessions"]);
 const VALID_PLUGIN_SUBTABS = new Set(["pages", "processes", "tasks", "config", "slash"]);
+const VALID_FOCUS_BUCKETS = new Set(["now", "inbox", "done"]);
 
 function safeDecode(segment) {
   try {
@@ -56,11 +57,18 @@ export function parseWorkbenchRoute(pathname = "/", search = "") {
   if (segments.length > 0) {
     const head = segments[0].toLowerCase();
 
-    if (head === "focus" || head === "dashboard") {
+    if (head === "focus" || head === "dashboard" || head === "now" || head === "inbox" || head === "done") {
       const itemId = segments[1] || null;
+      const queryBucket = (params.get("bucket") || "").toLowerCase();
+      const focusBucket = head === "inbox" || head === "done"
+        ? head
+        : VALID_FOCUS_BUCKETS.has(queryBucket)
+          ? queryBucket
+          : "now";
       return Object.freeze({
         tab: "focus",
         targetId: itemId,
+        focusBucket,
         workSubView: "timeline",
         workFilter: "all",
         governanceFilter: "all",
@@ -142,9 +150,12 @@ export function parseWorkbenchRoute(pathname = "/", search = "") {
 
   // 2. Fallback: legacy `/?focus=...` deep link (e.g. from `/auth/exchange` or Feishu cards).
   const deepLink = resolveDeepLinkFocus(search);
+  const rawHead = String(deepLink.rawFocus || "").split(/[:/]/)[0].trim().toLowerCase();
+  const focusBucket = rawHead === "inbox" || rawHead === "done" ? rawHead : "now";
   return Object.freeze({
     tab: deepLink.tab,
     targetId: deepLink.targetId,
+    focusBucket,
     workSubView: "timeline",
     workFilter: "all",
     governanceFilter: "all",
@@ -175,7 +186,11 @@ export function buildWorkbenchPath(state = {}) {
 
   if (tab === "focus") {
     const itemId = state.openedFocusId || state.activeTargetId || null;
-    return itemId ? `/focus/${encodeSeg(itemId)}` : "/focus";
+    const bucket = VALID_FOCUS_BUCKETS.has(String(state.focusBucket || "").toLowerCase())
+      ? String(state.focusBucket).toLowerCase()
+      : "now";
+    const base = bucket === "inbox" ? "/inbox" : bucket === "done" ? "/done" : "/focus";
+    return itemId ? `${base}/${encodeSeg(itemId)}` : base;
   }
 
   if (tab === "topics") {

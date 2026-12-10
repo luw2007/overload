@@ -14,11 +14,11 @@ export const MAX_SELECTION_CHIPS = 8;
 export const CHIP_LABEL_MAX_CHARS = 16;
 
 export const WORKBENCH_TAB_META = Object.freeze({
-  focus: Object.freeze({ id: "focus", label: "Focus", subtitle: "键盘批处理" }),
-  topics: Object.freeze({ id: "topics", label: "Topics", subtitle: "工作现场 · 专题·任务·会话" }),
-  memory: Object.freeze({ id: "memory", label: "Memory", subtitle: "版本对比与回滚" }),
-  governance: Object.freeze({ id: "governance", label: "Governance", subtitle: "撤回·熔断·接管" }),
-  plugins: Object.freeze({ id: "plugins", label: "Plugins", subtitle: "页面·进程·任务·配置" }),
+  focus: Object.freeze({ id: "focus", label: "Focus", subtitle: "Now · Inbox · Done 注意力队列", tier: "primary" }),
+  topics: Object.freeze({ id: "topics", label: "Topics", subtitle: "工作现场 · 专题·任务·会话", tier: "secondary" }),
+  memory: Object.freeze({ id: "memory", label: "Memory", subtitle: "版本对比与回滚", tier: "secondary" }),
+  governance: Object.freeze({ id: "governance", label: "Governance", subtitle: "撤回·熔断·接管", tier: "secondary" }),
+  plugins: Object.freeze({ id: "plugins", label: "Plugins", subtitle: "页面·进程·任务·配置", tier: "secondary" }),
 });
 
 const SSE_STATUS_SYMBOLS = Object.freeze({
@@ -34,6 +34,8 @@ const FOCUS_ALIASES = Object.freeze({
   gates: "focus",
   approval: "focus",
   now: "focus",
+  inbox: "focus",
+  done: "focus",
   upcoming: "focus",
   topics: "topics",
   topic: "topics",
@@ -262,6 +264,7 @@ export function createWorkbenchShellState(initialTabOrLink = "focus", options = 
     paletteSelectedIndex: Number.isInteger(options.paletteSelectedIndex) ? Math.max(0, options.paletteSelectedIndex) : 0,
     paletteSources: options.paletteSources ? Object.freeze({ ...options.paletteSources }) : Object.freeze({}),
     toast: options.toast ? Object.freeze({ ...options.toast }) : null,
+    returnOrigin: options.returnOrigin ? Object.freeze({ ...options.returnOrigin }) : null,
   });
 }
 
@@ -435,22 +438,54 @@ export function AuthGateVNode(state) {
     state?.authError && h("p", { role: "alert", class: "v2-auth-gate__error", "data-auth-error": "true" }, state.authError));
 }
 
-/** VNode for the 4-tab Workbench Shell wrapping the active pane VNode or HTML string. */
+/** VNode for Persona-style drill-down return bar so jumping from Focus to Topics/Governance preserves context. */
+export function DrilldownReturnBarVNode(returnOrigin, activeTab) {
+  if (!returnOrigin || !returnOrigin.tab || returnOrigin.tab === activeTab) return null;
+  const label = String(returnOrigin.label || "返回来源视图");
+  const hint = returnOrigin.title ? `：${truncateLabel(returnOrigin.title, 28)}` : "";
+  return h(
+    "div",
+    { class: "v2-drilldown-bar", "data-component": "drilldown-return" },
+    h(
+      "button",
+      {
+        type: "button",
+        class: "v2-btn--subtle v2-drilldown-bar__btn",
+        "data-action": "return-origin",
+      },
+      `← ${label}${hint}`,
+    ),
+    h(
+      "button",
+      {
+        type: "button",
+        class: "v2-btn--ghost v2-drilldown-bar__dismiss",
+        "data-action": "dismiss-return-origin",
+        "aria-label": "关闭返回条",
+      },
+      "×",
+    ),
+  );
+}
+
+/** VNode for the Workbench Shell wrapping the active pane VNode or HTML string. */
 export function WorkbenchShellVNode(state, activeContent = "") {
   const safeState =
     state && WORKBENCH_TABS.includes(state.activeTab) ? state : createWorkbenchShellState("focus");
 
-  const navButtons = WORKBENCH_TABS.map((tabId) => {
+  const renderTabButton = (tabId) => {
     const meta = WORKBENCH_TAB_META[tabId];
     const isActive = safeState.activeTab === tabId;
     const badgeCount = safeState.badges?.[tabId];
+    const tierClass = meta.tier === "primary" ? " v2-shell-tab--primary" : " v2-shell-tab--secondary";
     return h(
       "button",
       {
         key: tabId,
         type: "button",
         role: "tab",
-        class: `v2-shell-tab${isActive ? " is-active" : ""}`,
+        class: `v2-shell-tab${tierClass}${isActive ? " is-active" : ""}`,
+        "data-nav-tier": meta.tier || "secondary",
         "data-tab": tabId,
         "aria-selected": isActive ? "true" : "false",
       },
@@ -459,7 +494,10 @@ export function WorkbenchShellVNode(state, activeContent = "") {
         ? h("span", { class: "v2-tab-badge", "data-tab-badge": tabId }, String(badgeCount))
         : null,
     );
-  });
+  };
+
+  const primaryTabs = WORKBENCH_TABS.filter((id) => WORKBENCH_TAB_META[id]?.tier === "primary").map(renderTabButton);
+  const secondaryTabs = WORKBENCH_TABS.filter((id) => WORKBENCH_TAB_META[id]?.tier !== "primary").map(renderTabButton);
 
   const sseSymbol = SSE_STATUS_SYMBOLS[safeState.sseStatus] || "●";
   const mainChild =
@@ -480,7 +518,13 @@ export function WorkbenchShellVNode(state, activeContent = "") {
       "header",
       { class: "v2-shell-header" },
       h("div", { class: "v2-shell-brand" }, "Overload"),
-      h("nav", { class: "v2-shell-nav", role: "tablist", "aria-label": "Workbench Views" }, navButtons),
+      h(
+        "nav",
+        { class: "v2-shell-nav", role: "tablist", "aria-label": "Workbench Views" },
+        h("div", { class: "v2-shell-nav__primary", "data-nav-group": "attention" }, primaryTabs),
+        h("span", { class: "v2-shell-nav__divider", "aria-hidden": "true" }),
+        h("div", { class: "v2-shell-nav__secondary", "data-nav-group": "tools" }, secondaryTabs),
+      ),
       h("button", { type: "button", class: "v2-btn--ghost v2-theme-toggle", "data-action": "toggle-theme", title: "切换明暗主题", "aria-label": "切换明暗主题" }, "◐"),
       h(
         "button",
@@ -500,6 +544,7 @@ export function WorkbenchShellVNode(state, activeContent = "") {
       ),
     ),
     ToastBarVNode(safeState.toast),
+    !safeState.authRequired && DrilldownReturnBarVNode(safeState.returnOrigin, safeState.activeTab),
     !safeState.authRequired && SelectionChipTrayVNode(safeState.chips),
     h(
       "main",

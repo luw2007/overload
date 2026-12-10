@@ -337,10 +337,15 @@ describe("P1-2 & P1-4: Real SQLite POST /api/v2/focus/decide + Feishu reverse PA
         ctx,
       );
       expect(focusListRes?.status).toBe(200);
-      const focusList = (await focusListRes!.json()) as { items: Array<{ id: string; status: string }> };
+      const focusList = (await focusListRes!.json()) as {
+        items: Array<{ id: string; status: string; bucket?: string }>;
+        doneItems?: Array<{ id: string; status: string; bucket?: string; followUpStage?: string }>;
+      };
       expect(focusList.items.some((i) => i.id === "att-gate-1")).toBe(false);
+      expect(focusList.doneItems?.some((i) => i.id === "att-gate-1" && i.bucket === "done" && i.followUpStage === "archived")).toBe(true);
       const deferredItem = focusList.items.find((i) => i.id === "att-defer-1");
       expect(deferredItem?.status).toBe("deferred");
+      expect(deferredItem?.bucket).toBe("inbox");
 
       // 3) task:<id> branch updates proactive_tasks (not 404!)
       const taskRes = await handleV2ApiRoute(
@@ -542,8 +547,10 @@ describe("P1-3 & P2: Topics SQL fix, Memory 6-resource UI + form payload, Focus 
       expect(decideCalls.length).toBe(0);
 
       // P2-2: Concurrent optimistic rollback must NOT clobber item-B's newer state when item-A fails
+      // High-risk item-A uses two-step arm (1st click arms, 2nd click submits)
       const clickFns = listeners.click ?? [];
       for (const fn of clickFns) {
+        fn({ target: { closest: () => ({ dataset: { action: "approve", itemId: "item-A" } }) } });
         fn({ target: { closest: () => ({ dataset: { action: "approve", itemId: "item-A" } }) } });
         fn({ target: { closest: () => ({ dataset: { action: "deny", itemId: "item-B" } }) } });
       }
@@ -556,8 +563,14 @@ describe("P1-3 & P2: Topics SQL fix, Memory 6-resource UI + form payload, Focus 
       await new Promise((r) => setTimeout(r, 10));
       rejectFirst(new Error("boom"));
       await new Promise((r) => setTimeout(r, 10));
-      // Item A was rolled back to pending, while Item B must STILL be denied (not clobbered!)
+      // Item A was rolled back to pending in Now, while Item B stayed denied and cleared to Done (not clobbered!)
       expect(root.innerHTML).toContain("Item A");
+      expect(root.innerHTML).toContain('data-bucket-count="now">1</span>');
+      expect(root.innerHTML).toContain('data-bucket-count="done">1</span>');
+      for (const fn of clickFns) {
+        fn({ target: { closest: () => ({ dataset: { action: "switch-focus-bucket", bucket: "done" } }) } });
+      }
+      expect(root.innerHTML).toContain('data-item-id="item-B"');
       expect(root.innerHTML).toContain('data-status="denied"');
 
       // P1-3: Memory form submission sends { op: "append_bullet", heading, bullet } and succeeds against real SQLite!

@@ -18,8 +18,18 @@ describe("v2/router: canonical path parsing & serialization", () => {
       },
       {
         path: "/focus/task%3Aabc-1",
-        expectRoute: { tab: "focus", targetId: "task:abc-1" },
+        expectRoute: { tab: "focus", targetId: "task:abc-1", focusBucket: "now" },
         rebuilt: "/focus/task%3Aabc-1",
+      },
+      {
+        path: "/inbox",
+        expectRoute: { tab: "focus", targetId: null, focusBucket: "inbox" },
+        rebuilt: "/inbox",
+      },
+      {
+        path: "/done/att-9",
+        expectRoute: { tab: "focus", targetId: "att-9", focusBucket: "done" },
+        rebuilt: "/done/att-9",
       },
       {
         path: "/topics/work-42/tasks",
@@ -61,6 +71,7 @@ describe("v2/router: canonical path parsing & serialization", () => {
         activeTab: parsed.tab,
         activeTargetId: parsed.targetId,
         openedFocusId: parsed.tab === "focus" ? parsed.targetId : null,
+        focusBucket: parsed.focusBucket,
         workSubView: parsed.workSubView,
         workFilter: parsed.workFilter,
         memoryDocKey: parsed.tab === "memory" ? parsed.targetId : null,
@@ -115,6 +126,9 @@ describe("v2/server: SPA path fallback and plugin sidecar isolation", () => {
       const handler = createOverloadV2WebHandler({ db, operatorToken: "test-token" });
       for (const path of [
         "/focus/att-1",
+        "/now",
+        "/inbox",
+        "/done",
         "/topics/w-1/tasks",
         "/works/w-1",
         "/memory/profile/owner",

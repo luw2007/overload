@@ -7,9 +7,12 @@ import {
   V2ApiError,
 } from "../src/web/static/v2/api-client.js";
 import {
+  armOrConfirmFocusAction,
   createFocusState,
   FOCUS_CATEGORIES,
   handleFocusKey,
+  needsTwoStepArm,
+  reconcileArmedState,
   renderFocusView,
 } from "../src/web/static/v2/views/focus.js";
 import {
@@ -510,7 +513,7 @@ describe("P0-1: Focus real submission via POST /api/v2/focus/decide + failure ro
       await wb.refreshPane("focus");
       expect(fakeRoot.innerHTML).toContain("gate-101");
 
-      // 1) Click approve button -> real POST /api/v2/focus/decide + refresh
+      // 1) Click approve on high-risk gate-101 -> 1st click arms (0 POSTs), 2nd click submits POST /api/v2/focus/decide + refresh
       const fakeTarget = {
         dataset: { action: "approve", itemId: "gate-101" },
         closest(sel: string) {
@@ -518,13 +521,33 @@ describe("P0-1: Focus real submission via POST /api/v2/focus/decide + failure ro
         },
       };
       clickListeners[0]!({ target: fakeTarget });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(decideCalls).toEqual([]);
+      expect(fakeRoot.innerHTML).toContain('data-armed="true"');
+
+      clickListeners[0]!({ target: fakeTarget });
       await new Promise((r) => setTimeout(r, 20));
       expect(decideCalls).toEqual([{ itemId: "gate-101", decision: "approve" }]);
+      // Approved item automatically clears from Now into Done bucket (AGENTS.md Principle 8)
+      expect(fakeRoot.innerHTML).toContain('data-bucket-count="done">1</span>');
+      const doneBtn = {
+        dataset: { action: "switch-focus-bucket", bucket: "done" },
+        closest(sel: string) {
+          return sel.includes("[data-action]") ? doneBtn : null;
+        },
+      };
+      clickListeners[0]!({ target: doneBtn });
       expect(fakeRoot.innerHTML).toContain('data-item-id="gate-101" data-category="gate" data-status="approved"');
+      const nowBtn = {
+        dataset: { action: "switch-focus-bucket", bucket: "now" },
+        closest(sel: string) {
+          return sel.includes("[data-action]") ? nowBtn : null;
+        },
+      };
+      clickListeners[0]!({ target: nowBtn });
 
-      // 2) Keyboard 'd' on gate-102 fails -> rollback status to pending & display error alert
+      // 2) Keyboard 'd' on gate-102 (now focused at top of Now) fails -> rollback status to pending & display error alert
       failNextDecide = true;
-      keyListeners[0]!({ key: "j", target: {} });
       keyListeners[0]!({ key: "d", target: {} });
       await new Promise((r) => setTimeout(r, 20));
       expect(decideCalls).toEqual([
@@ -538,5 +561,86 @@ describe("P0-1: Focus real submission via POST /api/v2/focus/decide + failure ro
     } finally {
       (globalThis as any).window = prevWindow;
     }
+  });
+
+  test("P0 guardrails: two-step arm, digest-refresh invalidation, unknown block, and Now/Inbox/Done buckets", () => {
+    const state = createFocusState([
+      {
+        id: "g-high",
+        kind: "gate",
+        title: "外发群公告",
+        whyOwner: "outward",
+        riskLevel: "high",
+        owner: "master",
+        impact: "对全员可见且不可撤回",
+        recommendation: "approve",
+        targetDigest: "sha256:aaa",
+      },
+      {
+        id: "g-unk",
+        kind: "gate",
+        title: "存疑外发",
+        effectState: "unknown",
+        targetDigest: "sha256:unk",
+      },
+      {
+        id: "now-live",
+        kind: "now",
+        title: "auth-401 活阻塞",
+        sessionId: "sess-live-1",
+        overlapWarning: { workId: "work-9", title: "auth-401 修复" },
+      },
+      {
+        id: "inb-1",
+        kind: "gate",
+        title: "延后审批",
+        status: "deferred",
+      },
+      {
+        id: "done-1",
+        kind: "gate",
+        title: "已归档外发",
+        status: "approved",
+        externalMessageId: "om_999",
+      },
+    ]);
+
+    expect(needsTwoStepArm(state.items.find((i) => i.id === "g-high"))).toBe(true);
+    expect(needsTwoStepArm(state.items.find((i) => i.id === "g-unk"))).toBe(false);
+
+    // Unknown blocks approve
+    const unkRes = armOrConfirmFocusAction(state, "g-unk", "approve");
+    expect(unkRes.status).toBe("blocked_unknown");
+
+    // 1st approve arms, digest change invalidates arm, matching 2nd approve confirms
+    const armed = armOrConfirmFocusAction(state, "g-high", "approve");
+    expect(armed.status).toBe("armed");
+    const staleCheck = reconcileArmedState(armed.state.armedAction, [
+      { ...state.items.find((i) => i.id === "g-high")!, targetDigest: "sha256:bbb" },
+    ]);
+    expect(staleCheck.invalidated).toBe(true);
+    expect(staleCheck.armedAction).toBeNull();
+    const confirmed = armOrConfirmFocusAction(armed.state, "g-high", "approve");
+    expect(confirmed.status).toBe("confirmed");
+
+    // Render Now (has direct terminal jump, unknown warning, overlap warning, 4-stage ladder)
+    const nowHtml = renderFocusView(armed.state);
+    expect(nowHtml).toContain('data-bucket="now"');
+    expect(nowHtml).toContain('data-bucket="inbox"');
+    expect(nowHtml).toContain('data-bucket="done"');
+    expect(nowHtml).toContain('data-action="jump-session"');
+    expect(nowHtml).toContain('data-effect-unknown="true"');
+    expect(nowHtml).toContain('data-plan-overlap="work-9"');
+    expect(nowHtml).toContain("v2-focus-ladder");
+    expect(nowHtml).toContain("v2-btn--danger-arm");
+
+    // Render Inbox & Done buckets
+    const inboxHtml = renderFocusView(createFocusState(state.items, { activeBucket: "inbox" }));
+    expect(inboxHtml).toContain('data-active-bucket="inbox"');
+    expect(inboxHtml).toContain("延后审批");
+    const doneHtml = renderFocusView(createFocusState(state.items, { activeBucket: "done" }));
+    expect(doneHtml).toContain('data-active-bucket="done"');
+    expect(doneHtml).toContain("已归档外发");
+    expect(doneHtml).toContain("撤回外发");
   });
 });

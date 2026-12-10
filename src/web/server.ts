@@ -56,7 +56,7 @@ export const DEFAULT_WEB_PORT = 4173;
 export { WEB_OPERATOR_COOKIE, type WebConfig };
 
 const DEFAULT_STATIC_ROOT = fileURLToPath(new URL("./static/", import.meta.url));
-const WORKBENCH_PAGE_ROUTE_RE = /^\/(?:focus|topics|works|memory|governance|dashboard|plugins)(?:\/.*)?$/;
+const WORKBENCH_PAGE_ROUTE_RE = /^\/(?:focus|now|inbox|done|topics|works|memory|governance|dashboard|plugins)(?:\/.*)?$/;
 const PLUGIN_SIDECAR_PATH_RE = /^\/plugins\/[^/]+\/sidecar(?:\/|$)/;
 const TAKEOVER_PATH_RE = /^\/takeover\/([^/]+)(\/.*)?$/;
 

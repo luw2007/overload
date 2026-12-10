@@ -30,7 +30,7 @@ describe("Wave 3B Thin Wiring: createOverloadV2WebHandler E2E Pipeline", () => {
 
     const html = await res.text();
     expect(html).toContain('/v2/boot.js');
-    expect(html).toContain('data-tabs="focus,topics,memory,governance"');
+    expect(html).toContain('data-tabs="focus,topics,memory,governance,plugins"');
   });
 
   test("2. INV-08: GET /auth/exchange redeems single-use ticket -> 302 + HttpOnly cookie, replay -> 401 without Set-Cookie", async () => {

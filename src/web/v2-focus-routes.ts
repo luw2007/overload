@@ -1,0 +1,573 @@
+import type { Database } from "bun:sqlite";
+import { actOnAttention, getAttention } from "../control/store";
+import { writeHumanAnswer } from "../decision-bot/mailbox";
+import { tableExists } from "../shared/sqlite-helpers";
+import {
+  requireOperatorMutationAuth,
+  verifyOperatorSession,
+  type OperatorAuthOptions,
+} from "./auth-middleware";
+
+export interface FocusCardPatchEvent {
+  readonly itemId: string;
+  readonly revision: number;
+  readonly decision: "approve" | "deny" | "defer";
+  readonly state: "resolved" | "deferred";
+  readonly actor: string;
+  readonly conversationId?: string;
+  readonly messageId?: string | null;
+  readonly cardId?: string | null;
+  readonly cardSequence?: number;
+}
+
+export type OnFocusCardPatch = (event: FocusCardPatchEvent) => void | Promise<void>;
+
+export interface FocusRouteDeps {
+  readonly db: Database;
+  readonly auth: OperatorAuthOptions;
+  readonly onFocusCardPatch?: OnFocusCardPatch;
+  readonly nowIso?: () => string;
+  readonly publishFocusEvent: (payload: Record<string, unknown>) => void;
+}
+
+function jsonRes(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+  });
+}
+
+async function readJsonObject(req: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed = await req.json();
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeJsonParse(raw: unknown): unknown {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function normalizeOverlapKey(text: string): string {
+  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().slice(0, 48);
+}
+
+function deriveWhyOwner(row: Record<string, unknown>, evidence: Record<string, unknown> | null): string {
+  const explicit = typeof evidence?.why_owner === "string" ? evidence.why_owner.trim() : "";
+  if (explicit) return explicit;
+  const text = `${String(row.trigger || "")} ${String(row.impact || "")} ${String(row.conclusion || "")}`.toLowerCase();
+  if (/外发|send|publish|deploy|drop|delete|rm |不可逆|irreversible|资金|payment/.test(text)) {
+    return /外发|send|publish|群|feishu|lark|github/.test(text) ? "outward" : "irreversible";
+  }
+  return String(row.decision_mode || "") === "human_only" ? "human_only" : "direction";
+}
+
+function deriveFollowUpStage(state: string, effectState: string): string {
+  if (effectState === "unknown") return "unknown";
+  if (effectState === "failed") return "failed";
+  if (state === "resolved" || state === "superseded") {
+    return effectState === "succeeded" ? "archived" : "recorded";
+  }
+  if (state === "applying" || effectState === "applying") return "applying";
+  return "open";
+}
+
+function ensureFocusUpcomingDecisionsTable(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS focus_upcoming_decisions(
+      item_id TEXT PRIMARY KEY,
+      upcoming_key TEXT NOT NULL,
+      decision TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      decision_source TEXT NOT NULL DEFAULT 'web',
+      defer_until INTEGER,
+      decided_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+}
+
+async function patchFeishuCardBinding(
+  deps: FocusRouteDeps,
+  event: {
+    readonly itemId: string;
+    readonly revision: number;
+    readonly decision: "approve" | "deny" | "defer";
+    readonly state: "resolved" | "deferred";
+    readonly actor: string;
+  },
+): Promise<{ bindingUpdated: boolean; cardPatched: boolean }> {
+  let binding: {
+    conversation_id: string;
+    message_id: string | null;
+    card_id: string | null;
+    card_sequence: number;
+  } | null = null;
+  let bindingUpdated = false;
+
+  if (tableExists(deps.db, "channel_card_bindings")) {
+    try {
+      binding = deps.db.query<
+        { conversation_id: string; message_id: string | null; card_id: string | null; card_sequence: number },
+        [string]
+      >(
+        "SELECT conversation_id, message_id, card_id, card_sequence FROM channel_card_bindings WHERE item_id=?",
+      ).get(event.itemId);
+      if (binding) {
+        const lastState =
+          event.decision === "defer" ? "Deferred" : event.decision === "approve" ? "Approved" : "Denied";
+        const nextSeq = Number(binding.card_sequence ?? 0) + 1;
+        deps.db.query(
+          "UPDATE channel_card_bindings SET last_revision=?, last_state=?, card_sequence=? WHERE item_id=?",
+        ).run(event.revision, lastState, nextSeq, event.itemId);
+        binding = { ...binding, card_sequence: nextSeq };
+        bindingUpdated = true;
+      }
+    } catch {}
+  }
+
+  let cardPatched = false;
+  if (deps.onFocusCardPatch) {
+    try {
+      await deps.onFocusCardPatch({
+        itemId: event.itemId,
+        revision: event.revision,
+        decision: event.decision,
+        state: event.state,
+        actor: event.actor,
+        ...(binding
+          ? {
+              conversationId: binding.conversation_id,
+              messageId: binding.message_id,
+              cardId: binding.card_id,
+              cardSequence: binding.card_sequence,
+            }
+          : {}),
+      });
+      cardPatched = true;
+    } catch {}
+  }
+  return { bindingUpdated, cardPatched };
+}
+
+export async function handleFocusDecision(req: Request, deps: FocusRouteDeps): Promise<Response> {
+  const auth = requireOperatorMutationAuth(req, deps.auth);
+  if (!auth.ok) return auth.response;
+  const body = await readJsonObject(req);
+  if (!body) return jsonRes({ ok: false, error: "invalid_json_body" }, 400);
+
+  const itemId = typeof body.itemId === "string" ? body.itemId.trim() : "";
+  const decision = typeof body.decision === "string" ? body.decision.trim() : "";
+  if (!itemId || !["approved", "denied", "deferred", "approve", "deny", "defer"].includes(decision)) {
+    return jsonRes({ ok: false, error: "invalid_focus_decision" }, 400);
+  }
+
+  const normalized: "approve" | "deny" | "defer" =
+    decision === "approved" || decision === "approve"
+      ? "approve"
+      : decision === "denied" || decision === "deny"
+        ? "deny"
+        : "defer";
+  const now = Date.now();
+  const deferUntil =
+    typeof body.deferUntil === "number" && Number.isSafeInteger(body.deferUntil) && body.deferUntil > now
+      ? body.deferUntil
+      : now + 3_600_000;
+
+  // Branch 1: upcoming:* — persist decision durably in SQLite
+  if (itemId.startsWith("upcoming:")) {
+    const upcomingKey = itemId.slice("upcoming:".length).trim();
+    if (!upcomingKey) return jsonRes({ ok: false, error: "invalid_focus_decision" }, 400);
+    ensureFocusUpcomingDecisionsTable(deps.db);
+    const persistedDecision = normalized === "defer" ? "deferred" : normalized;
+    deps.db.query(
+      `INSERT INTO focus_upcoming_decisions(item_id, upcoming_key, decision, actor, decision_source, defer_until, decided_at, updated_at)
+       VALUES (?, ?, ?, ?, 'web', ?, ?, ?)
+       ON CONFLICT(item_id) DO UPDATE SET
+         decision = excluded.decision,
+         actor = excluded.actor,
+         decision_source = 'web',
+         defer_until = excluded.defer_until,
+         updated_at = excluded.updated_at`,
+    ).run(itemId, upcomingKey, persistedDecision, auth.session.actor, normalized === "defer" ? deferUntil : null, now, now);
+
+    if (tableExists(deps.db, "proactive_events")) {
+      try {
+        deps.db.query(
+          "INSERT INTO proactive_events(id, kind, message, entity_id, data, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ).run(
+          `evt-focus-${now}-${Math.random().toString(36).slice(2, 8)}`,
+          "focus.upcoming_decision",
+          `Upcoming item ${upcomingKey} marked ${persistedDecision} via web`,
+          itemId,
+          JSON.stringify({ itemId, upcomingKey, decision: persistedDecision, actor: auth.session.actor, decision_source: "web" }),
+          deps.nowIso?.() ?? new Date(now).toISOString(),
+        );
+      } catch {}
+    }
+    deps.publishFocusEvent({ itemId, decision: persistedDecision, decisionSource: "web" });
+    return jsonRes({
+      ok: true,
+      itemId,
+      decision: persistedDecision,
+      persisted: true,
+      decidedAt: now,
+      decisionSource: "web",
+    });
+  }
+
+  // Branch 2: task:<id> — update proactive_tasks directly instead of 404 on control_attention
+  if (itemId.startsWith("task:")) {
+    const taskId = itemId.slice("task:".length).trim();
+    if (!taskId || !tableExists(deps.db, "proactive_tasks")) {
+      return jsonRes({ ok: false, error: "not_found" }, 404);
+    }
+    const taskRow = deps.db.query<{ id: string; status: string }, [string]>(
+      "SELECT id, status FROM proactive_tasks WHERE id=?",
+    ).get(taskId);
+    if (!taskRow) return jsonRes({ ok: false, error: "not_found" }, 404);
+
+    const nextStatus = normalized === "approve" ? "ready" : normalized === "deny" ? "cancelled" : "retry_wait";
+    const nextRunAt = normalized === "defer" ? new Date(deferUntil).toISOString() : null;
+    const nextError = normalized === "deny" ? "denied via web focus" : null;
+    const updatedAtIso = deps.nowIso?.() ?? new Date(now).toISOString();
+
+    deps.db.query(
+      "UPDATE proactive_tasks SET status=?, next_run_at=?, error=?, updated_at=? WHERE id=?",
+    ).run(nextStatus, nextRunAt, nextError, updatedAtIso, taskId);
+
+    if (tableExists(deps.db, "proactive_events")) {
+      try {
+        deps.db.query(
+          "INSERT INTO proactive_events(id, kind, message, entity_id, data, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ).run(
+          `evt-task-${now}-${Math.random().toString(36).slice(2, 8)}`,
+          "focus.task_decision",
+          `Task ${taskId} ${normalized} via web focus`,
+          taskId,
+          JSON.stringify({ taskId, decision: normalized, status: nextStatus, actor: auth.session.actor, decision_source: "web" }),
+          updatedAtIso,
+        );
+      } catch {}
+    }
+    deps.publishFocusEvent({ itemId, taskId, decision: normalized === "defer" ? "deferred" : normalized, status: nextStatus, decisionSource: "web" });
+    return jsonRes({
+      ok: true,
+      itemId,
+      taskId,
+      decision: normalized === "defer" ? "deferred" : normalized,
+      status: nextStatus,
+      decisionSource: "web",
+    });
+  }
+
+  // Branch 3: control_attention item (approval gate or generic attention)
+  try {
+    const item = getAttention(deps.db, itemId);
+    if (!item) return jsonRes({ ok: false, error: "not_found" }, 404);
+    if (item.state !== "open") {
+      return jsonRes(
+        { ok: false, error: "already_resolved", state: item.state, currentRevision: item.revision },
+        409,
+      );
+    }
+    if (
+      typeof body.expectedRevision === "number"
+      && Number.isSafeInteger(body.expectedRevision)
+      && body.expectedRevision !== item.revision
+    ) {
+      return jsonRes({ ok: false, error: "stale_attention", currentRevision: item.revision }, 409);
+    }
+
+    if (normalized === "defer") {
+      const deferred = actOnAttention(deps.db, itemId, item.revision, "defer", { defer_until: deferUntil }, auth.session.actor, now);
+      const nextEvidence = {
+        ...(deferred.evidence ?? {}),
+        decision_source: "web",
+        decision_channel: "web",
+        deferred_at: now,
+        defer_until: deferUntil,
+        decision_actor: auth.session.actor,
+      };
+      deps.db.query("UPDATE control_attention SET evidence=? WHERE item_id=? AND revision=?").run(
+        JSON.stringify(nextEvidence),
+        itemId,
+        deferred.revision,
+      );
+      const { cardPatched } = await patchFeishuCardBinding(deps, {
+        itemId,
+        revision: deferred.revision,
+        decision: "defer",
+        state: "deferred",
+        actor: auth.session.actor,
+      });
+      deps.publishFocusEvent({ itemId, decision: "deferred", revision: deferred.revision, decisionSource: "web" });
+      return jsonRes({
+        ok: true,
+        itemId,
+        decision: "deferred",
+        state: "deferred",
+        revision: deferred.revision,
+        deferUntil,
+        decisionSource: "web",
+        cardPatched,
+      });
+    }
+
+    const nextRevision = item.revision + 1;
+    const nextEvidence = {
+      ...(item.evidence ?? {}),
+      selected_option: normalized,
+      decision_source: "web",
+      decision_channel: "web",
+      decision_actor: auth.session.actor,
+      decided_at: now,
+      decision_reason: typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "workbench focus triage",
+    };
+
+    const txResult = deps.db.transaction((): { ok: true } | { ok: false; error: string } => {
+      if (item.approval_id && item.consumer_owner) {
+        const targetVersion = typeof item.evidence?.target_version === "string" ? item.evidence.target_version : undefined;
+        const webActor = auth.session.actor.startsWith("web:") ? auth.session.actor : `web:${auth.session.actor}`;
+        const ans = writeHumanAnswer(
+          deps.db,
+          item.consumer_owner,
+          item.approval_id,
+          normalized,
+          webActor,
+          now,
+          targetVersion,
+        );
+        if (!ans.ok) return { ok: false, error: ans.reason };
+      }
+
+      const upd = deps.db.query(
+        "UPDATE control_attention SET state='resolved', effect_state='succeeded', revision=?, defer_until=NULL, evidence=?, updated_at=? WHERE item_id=? AND revision=? AND state='open'",
+      ).run(nextRevision, JSON.stringify(nextEvidence), now, itemId, item.revision);
+      if (upd.changes !== 1) {
+        throw new Error("stale_attention_cas_conflict");
+      }
+      if (tableExists(deps.db, "control_attention_events")) {
+        try {
+          deps.db.query(
+            "INSERT INTO control_attention_events(item_id, revision, kind, detail, created_at) VALUES (?, ?, 'resolved', ?, ?)",
+          ).run(
+            itemId,
+            nextRevision,
+            JSON.stringify({ selected_option: normalized, actor: auth.session.actor, decision_source: "web" }),
+            now,
+          );
+        } catch {}
+      }
+      return { ok: true };
+    });
+
+    let committed: { ok: true } | { ok: false; error: string };
+    try {
+      committed = txResult();
+    } catch (txErr) {
+      if (txErr instanceof Error && txErr.message === "stale_attention_cas_conflict") {
+        return jsonRes({ ok: false, error: "stale_attention" }, 409);
+      }
+      throw txErr;
+    }
+    if (!committed.ok) {
+      return jsonRes({ ok: false, error: committed.error }, 409);
+    }
+
+    const { cardPatched } = await patchFeishuCardBinding(deps, {
+      itemId,
+      revision: nextRevision,
+      decision: normalized,
+      state: "resolved",
+      actor: auth.session.actor,
+    });
+    deps.publishFocusEvent({ itemId, decision: normalized, state: "resolved", revision: nextRevision, decisionSource: "web" });
+    return jsonRes({
+      ok: true,
+      itemId,
+      decision: normalized,
+      state: "resolved",
+      revision: nextRevision,
+      decisionSource: "web",
+      cardPatched,
+    });
+  } catch (err) {
+    return jsonRes({ ok: false, error: err instanceof Error ? err.message : "focus_decision_failed" }, 409);
+  }
+}
+
+export function handleFocusList(req: Request, deps: FocusRouteDeps): Response {
+  const session = verifyOperatorSession(req, deps.auth);
+  if (!session.ok) return jsonRes({ ok: false, error: "unauthorized", reason: session.reason }, 401);
+
+  const now = Date.now();
+  const items: Array<Record<string, unknown>> = [];
+  const doneItems: Array<Record<string, unknown>> = [];
+  const activeTitles = new Map<string, { id: string; title: string }>();
+
+  if (tableExists(deps.db, "control_works")) {
+    try {
+      const workRows = deps.db.query<{ work_id: string; title: string }, []>(
+        "SELECT work_id, title FROM control_works WHERE state IN ('candidate', 'active') ORDER BY updated_at DESC LIMIT 80",
+      ).all();
+      for (const w of workRows) {
+        const key = normalizeOverlapKey(String(w.title || ""));
+        if (key.length >= 6 && !activeTitles.has(key)) {
+          activeTitles.set(key, { id: String(w.work_id), title: String(w.title) });
+        }
+      }
+    } catch {}
+  }
+
+  if (tableExists(deps.db, "control_attention")) {
+    const openRows = deps.db.query<Record<string, unknown>, []>(
+      `SELECT item_id, conclusion, trigger, impact, recommendation, options, owner, expires_at,
+              urgency, state, effect_state, effect_detail, decision_mode, source_link,
+              defer_until, revision, evidence, created_at, updated_at, approval_id, work_id
+       FROM control_attention
+       WHERE state IN ('open', 'applying')
+       ORDER BY created_at DESC LIMIT 50`,
+    ).all();
+    const doneRows = deps.db.query<Record<string, unknown>, []>(
+      `SELECT item_id, conclusion, trigger, impact, recommendation, options, owner, expires_at,
+              urgency, state, effect_state, effect_detail, decision_mode, source_link,
+              defer_until, revision, evidence, created_at, updated_at, approval_id, work_id
+       FROM control_attention
+       WHERE state IN ('resolved', 'superseded')
+       ORDER BY updated_at DESC LIMIT 20`,
+    ).all();
+
+    const materialMap = new Map<string, string>();
+    if (tableExists(deps.db, "control_attention_material")) {
+      try {
+        const matRows = deps.db.query<{ item_id: string; fingerprint: string }, []>(
+          "SELECT item_id, fingerprint FROM control_attention_material",
+        ).all();
+        for (const m of matRows) materialMap.set(String(m.item_id), String(m.fingerprint));
+      } catch {}
+    }
+
+    for (const row of [...openRows, ...doneRows]) {
+      const itemId = String(row.item_id);
+      const rawState = String(row.state || "open");
+      const rawUrgency = String(row.urgency || "").toLowerCase();
+      const effectState = String(row.effect_state || "not_started");
+      const evidenceObj = (safeJsonParse(row.evidence) as Record<string, unknown> | null) ?? null;
+      const optionsParsed = safeJsonParse(row.options);
+      const options = Array.isArray(optionsParsed) ? optionsParsed.map(String) : [];
+
+      const isClosed = rawState === "resolved" || rawState === "superseded";
+      const deferUntil = row.defer_until !== null && row.defer_until !== undefined ? Number(row.defer_until) : null;
+      const isDeferred = !isClosed && deferUntil !== null && Number.isFinite(deferUntil) && deferUntil > now;
+      const selectedOption = typeof evidenceObj?.selected_option === "string" ? evidenceObj.selected_option : "";
+      const status = isClosed
+        ? (selectedOption === "deny" || selectedOption === "denied" ? "denied" : "approved")
+        : isDeferred
+          ? "deferred"
+          : "pending";
+      const bucket = isClosed ? "done" : (isDeferred || rawUrgency === "inbox") ? "inbox" : "now";
+      const createdAtIso = row.created_at ? new Date(Number(row.created_at)).toISOString() : undefined;
+      const updatedAtIso = row.updated_at ? new Date(Number(row.updated_at)).toISOString() : undefined;
+      const expiresAtIso = row.expires_at ? new Date(Number(row.expires_at)).toISOString() : undefined;
+      const targetDigest =
+        materialMap.get(itemId)
+        || (typeof evidenceObj?.material_fingerprint === "string" ? evidenceObj.material_fingerprint : "")
+        || (typeof evidenceObj?.target_version === "string" ? evidenceObj.target_version : "")
+        || `r${Number(row.revision ?? 1)}`;
+      const detailParts = [
+        typeof evidenceObj?.summary === "string" ? evidenceObj.summary : "",
+        typeof evidenceObj?.preview === "string" ? `拟外发预览：${evidenceObj.preview}` : "",
+        row.effect_detail ? String(row.effect_detail) : "",
+      ].filter(Boolean);
+      const whyOwner = deriveWhyOwner(row, evidenceObj);
+      const isHighRiskGate =
+        Boolean(row.approval_id)
+        || whyOwner === "irreversible"
+        || whyOwner === "outward"
+        || whyOwner === "money";
+      const category = isHighRiskGate ? "gate" : rawUrgency === "now" || rawUrgency === "urgent" ? "now" : "gate";
+      const riskLevel =
+        whyOwner === "irreversible" || whyOwner === "outward" || whyOwner === "money"
+          ? "high"
+          : row.approval_id
+            ? "high"
+            : "medium";
+      const externalMessageId =
+        typeof evidenceObj?.external_message_id === "string" ? evidenceObj.external_message_id : undefined;
+
+      const projected = {
+        id: itemId,
+        category,
+        bucket,
+        title: String(row.conclusion || itemId),
+        summary: String(row.trigger || row.impact || ""),
+        detail: detailParts.length > 0 ? detailParts.join(" · ") : undefined,
+        status,
+        riskLevel,
+        owner: row.owner ? String(row.owner) : "owner",
+        impact: row.impact ? String(row.impact) : undefined,
+        recommendation: row.recommendation ? String(row.recommendation) : undefined,
+        options,
+        decisionMode: row.decision_mode ? String(row.decision_mode) : "human_only",
+        whyOwner,
+        effectState,
+        followUpStage: deriveFollowUpStage(rawState, effectState),
+        targetDigest,
+        revision: Number(row.revision ?? 1),
+        ...(expiresAtIso ? { expiresAt: expiresAtIso } : {}),
+        ...(isDeferred ? { deferUntil } : {}),
+        ...(row.work_id ? { topicId: String(row.work_id) } : {}),
+        ...(row.source_link ? { sourceLink: String(row.source_link) } : {}),
+        ...(externalMessageId ? { externalMessageId } : {}),
+        ...(createdAtIso ? { createdAt: createdAtIso, waitingSince: updatedAtIso || createdAtIso } : {}),
+      };
+      if (isClosed) doneItems.push(projected);
+      else items.push(projected);
+    }
+  }
+  if (tableExists(deps.db, "proactive_tasks")) {
+    const rows = deps.db.query<Record<string, unknown>, []>(
+      "SELECT id, title, description, status, next_run_at, created_at, updated_at FROM proactive_tasks WHERE status IN ('waiting_human', 'waiting_approval', 'blocked', 'paused', 'retry_wait') ORDER BY updated_at DESC LIMIT 30",
+    ).all();
+    for (const row of rows) {
+      const taskId = String(row.id);
+      const taskTitle = String(row.title || taskId);
+      const taskStatus = String(row.status || "");
+      const isDeferred = taskStatus === "retry_wait" || taskStatus === "paused";
+      const normTitle = normalizeOverlapKey(taskTitle);
+      const overlapMatch = normTitle.length >= 6 ? activeTitles.get(normTitle) : undefined;
+      const overlapWarning =
+        overlapMatch && overlapMatch.id !== taskId
+          ? { workId: overlapMatch.id, title: overlapMatch.title }
+          : undefined;
+      items.push({
+        id: `task:${taskId}`,
+        category: "now",
+        bucket: isDeferred ? "inbox" : "now",
+        pole: "B",
+        sessionId: taskId,
+        title: taskTitle,
+        summary: String(row.description || ""),
+        status: isDeferred ? "deferred" : "pending",
+        owner: "owner",
+        whyOwner: taskStatus === "waiting_approval" ? "human_only" : "in_person",
+        effectState: "not_started",
+        followUpStage: "open",
+        ...(overlapWarning ? { overlapWarning } : {}),
+        ...(row.created_at ? { createdAt: String(row.created_at) } : {}),
+        ...(row.updated_at ? { waitingSince: String(row.updated_at) } : {}),
+      });
+    }
+  }
+  return jsonRes({ ok: true, items, doneItems }, 200);
+}

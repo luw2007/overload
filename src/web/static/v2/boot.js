@@ -6,7 +6,8 @@ import {
   WorkbenchShellVNode,
 } from "./shell.js";
 import { isRealDomElement, render as vdomRender, renderToString } from "./vendor/preact-lite.js";
-import { createFocusState, FocusViewVNode, handleFocusKey } from "./views/focus.js";
+import { FocusViewVNode } from "./views/focus.js";
+import { createFocusController } from "./focus-controller.js";
 import { GovernanceViewVNode } from "./views/governance.js";
 import { MemoryViewVNode } from "./views/memory.js";
 import { PluginsViewVNode } from "./views/plugins.js";
@@ -39,10 +40,6 @@ export function bootWorkbench({
     chips: chipBus.getChips(),
     sseStatus: "connecting",
   });
-  let focusState = createFocusState([]);
-  let focusMutationSeq = 0;
-  let focusStateVersion = 0;
-  const inFlightFocusIds = new Set();
   let lastRetryFn = null;
   let bootWatchdog = null;
   let sseSub = null;
@@ -93,7 +90,7 @@ export function bootWorkbench({
       ...shellState, ...patch, chips: chipBus.getChips(),
       paletteSources: {
         topics: paneData.works.length > 0 ? paneData.works : paneData.topics,
-        focusItems: focusState.items,
+        focusItems: focusCtrl.getState().items,
         memoryDocs: paneData.memory.documents,
         plugins: paneData.plugins.plugins,
       },
@@ -171,7 +168,7 @@ export function bootWorkbench({
         return PluginsViewVNode(paneData.plugins);
       case "focus":
       default:
-        return FocusViewVNode(focusState);
+        return FocusViewVNode(focusCtrl.getState());
     }
   }
 
@@ -237,7 +234,8 @@ export function bootWorkbench({
       {
         activeTab: shellState.activeTab,
         activeTargetId: shellState.activeTargetId,
-        openedFocusId: focusState.openedItemId,
+        openedFocusId: focusCtrl.getState().openedItemId,
+        focusBucket: focusCtrl.getState().activeBucket,
         workSubView: paneData.activeSubView,
         workFilter: paneData.workFilter,
         memoryDocKey: paneData.memory.docKey,
@@ -250,6 +248,18 @@ export function bootWorkbench({
     );
   }
 
+  const focusCtrl = createFocusController({
+    api,
+    initialBucket: initialRoute.focusBucket || "now",
+    getShellState: () => shellState,
+    updateShell,
+    setTab: (tab, id, opts) => setTab(tab, id, opts),
+    render,
+    syncUrl,
+    showToast,
+    dismissToast,
+    errorText,
+  });
   const pluginsCtrl = createPluginsController({
     api,
     pluginsState: paneData.plugins,
@@ -296,20 +306,7 @@ export function bootWorkbench({
     const stillSelected = () => shellState.activeTab === tab && shellState.activeTargetId === requestedId;
     try {
       if (tab === "focus") {
-        const refreshSeq = ++focusMutationSeq;
-        const res = await api.getFocus();
-        if (refreshSeq === focusMutationSeq && Array.isArray(res?.items)) {
-          const targetId = shellState.activeTab === "focus" ? shellState.activeTargetId : null;
-          const next = createFocusState(res.items, { pendingIds: [...inFlightFocusIds] });
-          const desiredId = targetId || focusState.items[focusState.activeIndex]?.id;
-          const idx = next.items.findIndex((item) => item.id === desiredId);
-          const opened = next.items.find((item) => item.id === focusState.openedItemId)?.id;
-          focusState = Object.freeze({ ...next, activeIndex: idx < 0 ? next.activeIndex : idx,
-            openedItemId: opened || (idx >= 0 ? targetId : null) });
-          focusStateVersion += 1;
-          updateShell({ badges: { ...shellState.badges, focus: next.items.filter((i) => i.status === "pending").length } });
-          render();
-        }
+        await focusCtrl.refresh();
       } else if (tab === "topics") {
         const res = await api.getTopics(requestedId ? { topicId: requestedId } : undefined);
         if (stillSelected() && res && typeof res === "object") {
@@ -362,7 +359,7 @@ export function bootWorkbench({
     }
   }
 
-  function setTab(tab, targetId = null, { push = true } = {}) {
+  function setTab(tab, targetId = null, { push = true, preserveReturnOrigin = false } = {}) {
     const nextBadges = { ...shellState.badges };
     if (tab !== "focus") nextBadges[tab] = 0;
     if (tab === "topics" && (shellState.activeTab !== tab || targetId !== shellState.activeTargetId)) {
@@ -380,66 +377,11 @@ export function bootWorkbench({
       paletteOpen: false,
       paletteQuery: "",
       paletteSelectedIndex: 0,
+      ...(preserveReturnOrigin ? {} : { returnOrigin: null }),
     });
     render();
     syncUrl({ push });
     if (!shellState.authRequired) void refreshPane(tab);
-  }
-
-  async function submitFocusDecision(itemId, action) {
-    const id = String(itemId || "").trim();
-    if (!id || inFlightFocusIds.has(id)) return;
-    const keyMap = { approve: "a", deny: "d", defer: "r" };
-    const key = keyMap[action];
-    if (!key) return;
-
-    const prevFocusState = focusState;
-    const idx = focusState.items.findIndex((i) => i.id === id);
-    if (idx < 0) return;
-    const prevItem = focusState.items[idx];
-
-    const reqSeq = ++focusMutationSeq;
-    inFlightFocusIds.add(id);
-    const positioned = { ...focusState, activeIndex: idx };
-    const optimistic = handleFocusKey(positioned, key);
-    focusStateVersion += 1;
-    const versionAfterOptimistic = focusStateVersion;
-    focusState = Object.freeze({
-      ...optimistic,
-      // Acting on another row should not redirect the operator's next shortcut.
-      activeIndex: idx !== prevFocusState.activeIndex && prevFocusState.items[prevFocusState.activeIndex]?.status === "pending"
-        ? prevFocusState.activeIndex : optimistic.activeIndex,
-      pendingIds: Object.freeze(Array.from(inFlightFocusIds)),
-      errorMessage: null,
-    });
-    render();
-
-    try {
-      await api.decideFocusItem({ itemId: id, decision: action });
-      inFlightFocusIds.delete(id);
-      focusState = Object.freeze({
-        ...focusState,
-        pendingIds: Object.freeze(Array.from(inFlightFocusIds)),
-        errorMessage: null,
-      });
-      if (reqSeq === focusMutationSeq) {
-        await refreshPane("focus");
-      } else {
-        render();
-      }
-    } catch (err) {
-      inFlightFocusIds.delete(id);
-      const errMsg = errorText(err, "拍板提交失败，已回滚");
-      const restored = focusStateVersion === versionAfterOptimistic ? prevFocusState : {
-        ...focusState, items: Object.freeze(focusState.items.map((item) => item.id === id ? prevItem : item)),
-      };
-      focusState = Object.freeze({ ...restored, pendingIds: Object.freeze([...inFlightFocusIds]),
-        errorMessage: `拍板提交失败 (${action}): ${errMsg}` });
-      focusStateVersion += 1;
-      showToast(`拍板提交失败 (${action})：${errMsg}`, {
-        retry: () => void submitFocusDecision(id, action),
-      });
-    }
   }
 
   chipBus.subscribe(() => {
@@ -480,11 +422,7 @@ export function bootWorkbench({
       setTab("topics", cmd.targetId);
     } else if (cmd.action === "palette-go-focus" && cmd.targetId) {
       setTab("focus", cmd.targetId);
-      const idx = focusState.items.findIndex((i) => i.id === cmd.targetId);
-      if (idx >= 0) {
-        focusState = Object.freeze({ ...focusState, activeIndex: idx, openedItemId: cmd.targetId });
-        render();
-      }
+      focusCtrl.openItem(cmd.targetId);
     } else if (cmd.action === "palette-go-memory" && cmd.targetId) {
       openMemory(cmd.targetId);
     } else if (cmd.action === "palette-go-plugins") {
@@ -599,10 +537,19 @@ export function bootWorkbench({
         paneData.governance.filter = target.dataset.filter;
         render();
         syncUrl({ push: true });
-      } else if (action === "jump-topic") setTab("topics", target.dataset.topicId);
-      else if (action === "jump-focus" && target.dataset.itemId) executePaletteCommand({ action: "palette-go-focus", targetId: target.dataset.itemId });
-      else if (action === "jump-governance") setTab("governance");
-      else if (action === "open-topic-memory") openMemory(`topics/${target.dataset.topicId}`);
+      } else if (action === "jump-focus" && target.dataset.itemId) executePaletteCommand({ action: "palette-go-focus", targetId: target.dataset.itemId });
+      else if (action === "return-origin" && shellState.returnOrigin) {
+        const origin = shellState.returnOrigin;
+        if (origin.tab === "focus") {
+          focusCtrl.applyRoute({ focusBucket: origin.focusBucket, targetId: origin.targetId || null });
+        }
+        setTab(origin.tab, origin.targetId || null);
+      } else if (action === "dismiss-return-origin") {
+        updateShell({ returnOrigin: null });
+        render();
+      } else if (focusCtrl.handleClick(action, target)) {
+        return;
+      } else if (action === "open-topic-memory") openMemory(`topics/${target.dataset.topicId}`);
       else if (action === "dismiss-toast") {
         dismissToast();
       } else if (action === "retry-toast") {
@@ -622,22 +569,6 @@ export function bootWorkbench({
         });
       } else if (workstreamCtrl.handleClick(action, target)) {
         return;
-      } else if (action === "open" || action === "select-focus") {
-        const idx = focusState.items.findIndex((i) => i.id === target.dataset.itemId);
-        if (idx < 0) return;
-        const keepOpened = action === "select-focus" && Boolean(focusState.openedItemId);
-        focusState = Object.freeze({
-          ...focusState,
-          activeIndex: idx,
-          openedItemId: keepOpened ? target.dataset.itemId : focusState.openedItemId,
-        });
-        if (action === "open") focusState = handleFocusKey(focusState, "Enter");
-        else target.focus?.({ preventScroll: true });
-        updateShell({ activeTargetId: action === "open" || keepOpened ? target.dataset.itemId : null });
-        render();
-        syncUrl({ push: true });
-      } else if (action === "approve" || action === "deny" || action === "defer") {
-        void submitFocusDecision(target.dataset.itemId, action);
       } else if (action === "reload-memory-latest") {
         paneData.memory = { ...paneData.memory, preConflict: null, conflict: null };
         void refreshPane("memory");
@@ -750,27 +681,7 @@ export function bootWorkbench({
     }
 
     if (shellState.activeTab !== "focus") return;
-    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
-    const tag = ev.target?.tagName?.toLowerCase?.();
-    if (tag === "input" || tag === "textarea" || tag === "select" || ev.target?.isContentEditable) return;
-    const decisionKeyMap = { a: "approve", d: "deny", r: "defer" };
-    const mappedDecision = decisionKeyMap[ev.key];
-    if (mappedDecision) {
-      const activeItem = focusState.items[focusState.activeIndex];
-      if (activeItem) void submitFocusDecision(activeItem.id, mappedDecision);
-      return;
-    }
-    if (ev.key === "Enter" && (tag === "button" || tag === "a")) return;
-    const next = handleFocusKey(focusState, ev.key);
-    if (next !== focusState) {
-      ev.preventDefault?.();
-      focusState = next;
-      if (shellState.activeTargetId || ev.key === "Enter") {
-        updateShell({ activeTargetId: ev.key === "Enter" ? next.openedItemId : null });
-      }
-      render();
-      if (ev.key === "Enter") syncUrl({ push: true });
-    }
+    focusCtrl.handleKeyDown(ev);
   };
 
   globalThis.window?.addEventListener?.("keydown", onWindowKeyDown);
@@ -845,7 +756,7 @@ export function bootWorkbench({
       if (route.pluginId && route.pluginPageId) paneData.plugins.activePageIds[route.pluginId] = route.pluginPageId;
     }
     if (route.tab === "focus") {
-      focusState = Object.freeze({ ...focusState, openedItemId: route.targetId });
+      focusCtrl.applyRoute(route);
     }
     setTab(route.tab, route.targetId, { push: false });
   };
