@@ -171,6 +171,33 @@ export interface UnifiedWorkSummary {
   readonly updatedAt: string;
 }
 
+export interface WorkHandoffSnapshot {
+  readonly handoffId: string;
+  readonly workId: string;
+  readonly targetAgent: string;
+  readonly targetHost: string;
+  readonly state: string;
+  readonly isolate: boolean;
+  readonly cwd?: string;
+  readonly goal?: string;
+  readonly risk?: string | null;
+  readonly gaps: readonly Record<string, unknown>[];
+  readonly overrideReason?: string;
+  readonly overrideActor?: string;
+  readonly newStableId?: string;
+  readonly attemptCount: number;
+  readonly latestAttempt?: {
+    readonly attemptNo: number;
+    readonly state: string;
+    readonly targetCwd: string;
+    readonly receipt?: string;
+    readonly observedPid?: number;
+    readonly reconcileResult?: string;
+    readonly requestedAt: string;
+    readonly resolvedAt?: string;
+  };
+}
+
 export interface UnifiedWorkDetail {
   readonly work: UnifiedWorkSummary;
   readonly contract: Contract | null;
@@ -180,6 +207,7 @@ export interface UnifiedWorkDetail {
   readonly conversations: readonly WorkConversationSnapshot[];
   readonly sessions: readonly RuntimeSessionSnapshot[];
   readonly attentionItems: readonly WorkAttentionSummary[];
+  readonly handoffs?: readonly WorkHandoffSnapshot[];
 }
 
 // ── Execution Fabric (3 Orthogonal Pillars: Harness / Model / Local Workspace) ──

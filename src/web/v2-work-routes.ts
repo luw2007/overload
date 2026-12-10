@@ -2,6 +2,7 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { UnifiedWorkRepository } from "../domain/work-repository";
+import type { LaunchExecutor } from "../manage/launch";
 import { PersonalTopicService } from "../personal-agent/topics";
 import { ProactiveStore } from "../proactive/store";
 import { tableExists } from "../shared/sqlite-helpers";
@@ -17,6 +18,7 @@ export interface WorkRouteDeps {
   readonly stateDir?: string;
   readonly ledgerPath?: string;
   readonly nowIso?: () => string;
+  readonly handoffExecutor?: LaunchExecutor;
   readonly publishEvent?: (event: string, payload: Record<string, unknown>) => void;
 }
 
@@ -158,6 +160,43 @@ export async function handleWorkContract(req: Request, workId: string, deps: Wor
   return jsonRes(result, 200);
 }
 
+export async function handleWorkTurnSend(req: Request, workId: string, deps: WorkRouteDeps): Promise<Response> {
+  const auth = requireOperatorMutationAuth(req, deps.auth);
+  if (!auth.ok) return auth.response;
+  const body = await readJsonObject(req);
+  if (!body) return jsonRes({ ok: false, error: "invalid_json_body" }, 400);
+
+  const repo = createWorkRepo(deps);
+  const result = repo.sendConversationTurn(workId, {
+    text: typeof body.text === "string" ? body.text : "",
+    conversationId: typeof body.conversationId === "string" ? body.conversationId : undefined,
+    createNewConversation: body.createNewConversation === true,
+    actor: auth.session.actor,
+    cwd: typeof body.cwd === "string" ? body.cwd : undefined,
+    provider: typeof body.provider === "string" ? body.provider : undefined,
+    model: typeof body.model === "string" ? body.model : undefined,
+  });
+  if (!result.ok) {
+    return jsonRes(
+      {
+        ok: false,
+        error: result.error,
+        workId,
+        ...(result.blockedSessionId ? { blockedSessionId: result.blockedSessionId } : {}),
+        ...(result.blockedConversationId ? { blockedConversationId: result.blockedConversationId } : {}),
+      },
+      result.status,
+    );
+  }
+  deps.publishEvent?.("work_turn_enqueued", {
+    workId,
+    conversationId: result.conversationId,
+    turnId: result.turnId,
+    sequence: result.sequence,
+  });
+  return jsonRes(result, 201);
+}
+
 export async function handleWorkHandoff(req: Request, workId: string, deps: WorkRouteDeps): Promise<Response> {
   const auth = requireOperatorMutationAuth(req, deps.auth);
   if (!auth.ok) return auth.response;
@@ -167,12 +206,81 @@ export async function handleWorkHandoff(req: Request, workId: string, deps: Work
   const repo = createWorkRepo(deps);
   const result = repo.handoffWork(workId, {
     targetHarness: typeof body.targetHarness === "string" ? body.targetHarness : "",
+    targetHost: typeof body.targetHost === "string" ? body.targetHost : undefined,
     prompt: typeof body.prompt === "string" ? body.prompt : undefined,
     cwd: typeof body.cwd === "string" ? body.cwd : undefined,
+    isolate: body.isolate === true,
+    overrideReason: typeof body.overrideReason === "string" ? body.overrideReason : undefined,
+    actor: auth.session.actor,
   });
-  if (!result.ok) return jsonRes({ ok: false, error: result.error, workId }, result.status);
-  deps.publishEvent?.("work_handoff_created", { workId, taskId: result.taskId, targetHarness: result.targetHarness });
+  if (!result.ok) {
+    return jsonRes(
+      {
+        ok: false,
+        error: result.error,
+        workId,
+        ...(result.allowed ? { allowed: result.allowed } : {}),
+        ...(result.evidence ? { evidence: result.evidence } : {}),
+        ...(result.requiresIsolate ? { requiresIsolate: true } : {}),
+      },
+      result.status,
+    );
+  }
+  deps.publishEvent?.("work_handoff_prepared", {
+    workId,
+    handoffId: result.handoffId,
+    taskId: result.taskId,
+    targetHarness: result.targetHarness,
+  });
   return jsonRes(result, 201);
+}
+
+export async function handleWorkHandoffLaunch(
+  req: Request,
+  workId: string,
+  handoffId: string,
+  deps: WorkRouteDeps,
+): Promise<Response> {
+  const auth = requireOperatorMutationAuth(req, deps.auth);
+  if (!auth.ok) return auth.response;
+  const body = await readJsonObject(req);
+  if (!body) return jsonRes({ ok: false, error: "invalid_json_body" }, 400);
+
+  const repo = createWorkRepo(deps);
+  const result = await repo.launchHandoff(workId, handoffId, {
+    confirmed: body.confirmed === true,
+    ...(deps.handoffExecutor ? { executor: deps.handoffExecutor } : {}),
+  });
+  if (!result.ok) return jsonRes({ ok: false, error: result.error, workId, handoffId }, result.status);
+  deps.publishEvent?.("work_handoff_launched", {
+    workId,
+    handoffId,
+    state: result.state,
+    attemptNo: result.attemptNo,
+    ...(result.pid ? { pid: result.pid } : {}),
+  });
+  return jsonRes(result, 200);
+}
+
+export async function handleWorkHandoffAbandon(
+  req: Request,
+  workId: string,
+  handoffId: string,
+  deps: WorkRouteDeps,
+): Promise<Response> {
+  const auth = requireOperatorMutationAuth(req, deps.auth);
+  if (!auth.ok) return auth.response;
+  const body = (await readJsonObject(req)) ?? {};
+
+  const repo = createWorkRepo(deps);
+  const result = repo.abandonHandoff(
+    workId,
+    handoffId,
+    typeof body.reason === "string" ? body.reason : undefined,
+  );
+  if (!result.ok) return jsonRes({ ok: false, error: result.error, workId, handoffId }, result.status);
+  deps.publishEvent?.("work_handoff_abandoned", { workId, handoffId });
+  return jsonRes(result, 200);
 }
 
 export async function handleSessionJump(req: Request, stableId: string, deps: WorkRouteDeps): Promise<Response> {

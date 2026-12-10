@@ -57,6 +57,7 @@ export function bootWorkbench({
     activeSubView: initialRoute.workSubView,
     createFormOpen: false,
     contractEditorOpen: false,
+    handoffUi: {},
     timeline: [],
     evidence: null,
     selectionPopover: null,
@@ -150,6 +151,7 @@ export function bootWorkbench({
           activeSubView: paneData.activeSubView,
           createFormOpen: paneData.createFormOpen,
           contractEditorOpen: paneData.contractEditorOpen,
+          handoffUi: paneData.handoffUi,
           activeTopicId: shellState.activeTargetId,
           timeline: paneData.timeline,
           evidence: paneData.evidence,
@@ -276,6 +278,7 @@ export function bootWorkbench({
     paneData,
     chipBus,
     root,
+    getActiveTab: () => shellState.activeTab,
     setTab: (tab, id) => setTab(tab, id),
     refreshTopics: () => refreshPane("topics"),
     render,
@@ -318,6 +321,7 @@ export function bootWorkbench({
           updateShell({ activeTargetId: shellState.activeTargetId || res.activeWorkId || res.activeTopicId });
           render();
           syncUrl({ push: false });
+          workstreamCtrl.syncLivePoll?.();
         }
       } else if (tab === "memory") {
         const docKey = requestedId || paneData.memory.docKey;
@@ -776,6 +780,7 @@ export function bootWorkbench({
       if (liveDom) globalThis.document?.removeEventListener?.("mouseup", onDocumentMouseUp);
       if (liveDom) globalThis.window?.removeEventListener?.("popstate", onPopState);
       globalThis.window?.removeEventListener?.("keydown", onWindowKeyDown);
+      workstreamCtrl.destroy?.();
       sseSub?.close?.();
     },
   };

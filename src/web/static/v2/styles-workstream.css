@@ -300,13 +300,29 @@
 
 .v2-handoff-form {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  flex-direction: column;
   gap: 8px;
   padding: 10px 12px;
   border-radius: var(--v2-radius-md);
   border: 1px solid var(--v2-border);
   background: var(--v2-surface-subtle);
+}
+
+.v2-handoff-form__row,
+.v2-handoff-form__opts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.v2-handoff-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--v2-text);
+  cursor: pointer;
 }
 
 .v2-handoff-form__label {
@@ -316,7 +332,7 @@
 }
 
 .v2-handoff-form select,
-.v2-handoff-form input {
+.v2-handoff-form input[type="text"] {
   font-family: inherit;
   font-size: 12px;
   padding: 5px 8px;
@@ -326,8 +342,99 @@
   color: var(--v2-text);
 }
 
-.v2-handoff-form input {
+.v2-handoff-form input[type="text"] {
   flex: 1 1 180px;
+}
+
+.v2-handoff-list-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.v2-subview-section-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--v2-muted);
+}
+
+.v2-handoff-card__goal {
+  margin: 6px 0 4px;
+  font-size: 12.5px;
+  color: var(--v2-text);
+  line-height: 1.45;
+}
+
+.v2-handoff-confirm-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--v2-radius-sm);
+  border: 1px solid var(--v2-accent-border);
+  background: var(--v2-surface-subtle);
+}
+
+.v2-handoff-confirm-box__text {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: var(--v2-text);
+  line-height: 1.45;
+}
+
+.v2-blocked-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.v2-chat-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--v2-radius-md);
+  border: 1px solid var(--v2-border);
+  background: var(--v2-surface-subtle);
+}
+
+.v2-chat-composer__bar,
+.v2-chat-composer__foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.v2-chat-composer select {
+  font-family: inherit;
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: var(--v2-radius-sm);
+  border: 1px solid var(--v2-border-strong);
+  background: var(--v2-surface);
+  color: var(--v2-text);
+  max-width: 100%;
+}
+
+.v2-chat-composer textarea {
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: var(--v2-radius-sm);
+  border: 1px solid var(--v2-border-strong);
+  background: var(--v2-surface);
+  color: var(--v2-text);
+  resize: vertical;
+  min-height: 54px;
+}
+
+.v2-chat-composer__hint {
+  font-size: 11.5px;
+  color: var(--v2-muted);
 }
 
 .v2-session-actions {

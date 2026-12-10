@@ -16,6 +16,7 @@ export function handoffCommand(agent:string,cwd:string,packetPath:string,workId:
   if(agent==="pi")return ["pi","-p","--append-system-prompt",system,`@${packetPath}`,prompt];
   if(agent==="omp")return ["omp","-p","--cwd",cwd,"--append-system-prompt",system,`@${packetPath}`,prompt];
   if(agent==="claude")return ["claude","-p","--append-system-prompt",system,packetText?`${prompt}\nSealed handoff packet (also persisted at the path above):\n${packetText}`:prompt];
+  if(agent==="codex")return ["codex","exec","-C",cwd,"--skip-git-repo-check",`${system}\n\n${prompt}`];
   throw new ControlError("invalid","unsupported target agent");
 }
 export const localLaunchExecutor:LaunchExecutor=async request=>{try{const proc=Bun.spawn(request.argv,{cwd:request.cwd,env:{...process.env,...request.env},stdin:"ignore",stdout:"ignore",stderr:"ignore"});proc.unref();return {pid:proc.pid,receipt:`pid:${proc.pid}`};}catch(error){if(["ENOENT","EACCES","ENOTDIR"].includes((error as NodeJS.ErrnoException).code??""))(error as LaunchError).no_effect=true;throw error;}};

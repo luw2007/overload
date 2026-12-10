@@ -29,6 +29,7 @@ import {
   handleMemoryRevisions,
   handleMemoryRollback,
 } from "./v2-memory-routes";
+import type { LaunchExecutor } from "../manage/launch";
 import {
   createWorkRepo,
   handleSessionJump,
@@ -39,8 +40,11 @@ import {
   handleWorkContract,
   handleWorkCreate,
   handleWorkHandoff,
+  handleWorkHandoffAbandon,
+  handleWorkHandoffLaunch,
   handleWorksList,
   handleWorkStop,
+  handleWorkTurnSend,
   type WorkRouteDeps,
 } from "./v2-work-routes";
 
@@ -81,6 +85,7 @@ export interface V2ApiRouteContext {
   readonly heartbeatIntervalMs?: number;
   readonly signal?: AbortSignal;
   readonly nowIso?: () => string;
+  readonly handoffExecutor?: LaunchExecutor;
 }
 
 const RECALL_FAIL_STATUS: Record<Extract<RecallExternalMessageResult, { ok: false }>["reason"], number> = {
@@ -253,6 +258,7 @@ function toWorkRouteDeps(ctx: V2ApiRouteContext): WorkRouteDeps {
     stateDir: ctx.stateDir,
     ledgerPath: ctx.ledgerPath,
     nowIso: ctx.nowIso,
+    handoffExecutor: ctx.handoffExecutor,
     publishEvent: (event, payload) => {
       const bus = ctx.eventSource as V2EventBus | undefined;
       if (bus && typeof bus.publish === "function") {
@@ -345,7 +351,7 @@ export async function handleV2ApiRoute(req: Request, ctx: V2ApiRouteContext): Pr
     if (req.method === "POST") return handleWorkCreate(req, workDeps);
     return jsonRes({ ok: false, error: "method_not_allowed" }, 405);
   }
-  const workActionMatch = pathname.match(/^\/api\/v2\/works\/([^/]+)\/(continue|archive|stop|contract|handoff)$/);
+  const workActionMatch = pathname.match(/^\/api\/v2\/works\/([^/]+)\/(continue|archive|stop|contract|handoff|turns)$/);
   if (workActionMatch) {
     if (req.method !== "POST") return jsonRes({ ok: false, error: "method_not_allowed" }, 405);
     const workDeps = toWorkRouteDeps(ctx);
@@ -355,7 +361,18 @@ export async function handleV2ApiRoute(req: Request, ctx: V2ApiRouteContext): Pr
     if (action === "archive") return handleWorkArchive(req, targetId, workDeps);
     if (action === "contract") return handleWorkContract(req, targetId, workDeps);
     if (action === "handoff") return handleWorkHandoff(req, targetId, workDeps);
+    if (action === "turns") return handleWorkTurnSend(req, targetId, workDeps);
     return handleWorkStop(req, targetId, workDeps);
+  }
+  const workHandoffOpMatch = pathname.match(/^\/api\/v2\/works\/([^/]+)\/handoffs\/([^/]+)\/(launch|abandon)$/);
+  if (workHandoffOpMatch) {
+    if (req.method !== "POST") return jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+    const workDeps = toWorkRouteDeps(ctx);
+    const workId = decodeURIComponent(workHandoffOpMatch[1]);
+    const handoffId = decodeURIComponent(workHandoffOpMatch[2]);
+    return workHandoffOpMatch[3] === "launch"
+      ? handleWorkHandoffLaunch(req, workId, handoffId, workDeps)
+      : handleWorkHandoffAbandon(req, workId, handoffId, workDeps);
   }
   const sessionJumpMatch = pathname.match(/^\/api\/v2\/sessions\/([^/]+)\/jump$/);
   if (sessionJumpMatch) {

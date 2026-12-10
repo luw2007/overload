@@ -16,14 +16,33 @@ import {
   archiveUnifiedWork,
   continueUnifiedWork,
   createUnifiedWork,
-  handoffUnifiedWork,
   reviseUnifiedWorkContract,
   stopUnifiedWork,
   type ContinueUnifiedWorkResult,
   type CreateUnifiedWorkInput,
 } from "./work-mutations";
+import {
+  abandonWorkHandoff,
+  launchWorkHandoff,
+  listWorkHandoffs,
+  prepareWorkHandoff,
+  sendWorkConversationTurn,
+  type LaunchHandoffResult,
+  type PrepareHandoffInput,
+  type PrepareHandoffResult,
+  type SendWorkTurnInput,
+  type SendWorkTurnResult,
+} from "./work-interactions";
 
-export type { ContinueUnifiedWorkResult, CreateUnifiedWorkInput };
+export type {
+  ContinueUnifiedWorkResult,
+  CreateUnifiedWorkInput,
+  LaunchHandoffResult,
+  PrepareHandoffInput,
+  PrepareHandoffResult,
+  SendWorkTurnInput,
+  SendWorkTurnResult,
+};
 import type {
   AgentHarnessPort,
   ConversationTurnSnapshot,
@@ -114,11 +133,13 @@ export class UnifiedWorkRepository {
   readonly harnessPort: AgentHarnessPort;
   readonly modelRoutingPort: ModelRoutingPort;
   readonly workspacePort: LocalWorkspacePort;
+  private readonly ledgerPath?: string;
   private readonly nowIso: () => string;
 
   constructor(options: WorkRepositoryOptions) {
     this.db = options.db;
     this.stateDir = options.stateDir ?? join(homedir(), ".overload");
+    this.ledgerPath = options.ledgerPath;
     this.harnessPort = options.harnessPort ?? createLocalAgentHarnessPort({ runtimeRoot: join(this.stateDir, "runtime") });
     this.modelRoutingPort = options.modelRoutingPort ?? createSqliteModelRoutingPort(this.db);
     this.workspacePort = options.workspacePort ?? createLocalWorkspacePort(this.db, options.ledgerPath);
@@ -698,6 +719,7 @@ export class UnifiedWorkRepository {
       conversations,
       sessions,
       attentionItems,
+      handoffs: listWorkHandoffs(this.db, summary.workId),
     };
   }
 
@@ -705,6 +727,7 @@ export class UnifiedWorkRepository {
     return {
       db: this.db,
       stateDir: this.stateDir,
+      ledgerPath: this.ledgerPath,
       nowIso: this.nowIso,
       getWorkDetail: (id: string) => this.getWorkDetail(id),
     };
@@ -730,7 +753,23 @@ export class UnifiedWorkRepository {
     return reviseUnifiedWorkContract(this.mutationCtx(), workId, input);
   }
 
-  handoffWork(workId: string, input: Parameters<typeof handoffUnifiedWork>[2]) {
-    return handoffUnifiedWork(this.mutationCtx(), workId, input);
+  sendConversationTurn(workId: string, input: SendWorkTurnInput): SendWorkTurnResult {
+    return sendWorkConversationTurn(this.mutationCtx(), workId, input);
+  }
+
+  handoffWork(workId: string, input: PrepareHandoffInput): PrepareHandoffResult {
+    return prepareWorkHandoff(this.mutationCtx(), workId, input);
+  }
+
+  launchHandoff(
+    workId: string,
+    handoffId: string,
+    opts: Parameters<typeof launchWorkHandoff>[3],
+  ): Promise<LaunchHandoffResult> {
+    return launchWorkHandoff(this.mutationCtx(), workId, handoffId, opts);
+  }
+
+  abandonHandoff(workId: string, handoffId: string, reason?: string) {
+    return abandonWorkHandoff(this.mutationCtx(), workId, handoffId, reason);
   }
 }

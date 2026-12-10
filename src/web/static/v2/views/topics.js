@@ -305,7 +305,7 @@ function renderLeftPaneVNode(items, activeId, options = {}) {
   );
 }
 
-function renderCenterPaneVNode(activeTopic, timeline = [], workDetail = null, activeSubView = "timeline") {
+function renderCenterPaneVNode(activeTopic, timeline = [], workDetail = null, activeSubView = "timeline", handoffUi = {}) {
   if (!activeTopic) {
     return h(
       "main",
@@ -317,22 +317,23 @@ function renderCenterPaneVNode(activeTopic, timeline = [], workDetail = null, ac
   const tasks = Array.isArray(workDetail?.tasks) ? workDetail.tasks : [];
   const conversations = Array.isArray(workDetail?.conversations) ? workDetail.conversations : [];
   const sessions = Array.isArray(workDetail?.sessions) ? workDetail.sessions : [];
+  const handoffs = Array.isArray(workDetail?.handoffs) ? workDetail.handoffs : [];
   const turnCount = conversations.reduce((sum, c) => sum + (Array.isArray(c.turns) ? c.turns.length : 0), 0);
 
   const subViewCounts = {
     timeline: timeline.length,
     tasks: tasks.length,
     conversations: turnCount,
-    sessions: sessions.length,
+    sessions: sessions.length + handoffs.filter((x) => x.state === "ready_to_launch" || x.state === "launching" || x.state === "launch_unknown").length,
   };
 
   let bodyNode;
   if (activeSubView === "tasks") {
     bodyNode = renderTasksSubViewVNode(tasks);
   } else if (activeSubView === "conversations") {
-    bodyNode = renderConversationsSubViewVNode(conversations, sessions);
+    bodyNode = renderConversationsSubViewVNode(conversations, sessions, activeTopic);
   } else if (activeSubView === "sessions") {
-    bodyNode = renderSessionsSubViewVNode(sessions, activeTopic);
+    bodyNode = renderSessionsSubViewVNode(sessions, activeTopic, handoffs, handoffUi);
   } else {
     bodyNode =
       timeline.length > 0
@@ -590,7 +591,7 @@ export function TopicsViewVNode(state = {}) {
       workFilter: state.workFilter || "all",
       createFormOpen: state.createFormOpen,
     }),
-    renderCenterPaneVNode(activeTopic, timeline, workDetail, activeSubView),
+    renderCenterPaneVNode(activeTopic, timeline, workDetail, activeSubView, state.handoffUi || {}),
     renderRightPaneVNode(activeTopic, evidence, selectedText, chips, workDetail, Boolean(state.contractEditorOpen)),
     renderFloatingSelectionPopoverVNode(state.selectionPopover, activeTopic, chips.length),
   );

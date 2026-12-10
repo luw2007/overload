@@ -47,10 +47,10 @@ export function buildHandoffPacket(db:Database,workId:string,opts:{now?:number}=
   return {schema_version:1,work_id:workId,title:profile.title,goal:inputs.find(x=>x.kind==="user_message")?.excerpt??profile.title,constraints:inputs.filter(x=>x.kind==="constraint").map(x=>x.excerpt),done:[],verified:[],undone:[],artifacts:share,inputs,source,created_at:opts.now??Date.now()};
 }
 
-type HandoffInput={target_agent:"pi"|"omp"|"claude";target_host:string;isolate:boolean;override_reason?:string;override_actor?:string;now?:number;freshnessMs?:number};
+type HandoffInput={target_agent:"pi"|"omp"|"claude"|"codex";target_host:string;isolate:boolean;override_reason?:string;override_actor?:string;now?:number;freshnessMs?:number};
 export function createHandoff(db:Database,ledgerOrInput:Database|null|any,workIdArg?:string,inputArg?:HandoffInput){
   const legacy=inputArg===undefined&&ledgerOrInput&&!(ledgerOrInput instanceof Database),old=legacy?ledgerOrInput:null,ledger:Database|null=legacy?old.ledger:ledgerOrInput;let workId=legacy?old.workId:workIdArg!;const input:any=legacy?{target_agent:old.targetAgent,target_host:old.targetHost??"local",isolate:old.isolate??false,override_reason:old.override_reason??old.overrideReason,override_actor:old.override_actor??old.overrideActor,now:old.now,freshnessMs:old.freshnessMs}:inputArg!;
-  if(!input||!["pi","omp","claude"].includes(input.target_agent)||!input.target_host)throw new ControlError("invalid","invalid handoff target");
+  if(!input||!["pi","omp","claude","codex"].includes(input.target_agent)||!input.target_host)throw new ControlError("invalid","invalid handoff target");
   workId=canonicalWorkId(db,workId);const pre=checkHandoffPreconditions(db,ledger,workId,{now:input.now,freshnessMs:input.freshnessMs});
   if(!pre.ok&&pre.allowed.length===0)throw conflict(pre);
   if(!pre.ok&&!input.isolate)throw conflict(pre);
