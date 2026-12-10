@@ -337,10 +337,14 @@ export function commitMemoryContentMutation(
     }
 
     const nextRev = current.revision + 1;
+    // Unverified agent writes invalidate prior human-acceptance verification so agent-authored
+    // edits can never masquerade as human-accepted experience (P2-3).
+    const updateSql =
+      params.actor === "agent"
+        ? "UPDATE personal_memory_docs SET text=?,summary=?,revision=?,updated_at=?,verified_at=NULL,verified_by=NULL WHERE resource=? AND doc_id=? AND revision=? AND deleted=0"
+        : "UPDATE personal_memory_docs SET text=?,summary=?,revision=?,updated_at=? WHERE resource=? AND doc_id=? AND revision=? AND deleted=0";
     const updated = db
-      .query(
-        "UPDATE personal_memory_docs SET text=?,summary=?,revision=?,updated_at=? WHERE resource=? AND doc_id=? AND revision=? AND deleted=0",
-      )
+      .query(updateSql)
       .run(computed.nextText, computed.nextSummary, nextRev, params.nowIso, params.resource, params.id, current.revision);
 
     if (!updated.changes) {

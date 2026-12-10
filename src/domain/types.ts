@@ -27,6 +27,8 @@ export interface WorkNoteSnapshot {
   readonly summary: string;
   readonly text: string;
   readonly updatedAt: string;
+  readonly verifiedAt?: string;
+  readonly verifiedBy?: string;
 }
 
 export interface WorkTaskRunSnapshot {

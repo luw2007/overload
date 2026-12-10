@@ -8,6 +8,7 @@ import {
 } from "../control/dispatch-attempts";
 import { actOnAttention, getAttention } from "../control/store";
 import { writeHumanAnswer } from "../decision-bot/mailbox";
+import { markWorkNoteVerified } from "../personal-agent/memory";
 import { tableExists } from "../shared/sqlite-helpers";
 import {
   requireOperatorMutationAuth,
@@ -413,6 +414,9 @@ export async function handleFocusDecision(req: Request, deps: FocusRouteDeps): P
             now,
           );
         } catch {}
+      }
+      if (normalized === "approve" && typeof item.work_id === "string" && item.work_id.trim()) {
+        markWorkNoteVerified(deps.db, item.work_id, auth.session.actor || "owner", new Date(now).toISOString());
       }
       return { ok: true };
     });

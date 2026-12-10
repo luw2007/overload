@@ -107,6 +107,84 @@ export type SaveMemoryResult =
       readonly maxBytes: number;
     };
 
+export type MarkMemoryVerifiedResult =
+  | { readonly ok: true; readonly document: MemoryDocument }
+  | { readonly ok: false; readonly reason: "invalid_doc_key" | "invalid_actor" | "not_found"; readonly message: string };
+
+const NON_HUMAN_ACTORS = new Set(["agent", "system", "bot", "worker"]);
+
+export function isHumanVerifierActor(actor: string | undefined | null): boolean {
+  if (typeof actor !== "string") return false;
+  const cleaned = actor.trim().toLowerCase();
+  return cleaned.length > 0 && !NON_HUMAN_ACTORS.has(cleaned);
+}
+
+/**
+ * Stamps a memory document / WorkNote with human-acceptance verification metadata (`verified_at`, `verified_by`).
+ * Rejects non-human actors (`agent`, `system`, `bot`, `worker`) so agents cannot self-verify experience (P2-3).
+ */
+export function markMemoryDocVerified(
+  db: Database,
+  input: { readonly docKey: string; readonly verifiedBy: string; readonly verifiedAt?: string },
+): MarkMemoryVerifiedResult {
+  ensurePersonalAgentSchema(db);
+  const parsed = parseMemoryDocKey(input.docKey);
+  if (!parsed) {
+    return { ok: false, reason: "invalid_doc_key", message: `Invalid memory docKey: ${input.docKey}` };
+  }
+  const actor = input.verifiedBy.trim();
+  if (!isHumanVerifierActor(actor)) {
+    return {
+      ok: false,
+      reason: "invalid_actor",
+      message: `Human verifier required; non-human actor "${input.verifiedBy}" cannot stamp verified_at`,
+    };
+  }
+  const verifiedAt = input.verifiedAt?.trim() || new Date().toISOString();
+  return runImmediate(db, () => {
+    const updated = db
+      .query(
+        "UPDATE personal_memory_docs SET verified_at=?, verified_by=? WHERE resource=? AND doc_id=? AND deleted=0",
+      )
+      .run(verifiedAt, actor, parsed.resource, parsed.id);
+    if (!updated.changes) {
+      return { ok: false, reason: "not_found", message: `Memory document "${parsed.docKey}" not found` };
+    }
+    const row = db
+      .query<MemoryDocRow, SQLQueryBindings[]>(
+        "SELECT * FROM personal_memory_docs WHERE resource=? AND doc_id=? AND deleted=0",
+      )
+      .get(parsed.resource, parsed.id)!;
+    return { ok: true, document: mapMemoryDoc(row) };
+  });
+}
+
+/**
+ * Stamps `topics/<workId>` as human-verified when `personal_memory_docs` exists and `verifiedBy` is human.
+ * Safe no-op when the DB has no `personal_memory_docs` table or the work has no topic note.
+ */
+export function markWorkNoteVerified(
+  db: Database,
+  workId: string,
+  verifiedBy: string,
+  verifiedAt = new Date().toISOString(),
+): boolean {
+  const id = workId.trim();
+  const actor = verifiedBy.trim();
+  if (!id || !validDocumentId(id) || !isHumanVerifierActor(actor)) return false;
+  const hasTable = Boolean(
+    db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_memory_docs'").get(),
+  );
+  if (!hasTable) return false;
+  ensurePersonalAgentSchema(db);
+  const res = db
+    .query(
+      "UPDATE personal_memory_docs SET verified_at=?, verified_by=? WHERE resource='topics' AND doc_id=? AND deleted=0",
+    )
+    .run(verifiedAt, actor, id);
+  return res.changes > 0;
+}
+
 /**
  * Atomic compare-and-swap partial Markdown patch (`BEGIN IMMEDIATE` + `expectedRevision`).
  * Supports `append_bullet`, `replace_bullet`, and `upsert_section` with UTF-8 byte caps
@@ -395,6 +473,36 @@ export class PersonalMemoryStore {
   /** Lists up to 20 most recent snapshots for `docKey` (`revision DESC`). */
   listMemoryRevisions(docKey: string, limit = MEMORY_REVISION_HISTORY_LIMIT): MemoryRevisionSnapshot[] {
     return listMemoryRevisions(this.db, docKey, limit);
+  }
+
+  /** Lists human-verified memory documents (optionally filtered by resource), newest verified first. */
+  listVerified(resource?: MemoryResource): MemoryDocumentMeta[] {
+    const rows = resource
+      ? this.db
+          .query<MemoryDocRow, SQLQueryBindings[]>(
+            "SELECT * FROM personal_memory_docs WHERE resource=? AND deleted=0 AND verified_at IS NOT NULL ORDER BY verified_at DESC, doc_id ASC",
+          )
+          .all(resource)
+      : this.db
+          .query<MemoryDocRow, SQLQueryBindings[]>(
+            "SELECT * FROM personal_memory_docs WHERE deleted=0 AND verified_at IS NOT NULL ORDER BY verified_at DESC, resource ASC, doc_id ASC",
+          )
+          .all();
+    return rows.map(mapMemoryDocMeta);
+  }
+
+  /** Stamps human-acceptance verification metadata (`verified_at`, `verified_by`) on an existing document. */
+  markVerified(
+    resource: MemoryResource,
+    id: string,
+    verifiedBy: string,
+    verifiedAt = new Date().toISOString(),
+  ): MarkMemoryVerifiedResult {
+    return markMemoryDocVerified(this.db, {
+      docKey: formatMemoryDocKey(resource, id),
+      verifiedBy,
+      verifiedAt,
+    });
   }
 
   /** Atomically rolls `docKey` back to `toRevision` under optional `expectedRevision` CAS check. */

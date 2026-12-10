@@ -8,7 +8,7 @@ import {
   reviseContract,
 } from "../control/work-store";
 import type { Contract } from "../control/types";
-import { PersonalMemoryStore } from "../personal-agent/memory";
+import { markWorkNoteVerified, PersonalMemoryStore } from "../personal-agent/memory";
 import { ensurePersonalAgentSchema } from "../personal-agent/schema";
 import { archiveTopicWithWriteLock, PersonalTopicService } from "../personal-agent/topics";
 import { ProactiveStore } from "../proactive/store";
@@ -172,12 +172,18 @@ export function continueUnifiedWork(
 export function archiveUnifiedWork(
   ctx: WorkMutationContext,
   workId: string,
-): { ok: true; workId: string; allowAgentWrites: false } | { ok: false; error: string; status: number } {
+  verifiedBy = "owner",
+): { ok: true; workId: string; allowAgentWrites: false; verifiedAt?: string } | { ok: false; error: string; status: number } {
   const detail = ctx.getWorkDetail(workId);
   if (!detail) return { ok: false, error: "work_not_found", status: 404 };
 
+  const nowIso = ctx.nowIso();
+  let verifiedAt: string | undefined;
   if (detail.work.topicId) {
-    archiveTopicWithWriteLock(ctx.db, { topicId: detail.work.topicId, archived: true, nowIso: ctx.nowIso() });
+    archiveTopicWithWriteLock(ctx.db, { topicId: detail.work.topicId, archived: true, nowIso });
+    if (markWorkNoteVerified(ctx.db, detail.work.topicId, verifiedBy, nowIso)) {
+      verifiedAt = nowIso;
+    }
   }
   if (tableExists(ctx.db, "control_works")) {
     const cw = getControlWork(ctx.db, workId);
@@ -185,7 +191,7 @@ export function archiveUnifiedWork(
       ctx.db.query("UPDATE control_works SET state='completed', updated_at=? WHERE work_id=?").run(Date.now(), workId);
     }
   }
-  return { ok: true, workId, allowAgentWrites: false };
+  return { ok: true, workId, allowAgentWrites: false, ...(verifiedAt ? { verifiedAt } : {}) };
 }
 
 export function stopUnifiedWork(

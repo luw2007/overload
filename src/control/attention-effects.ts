@@ -177,6 +177,17 @@ export function recordAttentionResolution(
       updated_at: now,
     };
     persistAttention(db, old, item, "resolved", { verdict: input.verdict, actor: input.actor, evidence: input.evidence }, now);
+    const actorClean = input.actor.trim();
+    if (accepted && old.work_id && !["agent", "system", "bot", "worker"].includes(actorClean.toLowerCase())) {
+      const hasVerifiedCol = db
+        .query("SELECT 1 FROM pragma_table_info('personal_memory_docs') WHERE name='verified_at'")
+        .get();
+      if (hasVerifiedCol) {
+        db.query(
+          "UPDATE personal_memory_docs SET verified_at=?, verified_by=? WHERE resource='topics' AND doc_id=? AND deleted=0",
+        ).run(new Date(now).toISOString(), actorClean, old.work_id);
+      }
+    }
     return item;
   });
   return tx.immediate() as AttentionItem;

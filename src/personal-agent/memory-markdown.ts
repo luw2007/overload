@@ -51,6 +51,8 @@ export interface MemoryDocument {
   readonly maxBytes: number;
   readonly createdAt: string;
   readonly updatedAt: string;
+  readonly verifiedAt?: string;
+  readonly verifiedBy?: string;
 }
 
 export interface MemoryDocumentMeta {
@@ -63,6 +65,8 @@ export interface MemoryDocumentMeta {
   readonly bytes: number;
   readonly maxBytes: number;
   readonly updatedAt: string;
+  readonly verifiedAt?: string;
+  readonly verifiedBy?: string;
 }
 
 export interface MemoryDocRow {
@@ -77,6 +81,8 @@ export interface MemoryDocRow {
   max_bytes: number;
   created_at: string;
   updated_at: string;
+  verified_at?: string | null;
+  verified_by?: string | null;
 }
 
 export type MemoryPatchOperation =
@@ -149,6 +155,8 @@ export function mapMemoryDoc(row: MemoryDocRow): MemoryDocument {
     maxBytes: row.max_bytes,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    ...(row.verified_at ? { verifiedAt: row.verified_at } : {}),
+    ...(row.verified_by ? { verifiedBy: row.verified_by } : {}),
   };
 }
 
@@ -163,6 +171,8 @@ export function mapMemoryDocMeta(row: MemoryDocRow): MemoryDocumentMeta {
     bytes: utf8Bytes(row.text),
     maxBytes: row.max_bytes,
     updatedAt: row.updated_at,
+    ...(row.verified_at ? { verifiedAt: row.verified_at } : {}),
+    ...(row.verified_by ? { verifiedBy: row.verified_by } : {}),
   };
 }
 

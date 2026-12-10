@@ -160,6 +160,8 @@ function serializeMemoryDocSummary(doc: MemoryDocument) {
     maxBytes: doc.maxBytes,
     agentWrites: doc.agentWrites,
     updatedAt: doc.updatedAt,
+    ...(doc.verifiedAt ? { verifiedAt: doc.verifiedAt } : {}),
+    ...(doc.verifiedBy ? { verifiedBy: doc.verifiedBy } : {}),
   };
 }
 
@@ -244,6 +246,8 @@ export function handleMemoryDoc(req: Request, url: URL, ctx: V2ApiRouteContext):
         content: doc?.text ?? "",
         maxBytes: doc?.maxBytes ?? RESOURCE_MAX_BYTES[rawResource],
         bytes: doc ? doc.bytes : 0,
+        ...(doc?.verifiedAt ? { verifiedAt: doc.verifiedAt } : {}),
+        ...(doc?.verifiedBy ? { verifiedBy: doc.verifiedBy } : {}),
         revisions,
         resources,
         documents: resourceDocs.map(serializeMemoryDocSummary),

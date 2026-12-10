@@ -584,6 +584,8 @@ export class UnifiedWorkRepository {
             summary: detail.document.summary,
             text: detail.document.text,
             updatedAt: detail.document.updatedAt,
+            ...(detail.document.verifiedAt ? { verifiedAt: detail.document.verifiedAt } : {}),
+            ...(detail.document.verifiedBy ? { verifiedBy: detail.document.verifiedBy } : {}),
           };
           relatedTaskIds = [detail.topic.currentTaskId, ...detail.topic.previousTaskIds].filter(
             (x): x is string => Boolean(x),

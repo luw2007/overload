@@ -21,6 +21,8 @@ export const PERSONAL_AGENT_SCHEMA = `
     max_bytes INTEGER NOT NULL DEFAULT 32768,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    verified_at TEXT,
+    verified_by TEXT,
     PRIMARY KEY(resource, doc_id)
   );
 
@@ -96,13 +98,21 @@ export const PERSONAL_AGENT_SCHEMA = `
 
 export function ensurePersonalAgentSchema(db: Database): void {
   if (
-    isSchemaEnsured(db, "personal_agent_v2") &&
+    isSchemaEnsured(db, "personal_agent_v3") &&
     db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_outcomes'").get()
   ) {
     return;
   }
   db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
   db.exec(PERSONAL_AGENT_SCHEMA);
+
+  const memoryDocCols = tableColumns(db, "personal_memory_docs");
+  if (!memoryDocCols.has("verified_at")) {
+    db.exec("ALTER TABLE personal_memory_docs ADD COLUMN verified_at TEXT");
+  }
+  if (!memoryDocCols.has("verified_by")) {
+    db.exec("ALTER TABLE personal_memory_docs ADD COLUMN verified_by TEXT");
+  }
 
   const topicCols = tableColumns(db, "personal_topics");
   if (!topicCols.has("feishu_root_om_id")) {
@@ -139,5 +149,5 @@ export function ensurePersonalAgentSchema(db: Database): void {
     CREATE INDEX IF NOT EXISTS personal_memory_revisions_lookup_idx
       ON personal_memory_revisions(doc_key, revision DESC);
   `);
-  markSchemaEnsured(db, "personal_agent_v2");
+  markSchemaEnsured(db, "personal_agent_v3");
 }
