@@ -527,6 +527,36 @@ export interface RunDailyBriefOptions {
   sendCard?: (card: FeishuCardV2) => Promise<string>;
 }
 
+const MAX_BRIEF_RULES_CHARS = 3_000;
+const BRIEF_RULES_FORBIDDEN_TEMPLATE_RE = /\{\{|\{%|\{#/;
+
+export function defaultBriefScreeningRules(domainNames: string): string {
+  return [
+    `1. 优先覆盖 **Overload 内部高价值信号**（未决待决策请求、本机/devbox 正在运行或停滞的编码会话、未关闭异常通道），其次覆盖与已声明领域（${domainNames}/告警/明确指派任务）强相关的外部信号，以及 **投研内核（invest）** 的异常运行、经结构化摘要确认的决策点/新增重要关注点、待核对截图或就绪草案（投研类至多占 1~2 条；普通“报告完成”、blocked/scenario_only 和 Agent 可自行补证项不得进入简报，严禁编造价格或给出自动下单建议）。`,
+    "2. 精选 **3~5 条**最具行动价值的事项，彻底丢弃闲聊与无关群消息。",
+  ].join("\n");
+}
+
+/**
+ * Loads optional external brief screening rules from `<stateDir>/brief_rules.md`.
+ * Keeps the JSON Schema and signal payload hardcoded in `brief.ts`, and falls back
+ * silently to the built-in screening rules when the file is absent, empty, over budget,
+ * or contains template braces.
+ */
+export function loadBriefScreeningRules(stateDir: string, domainNames: string): string {
+  const rulesPath = join(stateDir, "brief_rules.md");
+  try {
+    if (!existsSync(rulesPath)) return defaultBriefScreeningRules(domainNames);
+    const raw = readFileSync(rulesPath, "utf8").trim();
+    if (!raw || raw.length > MAX_BRIEF_RULES_CHARS || BRIEF_RULES_FORBIDDEN_TEMPLATE_RE.test(raw)) {
+      return defaultBriefScreeningRules(domainNames);
+    }
+    return raw.replaceAll("${domainNames}", domainNames);
+  } catch {
+    return defaultBriefScreeningRules(domainNames);
+  }
+}
+
 export async function runDailyBrief(
   options?: RunDailyBriefOptions,
 ): Promise<{ messageId?: string; brief: StructuredBrief; signals: CollectedSignals; skipped?: boolean; reason?: string }> {
@@ -579,8 +609,7 @@ export async function runDailyBrief(
       '}',
       "",
       "筛选原则：",
-      `1. 优先覆盖 **Overload 内部高价值信号**（未决待决策请求、本机/devbox 正在运行或停滞的编码会话、未关闭异常通道），其次覆盖与已声明领域（${domainNames}/告警/明确指派任务）强相关的外部信号，以及 **投研内核（invest）** 的异常运行、经结构化摘要确认的决策点/新增重要关注点、待核对截图或就绪草案（投研类至多占 1~2 条；普通“报告完成”、blocked/scenario_only 和 Agent 可自行补证项不得进入简报，严禁编造价格或给出自动下单建议）。`,
-      "2. 精选 **3~5 条**最具行动价值的事项，彻底丢弃闲聊与无关群消息。",
+      loadBriefScreeningRules(cfg.stateDir, domainNames),
       "",
       `采集概览：${sourceLine}`,
       "信号数据（JSON）：",

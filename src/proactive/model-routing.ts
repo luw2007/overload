@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { PersonalMemoryStore } from "../personal-agent/memory";
 import { canonicalJson, type ProactiveStore } from "./store";
 import { SignalTriageRuleStore } from "./triage-rules";
@@ -27,8 +29,86 @@ const hintKey = (taskId: string) => `model-routing:task:${taskId}:hint`;
 const recoveryKey = (taskId: string) => `model-routing:task:${taskId}:recovery`;
 
 const words = (task: Task) => `${task.title}\n${task.description}`.toLowerCase();
-const complexPattern =
+export const DEFAULT_COMPLEX_PATTERN =
   /\b(root[ -]?cause|cross[ -]?module|security|auth(?:entication|orization)?|state(?:ful| machine)?|persistence|migration|database|race condition|concurren(?:cy|t)|incident|regression|investigat(?:e|ion)|multi[- ](?:deliverable|step)|architecture|ci)\b|根因|跨模块|权限|状态机|持久化|迁移|数据库|并发|安全|审计|多(?:个)?交付物/;
+
+const MAX_ROUTING_KEYWORDS = 80;
+const MAX_ROUTING_KEYWORD_CHARS = 64;
+
+export interface ModelRoutingRulesFile {
+  complexKeywords?: string[];
+  routineOverrides?: string[];
+  replaceDefault?: boolean;
+}
+
+export interface LoadedModelRoutingRules {
+  complexPattern: RegExp;
+  routineOverridePattern: RegExp | null;
+  source: "default" | "file";
+}
+
+function escapeLiteralKeyword(keyword: string): string {
+  return keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function sanitizeKeywordList(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  if (raw.length > MAX_ROUTING_KEYWORDS) return null;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") return null;
+    const cleaned = item.trim().toLowerCase();
+    if (!cleaned || cleaned.length > MAX_ROUTING_KEYWORD_CHARS) continue;
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function compileLiteralKeywordPattern(keywords: string[]): RegExp | null {
+  if (!keywords.length) return null;
+  const parts = keywords.map(kw => {
+    const escaped = escapeLiteralKeyword(kw);
+    return /^[a-z0-9]/.test(kw) && /[a-z0-9]$/.test(kw) ? `\\b${escaped}\\b` : escaped;
+  });
+  return new RegExp(parts.join("|"));
+}
+
+/**
+ * Loads optional external routing keyword rules from `<stateDir>/model_routing_rules.json`.
+ * All keywords are literally escaped before regex compilation (ReDoS-safe) and fall back
+ * cleanly to `DEFAULT_COMPLEX_PATTERN` when the file is absent or malformed.
+ */
+export function loadModelRoutingRules(stateDir?: string): LoadedModelRoutingRules {
+  if (!stateDir?.trim()) {
+    return { complexPattern: DEFAULT_COMPLEX_PATTERN, routineOverridePattern: null, source: "default" };
+  }
+  const rulesPath = join(stateDir, "model_routing_rules.json");
+  try {
+    if (!existsSync(rulesPath)) {
+      return { complexPattern: DEFAULT_COMPLEX_PATTERN, routineOverridePattern: null, source: "default" };
+    }
+    const parsed = JSON.parse(readFileSync(rulesPath, "utf8")) as unknown;
+    if (!isRecord(parsed)) {
+      return { complexPattern: DEFAULT_COMPLEX_PATTERN, routineOverridePattern: null, source: "default" };
+    }
+    const complexList = parsed.complexKeywords === undefined ? [] : sanitizeKeywordList(parsed.complexKeywords);
+    const routineList = parsed.routineOverrides === undefined ? [] : sanitizeKeywordList(parsed.routineOverrides);
+    if (complexList === null || routineList === null) {
+      return { complexPattern: DEFAULT_COMPLEX_PATTERN, routineOverridePattern: null, source: "default" };
+    }
+    const replaceDefault = parsed.replaceDefault === true && complexList.length > 0;
+    const extraComplex = compileLiteralKeywordPattern(complexList);
+    const complexPattern = replaceDefault
+      ? extraComplex!
+      : extraComplex
+        ? new RegExp(`${DEFAULT_COMPLEX_PATTERN.source}|${extraComplex.source}`)
+        : DEFAULT_COMPLEX_PATTERN;
+    const routineOverridePattern = compileLiteralKeywordPattern(routineList);
+    return { complexPattern, routineOverridePattern, source: "file" };
+  } catch {
+    return { complexPattern: DEFAULT_COMPLEX_PATTERN, routineOverridePattern: null, source: "default" };
+  }
+}
 
 type Reservation = {
   id: string;
@@ -90,11 +170,14 @@ export function resolveTaskRoute(task: Task, store: ProactiveStore): RouteDecisi
   if (approved) {
     return { difficulty: "adjudication", reason: "Operator-approved adjudication route.", recoveryUsed, adjudicationApproved: true };
   }
+  const routingRules = loadModelRoutingRules((store as { stateDir?: string } | undefined)?.stateDir);
   const text = words(task);
   const sourceScopeUnknown =
     task.category === "code"
     && (!task.description.trim() || /\b(unknown|tbd|unspecified|figure out|investigate)\b|未知|待定|不明确/.test(text));
-  const structurallyComplex = sourceScopeUnknown || complexPattern.test(text) || (task.plan?.length ?? 0) > 1;
+  const multiStepPlan = (task.plan?.length ?? 0) > 1;
+  const routineOverridden = !sourceScopeUnknown && !multiStepPlan && Boolean(routingRules.routineOverridePattern?.test(text));
+  const structurallyComplex = sourceScopeUnknown || multiStepPlan || (!routineOverridden && routingRules.complexPattern.test(text));
   if (structurallyComplex) {
     return {
       difficulty: "complex",
