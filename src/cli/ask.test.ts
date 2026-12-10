@@ -751,4 +751,43 @@ describe("overload ask core & session re-entry", () => {
       db.close();
     }
   });
+
+  test("5+ options render a CardKit 2.0 select_static dropdown form instead of cramming buttons into one row", async () => {
+    const { db } = createTempDb();
+    const { channel, sent } = createFakeChannel();
+    const now = 1_700_000_000_000;
+
+    try {
+      const dispatched = await runAskCore(
+        {
+          prompt: "现在几点了？",
+          session: "many-opts-1",
+          options: ["1", "2", "3", "4", "5", "6", "7", "8"],
+          noWait: true,
+          timeoutMs: 60_000,
+        },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now,
+        },
+      );
+      expect(dispatched.status).toBe("waiting");
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.decision?.formFields).toHaveLength(1);
+      expect(sent[0]!.decision?.formFields?.[0]?.kind).toBe("select");
+      expect(sent[0]!.decision?.formFields?.[0]?.options).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
+
+      const v2Card = buildOutboundDecisionCardV2(sent[0]!);
+      expect(v2Card).not.toBeNull();
+      const cardJson = JSON.stringify(v2Card);
+      expect(cardJson).toContain('"tag":"select_static"');
+      expect(cardJson).toContain('"kind":"ask_form_submit"');
+      expect(cardJson).toContain('"behaviors":[{"type":"callback"');
+    } finally {
+      db.close();
+    }
+  });
 });

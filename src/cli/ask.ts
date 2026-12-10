@@ -1,10 +1,11 @@
+import { LoggerLevel } from "@larksuiteoapi/node-sdk";
 import type { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { FeishuChannel } from "../adapters/feishu";
 import { flushDeliveriesOp, projectCardsOp } from "../adapters/service-decisions";
 import { ensureAdapterSchema } from "../adapters/store";
-import type { ChannelAdapter } from "../adapters/types";
+import type { ChannelAdapter, DecisionFormField } from "../adapters/types";
 import {
   getAttention,
   supersedeAttentionById,
@@ -315,6 +316,16 @@ export async function runAskCore(options: CliAskOptions, deps: CliAskDeps = {}):
         appSecret: targetInfo.appSecret,
         instanceId: targetInfo.address.instanceId,
         db,
+        sdkOptions: {
+          loggerLevel: LoggerLevel.error,
+          logger: {
+            error: (...args: unknown[]) => console.error(...args),
+            warn: () => {},
+            info: () => {},
+            debug: () => {},
+            trace: () => {},
+          },
+        },
       });
 
     const now = nowFn();
@@ -409,12 +420,20 @@ export async function runAskCore(options: CliAskOptions, deps: CliAskDeps = {}):
       });
       const expiresAt = now + timeoutMs;
       const hasChoices = choiceOptions.length > 0;
-      const requestMethod: "input" | "select" | "confirm" = !hasChoices
-        ? "input"
-        : choiceOptions.length >= 2 && choiceOptions.length <= 4
-          ? "select"
-          : "confirm";
-      // Allow both exact choice button values and freeform Feishu quote-replies.
+      const useDropdownForm = hasChoices && (choiceOptions.length > 4 || choiceOptions.length === 1);
+      const requestMethod: "input" | "select" = !hasChoices ? "input" : "select";
+      const formFields: DecisionFormField[] | undefined = useDropdownForm
+        ? [
+            {
+              name: "answer",
+              label: "请选择",
+              kind: "select",
+              options: [...choiceOptions],
+              required: true,
+            },
+          ]
+        : undefined;
+      // Allow both exact choice button/dropdown values and freeform Feishu quote-replies.
       const targetOptions = hasChoices ? [...choiceOptions, FREEFORM_OPTION] : [FREEFORM_OPTION];
       const cardOptions = hasChoices ? [...choiceOptions] : [FREEFORM_OPTION];
 
@@ -449,6 +468,7 @@ export async function runAskCore(options: CliAskOptions, deps: CliAskDeps = {}):
           from,
           ...(context ? { context } : {}),
           request_method: requestMethod,
+          ...(formFields ? { form_fields: formFields } : {}),
           toolCallId: itemId,
         },
         expiresAt,
@@ -487,6 +507,7 @@ export async function runAskCore(options: CliAskOptions, deps: CliAskDeps = {}):
             from,
             ...(context ? { context } : {}),
             request_method: requestMethod,
+            ...(formFields ? { form_fields: formFields } : {}),
             session_expires_at: sessionExpiresAt,
             target_version: target.targetVersion,
             gate_epoch: target.gateEpoch,
