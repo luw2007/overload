@@ -264,6 +264,7 @@ export function buildOutboundDecisionCardV2(
   const isGate = decision.options.includes("approve") && decision.options.includes("deny");
   if (isGate || decision.itemId.startsWith("grant:")) return null;
 
+  const cardPrompt = decision.detail ? `${decision.title}\n${decision.detail}` : decision.title;
   const extraActionValue: Record<string, unknown> = {
     revision: decision.revision,
     ...(decision.materialFingerprint !== undefined
@@ -271,6 +272,9 @@ export function buildOutboundDecisionCardV2(
       : {}),
     ...(message.address.threadId ? { threadId: message.address.threadId } : {}),
     ...(message.address.rootMessageId ? { rootMessageId: message.address.rootMessageId } : {}),
+    ...(decision.itemId.startsWith("cli-ask:")
+      ? { title: decision.title.slice(0, 80), prompt: cardPrompt.slice(0, 300) }
+      : {}),
   };
   const isTerminal = Boolean(message.terminal) || decision.options.length === 0;
   const cardId = message.replaceCardId ?? `ask:${decision.itemId}`;

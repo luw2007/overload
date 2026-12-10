@@ -231,24 +231,43 @@ export function decisionState(state: string, effectState: string, evidence: Reco
     if (evidence.gate_outcome === "expired" && evidence.superseded_reason === "gate_expired" && effectState === "not_started") return "Expired";
     if (evidence.gate_outcome === "cancelled" && evidence.superseded_reason === "gate_cancelled" && effectState === "not_started") return "Cancelled";
   }
+  if (state === "superseded" && evidence.superseded_reason === "cli_ask_expired") return "已超时";
+  if (state === "superseded" && evidence.superseded_reason === "cli_ask_cancelled") return "已取消";
   if (state === "superseded" && typeof evidence.superseded_reason === "string" && evidence.superseded_reason.startsWith("grant_")) {
     const labels: Record<string, string> = { grant_revoked: "已撤销", grant_cancelled: "已取消", grant_ended: "授权已结束（会话结束或重启）", grant_expired: "授权已过期" };
     return labels[evidence.superseded_reason] ?? "授权已结束";
   }
   if (state === "applying" || effectState === "applying") return "Applying";
   if (effectState === "unknown") return "执行结果未知，请返回原现场核实结果；不要重复执行原决定。";
-  if (effectState === "succeeded") return "Applied";
+  if (effectState === "succeeded") {
+    const effects = Array.isArray(evidence.occurred_effects) ? evidence.occurred_effects : [];
+    for (let i = effects.length - 1; i >= 0; i--) {
+      const rec = effects[i] as { evidence?: { cli_ask_answer?: unknown } } | undefined;
+      if (typeof rec?.evidence?.cli_ask_answer === "string" && rec.evidence.cli_ask_answer.trim()) {
+        return rec.evidence.cli_ask_answer.trim().slice(0, 200);
+      }
+    }
+    return "Applied";
+  }
   if (effectState === "failed") return "Failed";
   if (state === "open" && typeof evidence.grant_kind === "string") return evidence.grant_state === "active" ? "Active（已授权）" : "Awaiting confirmation";
   return state === "open" ? "Awaiting decision" : state;
 }
 
-export function projectCardsOp(db: Database): void {
-  const rows = db
-    .query(
-      "SELECT b.*,c.address FROM channel_card_bindings b JOIN conversations c ON c.id=b.conversation_id",
-    )
-    .all() as {
+export function projectCardsOp(db: Database, itemId?: string): void {
+  const rows = (
+    itemId
+      ? db
+          .query(
+            "SELECT b.*,c.address FROM channel_card_bindings b JOIN conversations c ON c.id=b.conversation_id WHERE b.item_id=?",
+          )
+          .all(itemId)
+      : db
+          .query(
+            "SELECT b.*,c.address FROM channel_card_bindings b JOIN conversations c ON c.id=b.conversation_id",
+          )
+          .all()
+  ) as {
     item_id: string;
     conversation_id: string;
     message_id: string | null;
@@ -294,7 +313,9 @@ export function projectCardsOp(db: Database): void {
           ? { detail: item.impact }
           : item.item_id.startsWith("proactive:")
             ? { detail: item.trigger ? `${item.impact}\n${item.trigger}` : item.impact }
-            : {}),
+            : item.item_id.startsWith("cli-ask:")
+              ? { detail: item.impact }
+              : {}),
         expiresAt: item.expires_at ?? undefined,
       },
     };
@@ -322,12 +343,22 @@ export async function flushDeliveriesOp(
   db: Database,
   channels: ChannelAdapter[],
   isStopping: () => boolean,
+  options?: { itemId?: string },
 ): Promise<void> {
-    const rows = db
-    .query(
-      "SELECT * FROM channel_deliveries WHERE state IN ('pending','retryable') AND next_at<=? ORDER BY rowid LIMIT 25",
-    )
-    .all(Date.now()) as { id: string; conversation_id: string; payload: string; attempts: number }[];
+  const now = Date.now();
+  const rows = (
+    options?.itemId
+      ? db
+          .query(
+            "SELECT * FROM channel_deliveries WHERE state IN ('pending','retryable') AND next_at<=? AND json_extract(payload,'$.decision.itemId')=? ORDER BY rowid LIMIT 25",
+          )
+          .all(now, options.itemId)
+      : db
+          .query(
+            "SELECT * FROM channel_deliveries WHERE state IN ('pending','retryable') AND next_at<=? ORDER BY rowid LIMIT 25",
+          )
+          .all(now)
+  ) as { id: string; conversation_id: string; payload: string; attempts: number }[];
   for (const row of rows) {
     if (isStopping()) break;
     const message = JSON.parse(row.payload) as ChannelMessage;

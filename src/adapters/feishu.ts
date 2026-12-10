@@ -66,6 +66,7 @@ import {
   recordFeishuAmbientOrVipSignal,
   resolveStructuredOutboundCard,
 } from "./feishu-v2-ops";
+import { handleCliAskQuoteReply } from "./feishu-cli-ask";
 import {
   createFeishuBoundThreadLookup,
   createFeishuOutboundLookup,
@@ -544,6 +545,7 @@ export class FeishuChannel implements ChannelAdapter {
         ? `${baseText}\n\n${mediaContext}`
         : mediaContext
       : requiredString(message.content, "content");
+    if (await handleCliAskQuoteReply({ config: this.config, instanceId: this.instanceId, tenantId: identity.tenantId, chatId, address, message, inboundEvent, replyTarget, text: effectiveText, receivedAtMs: receivedAt(message.createTime), addReaction: (mid, emoji) => this.addReaction(mid, emoji), sendNotice: (addr, r, card, fb) => this.sendPlainCardOrFallback(addr, r, card, fb, undefined) })) return;
     try {
       await this.accept({
         kind: "message",

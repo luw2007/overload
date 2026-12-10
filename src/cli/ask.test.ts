@@ -1,0 +1,584 @@
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { tryAnswerCliAskByQuote } from "../adapters/feishu-cli-ask";
+import { buildOutboundDecisionCardV2 } from "../adapters/feishu-v2-ops";
+import { ensureAdapterSchema } from "../adapters/store";
+import type { ChannelAdapter, ChannelAddress, ChannelMessage, DeliveryReceipt } from "../adapters/types";
+import { getAttention } from "../control/store";
+import { openMailbox, writeHumanAnswer } from "../decision-bot/mailbox";
+import {
+  parseAskCliArgs,
+  parseAskDurationMs,
+  runAskCore,
+  type CliAskResolvedTarget,
+} from "./ask";
+
+const tempDirs: string[] = [];
+
+function createTempDb(): { db: Database; dir: string } {
+  const dir = mkdtempSync(join(tmpdir(), "overload-ask-test-"));
+  tempDirs.push(dir);
+  const db = openMailbox(join(dir, "control.db"));
+  ensureAdapterSchema(db);
+  return { db, dir };
+}
+
+function createFakeChannel(instanceId = "inst-1") {
+  const sent: ChannelMessage[] = [];
+  let seq = 0;
+  const channel: ChannelAdapter = {
+    kind: "feishu",
+    instanceId,
+    capabilities: { update: true, actions: true, streamingProgress: false },
+    async start() {},
+    async stop() {},
+    async send(message: ChannelMessage): Promise<DeliveryReceipt> {
+      const { allocateSequence: _fn, ...cloneable } = message;
+      sent.push(structuredClone(cloneable));
+      if (message.replaceMessageId) {
+        return {
+          state: "sent",
+          messageId: message.replaceMessageId,
+          cardId: message.replaceCardId ?? `card_${message.replaceMessageId}`,
+          cardSequence: (message.replaceCardSequence ?? 0) + 1,
+        };
+      }
+      seq += 1;
+      return {
+        state: "sent",
+        messageId: `om_ask_${seq}`,
+        cardId: `card_${seq}`,
+        cardSequence: 0,
+      };
+    },
+  };
+  return { channel, sent };
+}
+
+const DEFAULT_TARGET: CliAskResolvedTarget = {
+  appId: "cli_test_app",
+  appSecret: "sec_test",
+  owner: "ou_owner_1",
+  address: {
+    instanceId: "inst-1",
+    tenantId: "tenant-1",
+    chatId: "oc_dm_owner",
+  },
+};
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("overload ask CLI arg & duration parsing", () => {
+  test("parses durations and flags cleanly", () => {
+    expect(parseAskDurationMs("30s")).toBe(30_000);
+    expect(parseAskDurationMs("10m")).toBe(600_000);
+    expect(parseAskDurationMs("2h")).toBe(7_200_000);
+    expect(() => parseAskDurationMs("abc")).toThrow();
+    expect(() => parseAskDurationMs("100ms")).toThrow();
+
+    const parsed = parseAskCliArgs([
+      "-p",
+      "发不发版？",
+      "--session",
+      "rel-1",
+      "--options",
+      "发,暂缓",
+      "--option",
+      "先压测",
+      "--timeout",
+      "5m",
+      "--json",
+      "--replace",
+    ]);
+    expect(parsed.prompt).toBe("发不发版？");
+    expect(parsed.session).toBe("rel-1");
+    expect(parsed.options).toEqual(["发", "暂缓", "先压测"]);
+    expect(parsed.timeoutMs).toBe(300_000);
+    expect(parsed.json).toBe(true);
+    expect(parsed.replace).toBe(true);
+  });
+});
+
+describe("overload ask core & session re-entry", () => {
+  test("freeform ask sends form card, waits for human answer, resolves attention and patches card", async () => {
+    const { db } = createTempDb();
+    const { channel, sent } = createFakeChannel();
+    let now = 1_700_000_000_000;
+
+    try {
+      const result = await runAskCore(
+        {
+          prompt: "线上 Redis 内存到 90%，扩容还是清 key？",
+          context: "cluster=prod-a, used=91%",
+          session: "redis-incident",
+          from: "ops-script",
+          timeoutMs: 60_000,
+          pollIntervalMs: 10,
+        },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now,
+          sleep: async () => {
+            now += 100;
+            // Simulate Feishu form submit arriving via daemon after card is sent.
+            const item = getAttention(db, "cli-ask:redis-incident:t1")!;
+            const tv = String(item.evidence.target_version);
+            const wrote = writeHumanAnswer(
+              db,
+              "extension",
+              "cli-ask:redis-incident:t1",
+              "先清理过期 key，同时准备扩容工单",
+              DEFAULT_TARGET.owner,
+              now,
+              tv,
+            );
+            expect(wrote.ok).toBe(true);
+          },
+        },
+      );
+
+      expect(result.status).toBe("answered");
+      if (result.status !== "answered") throw new Error("expected answered");
+      expect(result.exitCode).toBe(0);
+      expect(result.session).toBe("redis-incident");
+      expect(result.turn).toBe(1);
+      expect(result.answer).toBe("先清理过期 key，同时准备扩容工单");
+      expect(result.messageId).toBe("om_ask_1");
+      expect(result.rootMessageId).toBe("om_ask_1");
+      expect(result.reattached).toBe(false);
+
+      // 1 initial send + 1 terminal card patch.
+      expect(sent).toHaveLength(2);
+      expect(sent[0]!.decision?.requestMethod).toBe("input");
+      expect(sent[0]!.decision?.detail).toContain("cluster=prod-a");
+      expect(sent[0]!.decision?.detail).toContain("ops-script");
+      const v2Card = buildOutboundDecisionCardV2(sent[0]!);
+      expect(v2Card).not.toBeNull();
+      expect(JSON.stringify(v2Card)).toContain("ask_form_submit");
+
+      // Terminal patch replaces om_ask_1 and displays the submitted answer.
+      expect(sent[1]!.replaceMessageId).toBe("om_ask_1");
+      expect(sent[1]!.terminal).toBe(true);
+      expect(sent[1]!.decision?.state).toBe("先清理过期 key，同时准备扩容工单");
+
+      const finalItem = getAttention(db, "cli-ask:redis-incident:t1")!;
+      expect(finalItem.state).toBe("resolved");
+      expect(finalItem.effect_state).toBe("succeeded");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("options ask renders inline choice card without leaking __freeform__ and supports multi-turn session threading", async () => {
+    const { db } = createTempDb();
+    const { channel, sent } = createFakeChannel();
+    let now = 1_700_000_000_000;
+
+    try {
+      // Turn 1
+      const turn1 = await runAskCore(
+        {
+          prompt: "第一步：发布到哪个环境？",
+          session: "deploy-v2",
+          options: ["staging", "prod"],
+          timeoutMs: 60_000,
+          pollIntervalMs: 10,
+        },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now,
+          sleep: async () => {
+            now += 100;
+            const item = getAttention(db, "cli-ask:deploy-v2:t1")!;
+            writeHumanAnswer(
+              db,
+              "extension",
+              item.item_id,
+              "staging",
+              DEFAULT_TARGET.owner,
+              now,
+              String(item.evidence.target_version),
+            );
+          },
+        },
+      );
+      expect(turn1.status).toBe("answered");
+      if (turn1.status !== "answered") throw new Error("expected turn1 answered");
+      expect(turn1.answer).toBe("staging");
+      expect(sent[0]!.decision?.requestMethod).toBe("select");
+      expect(sent[0]!.decision?.options).toEqual(["staging", "prod"]);
+      expect(sent[0]!.address.rootMessageId).toBeUndefined();
+
+      // Turn 2 in the SAME session threads under Turn 1's rootMessageId!
+      now += 1_000;
+      const turn2 = await runAskCore(
+        {
+          prompt: "第二步：确认回滚窗口（分钟）",
+          session: "deploy-v2",
+          timeoutMs: 60_000,
+          pollIntervalMs: 10,
+        },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now,
+          sleep: async () => {
+            now += 100;
+            const item = getAttention(db, "cli-ask:deploy-v2:t2")!;
+            writeHumanAnswer(
+              db,
+              "extension",
+              item.item_id,
+              "30 分钟",
+              DEFAULT_TARGET.owner,
+              now,
+              String(item.evidence.target_version),
+            );
+          },
+        },
+      );
+
+      expect(turn2.status).toBe("answered");
+      if (turn2.status !== "answered") throw new Error("expected turn2 answered");
+      expect(turn2.turn).toBe(2);
+      expect(turn2.answer).toBe("30 分钟");
+      expect(turn2.messageId).toBe("om_ask_2");
+      expect(turn2.rootMessageId).toBe("om_ask_1");
+
+      // Turn 2's outbound message carries rootMessageId = om_ask_1 to reply in-thread.
+      const turn2Send = sent.find((m) => m.decision?.itemId === "cli-ask:deploy-v2:t2" && !m.replaceMessageId)!;
+      expect(turn2Send.address.rootMessageId).toBe("om_ask_1");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("session re-entry re-attaches without duplicate cards, retrieves pre-answered replies, and enforces --replace on conflict", async () => {
+    const { db } = createTempDb();
+    const { channel, sent } = createFakeChannel();
+    let now = 1_700_000_000_000;
+
+    try {
+      // 1) Dispatch with --no-wait
+      const dispatched = await runAskCore(
+        {
+          prompt: "确认开启灰度？",
+          session: "canary-1",
+          options: ["开启", "暂缓"],
+          noWait: true,
+          timeoutMs: 60_000,
+        },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now,
+        },
+      );
+      expect(dispatched.status).toBe("waiting");
+      expect(sent).toHaveLength(1);
+
+      // 2) Different prompt while open -> fails fast without --replace
+      await expect(
+        runAskCore(
+          {
+            prompt: "换一个完全不同的问题",
+            session: "canary-1",
+            timeoutMs: 60_000,
+          },
+          {
+            db,
+            channel,
+            resolveTarget: () => DEFAULT_TARGET,
+            isDaemonRunning: () => true,
+            now: () => now,
+          },
+        ),
+      ).rejects.toThrow(/already has an open ask/);
+
+      // 3) Human answers while CLI is detached
+      now += 500;
+      const openItem = getAttention(db, "cli-ask:canary-1:t1")!;
+      writeHumanAnswer(
+        db,
+        "extension",
+        openItem.item_id,
+        "开启",
+        DEFAULT_TARGET.owner,
+        now,
+        String(openItem.evidence.target_version),
+      );
+
+      // 4) Re-enter with same session (no -p) -> picks up answer immediately without sending a new card!
+      const reentered = await runAskCore(
+        {
+          session: "canary-1",
+          timeoutMs: 60_000,
+        },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now,
+        },
+      );
+      expect(reentered.status).toBe("answered");
+      if (reentered.status !== "answered") throw new Error("expected answered");
+      expect(reentered.reattached).toBe(true);
+      expect(reentered.answer).toBe("开启");
+      // Only 1 initial create + 1 terminal patch (no duplicate create!)
+      expect(sent.filter((m) => !m.replaceMessageId)).toHaveLength(1);
+
+      // 5) Re-enter again after already consumed -> idempotently returns latest answer
+      const reenteredAgain = await runAskCore(
+        {
+          session: "canary-1",
+          timeoutMs: 60_000,
+        },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now,
+        },
+      );
+      expect(reenteredAgain.status).toBe("answered");
+      if (reenteredAgain.status !== "answered") throw new Error("expected answered");
+      expect(reenteredAgain.answer).toBe("开启");
+      expect(reenteredAgain.reattached).toBe(true);
+
+      // 6) Start Turn 2 with --no-wait, then --replace it with Turn 3
+      now += 1_000;
+      await runAskCore(
+        { prompt: "旧问题", session: "canary-1", noWait: true, timeoutMs: 60_000 },
+        { db, channel, resolveTarget: () => DEFAULT_TARGET, isDaemonRunning: () => true, now: () => now },
+      );
+      now += 1_000;
+      const replaced = await runAskCore(
+        { prompt: "新问题", session: "canary-1", replace: true, noWait: true, timeoutMs: 60_000 },
+        { db, channel, resolveTarget: () => DEFAULT_TARGET, isDaemonRunning: () => true, now: () => now },
+      );
+      expect(replaced.status).toBe("waiting");
+      expect(replaced.turn).toBe(3);
+      expect(getAttention(db, "cli-ask:canary-1:t2")?.state).toBe("superseded");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("timeout and abort cancel cleanly close target, supersede attention, and patch card", async () => {
+    const { db } = createTempDb();
+    const { channel, sent } = createFakeChannel();
+    let now = 1_700_000_000_000;
+
+    try {
+      const timedOut = await runAskCore(
+        {
+          prompt: "超时测试",
+          session: "timeout-1",
+          timeoutMs: 5_000,
+          pollIntervalMs: 10,
+        },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now,
+          sleep: async () => {
+            now += 6_000;
+          },
+        },
+      );
+      expect(timedOut.status).toBe("timeout");
+      expect(timedOut.exitCode).toBe(124);
+      expect(getAttention(db, "cli-ask:timeout-1:t1")?.state).toBe("superseded");
+      expect(sent[1]?.decision?.state).toBe("已超时");
+
+      // Abort (Ctrl-C)
+      const controller = new AbortController();
+      const cancelled = await runAskCore(
+        {
+          prompt: "取消测试",
+          session: "cancel-1",
+          timeoutMs: 60_000,
+          pollIntervalMs: 10,
+        },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now,
+          signal: controller.signal,
+          sleep: async () => {
+            controller.abort();
+          },
+        },
+      );
+      expect(cancelled.status).toBe("cancelled");
+      expect(cancelled.exitCode).toBe(130);
+      expect(getAttention(db, "cli-ask:cancel-1:t1")?.state).toBe("superseded");
+      expect(sent[sent.length - 1]?.decision?.state).toBe("已取消");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("re-entering a nonexistent session without -p fails without creating a phantom work", async () => {
+    const { db } = createTempDb();
+    const { channel } = createFakeChannel();
+    try {
+      await expect(
+        runAskCore(
+          { session: "does-not-exist" },
+          {
+            db,
+            channel,
+            resolveTarget: () => DEFAULT_TARGET,
+            isDaemonRunning: () => true,
+          },
+        ),
+      ).rejects.toThrow(/has no open or answered ask/i);
+      const count = (
+        db.query("SELECT COUNT(*) n FROM control_works WHERE source='cli_ask'").get() as { n: number }
+      ).n;
+      expect(count).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("fails fast when Feishu daemon is not running unless --no-daemon-check", async () => {
+    const { db } = createTempDb();
+    const { channel, sent } = createFakeChannel();
+    try {
+      await expect(
+        runAskCore(
+          { prompt: "测试", session: "offline-1" },
+          {
+            db,
+            channel,
+            resolveTarget: () => DEFAULT_TARGET,
+            isDaemonRunning: () => false,
+          },
+        ),
+      ).rejects.toThrow(/Feishu daemon.*not running/i);
+      expect(sent).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("quote-reply interception resolves open cli-ask card directly and ignores unauthorized or stale replies safely", async () => {
+    const { db, dir } = createTempDb();
+    const { channel } = createFakeChannel();
+    let now = 1_700_000_000_000;
+    const isolatedFeishuConfig = {
+      appId: DEFAULT_TARGET.appId,
+      appSecret: DEFAULT_TARGET.appSecret,
+      instanceId: DEFAULT_TARGET.address.instanceId,
+      db,
+      oauthConfigOptions: { stateDir: dir },
+    };
+
+    try {
+      const dispatched = await runAskCore(
+        {
+          prompt: "请给一段详细方案说明",
+          session: "quote-1",
+          options: ["方案A", "方案B"],
+          noWait: true,
+          timeoutMs: 60_000,
+        },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now,
+        },
+      );
+      expect(dispatched.status).toBe("waiting");
+      const msgId = dispatched.messageId!;
+
+      // Non-owner quote reply is ignored (not intercepted as valid answer).
+      const unauth = tryAnswerCliAskByQuote({
+        db,
+        config: isolatedFeishuConfig,
+        instanceId: DEFAULT_TARGET.address.instanceId,
+        tenantId: DEFAULT_TARGET.address.tenantId,
+        chatId: DEFAULT_TARGET.address.chatId,
+        senderOpenId: "ou_stranger",
+        parentMessageId: msgId,
+        text: "我是路人",
+        receivedAtMs: now + 100,
+      });
+      expect(unauth.kind).toBe("none");
+
+      // Owner quote-reply with custom freeform text succeeds even on an --options ask!
+      const answered = tryAnswerCliAskByQuote({
+        db,
+        config: isolatedFeishuConfig,
+        instanceId: DEFAULT_TARGET.address.instanceId,
+        tenantId: DEFAULT_TARGET.address.tenantId,
+        chatId: DEFAULT_TARGET.address.chatId,
+        senderOpenId: DEFAULT_TARGET.owner,
+        parentMessageId: msgId,
+        text: "用方案A，但把超时调到 30 秒",
+        receivedAtMs: now + 200,
+      });
+      expect(answered).toEqual({ kind: "answered", itemId: "cli-ask:quote-1:t1" });
+
+      // CLI re-enters and consumes the quote-replied answer!
+      const consumed = await runAskCore(
+        { session: "quote-1", timeoutMs: 60_000 },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now + 300,
+        },
+      );
+      expect(consumed.status).toBe("answered");
+      if (consumed.status !== "answered") throw new Error("expected answered");
+      expect(consumed.answer).toBe("用方案A，但把超时调到 30 秒");
+
+      // Another direct quote-reply to the now-resolved card returns stale (so it won't wake pi).
+      const stale = tryAnswerCliAskByQuote({
+        db,
+        config: isolatedFeishuConfig,
+        instanceId: DEFAULT_TARGET.address.instanceId,
+        tenantId: DEFAULT_TARGET.address.tenantId,
+        chatId: DEFAULT_TARGET.address.chatId,
+        senderOpenId: DEFAULT_TARGET.owner,
+        parentMessageId: msgId,
+        text: "再补一句",
+        receivedAtMs: now + 500,
+      });
+      expect(stale.kind).toBe("stale");
+    } finally {
+      db.close();
+    }
+  });
+});

@@ -10,6 +10,7 @@ import {
   isFeishuOwnerAuthorized,
   loadFeishuConfig,
   toFeishuAuthorizationEntries,
+  type FeishuConfigOptions,
 } from "./feishu-config";
 import {
   assertOkResponse,
@@ -59,6 +60,7 @@ export function isFeishuChannelOwnerAuthorized(params: {
   tenantId: string;
   userId: string;
   chatId: string;
+  configOptions?: FeishuConfigOptions | string;
 }): boolean {
   const authFile = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
   if (authFile) {
@@ -84,7 +86,7 @@ export function isFeishuChannelOwnerAuthorized(params: {
       return false;
     }
   }
-  const cfg = loadFeishuConfig();
+  const cfg = loadFeishuConfig(params.configOptions);
   if (!cfg) return false;
   const entries = toFeishuAuthorizationEntries(cfg);
   if (
@@ -108,6 +110,7 @@ export function resolveFeishuChannelOwnerIds(params: {
   instanceId: string;
   tenantId?: string;
   chatId?: string;
+  configOptions?: FeishuConfigOptions | string;
 }): string[] {
   const owners = new Set<string>();
   const authFile = process.env.OVERLOAD_CHANNEL_AUTH_FILE;
@@ -138,7 +141,7 @@ export function resolveFeishuChannelOwnerIds(params: {
       // ignore malformed auth file
     }
   }
-  const cfg = loadFeishuConfig();
+  const cfg = loadFeishuConfig(params.configOptions);
   if (cfg) {
     if (cfg.ownerOpenId?.trim()) owners.add(cfg.ownerOpenId.trim());
     for (const r of toFeishuAuthorizationEntries(cfg)) {
