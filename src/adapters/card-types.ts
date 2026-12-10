@@ -57,6 +57,7 @@ export interface FeishuButtonElement {
   text: FeishuPlainText;
   type?: "default" | "primary" | "danger" | "primary_filled" | "danger_filled" | "laser" | undefined;
   size?: "tiny" | "small" | "medium" | "large" | undefined;
+  disabled?: boolean | undefined;
   action_type?: "link" | "request" | "multi" | "form_submit" | "form_reset" | undefined;
   form_action_type?: "submit" | "reset" | undefined;
   value?: Record<string, unknown> | undefined;
@@ -82,6 +83,7 @@ export interface FeishuSelectStaticElement {
   name: string;
   placeholder?: FeishuPlainText | undefined;
   required?: boolean | undefined;
+  disabled?: boolean | undefined;
   initial_option?: string | undefined;
   options: FeishuSelectOption[];
 }
@@ -91,6 +93,7 @@ export interface FeishuMultiSelectStaticElement {
   name: string;
   placeholder?: FeishuPlainText | undefined;
   required?: boolean | undefined;
+  disabled?: boolean | undefined;
   selected_values?: string[] | undefined;
   options: FeishuSelectOption[];
 }
@@ -102,6 +105,7 @@ export interface FeishuInputElement {
   placeholder?: FeishuPlainText | undefined;
   default_value?: string | undefined;
   required?: boolean | undefined;
+  disabled?: boolean | undefined;
   max_length?: number | undefined;
 }
 

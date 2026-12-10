@@ -564,8 +564,9 @@ export async function dispatchFeishuV2CardAction(params: {
       askId: askId ?? messageId,
       title: storedForm.title,
       prompt: storedForm.prompt,
-      fields: [],
+      fields: storedForm.fields,
       submittedSummary,
+      submittedValues: cleanedFormValue,
       mutSeq: 1,
     });
     await runInBackgroundOrAwait(params.trackBackground, async () => {

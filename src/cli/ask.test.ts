@@ -189,6 +189,10 @@ describe("overload ask core & session re-entry", () => {
       expect(terminalFormJson).toContain("cluster=prod-a");
       expect(terminalFormJson).toContain("ops-script");
       expect(terminalFormJson).toContain("先清理过期 key，同时准备扩容工单");
+      // Original input box and submit button stay in place, pre-filled and disabled!
+      expect(terminalFormJson).toContain('"tag":"input"');
+      expect(terminalFormJson).toContain('"disabled":true');
+      expect(terminalFormJson).toContain('"default_value":"先清理过期 key，同时准备扩容工单"');
       expect(terminalFormJson).toContain('"tag":"hr"');
 
       // Single-turn result also exposes 24h sessionExpiresAt.
@@ -245,15 +249,17 @@ describe("overload ask core & session re-entry", () => {
       expect(sent[0]!.decision?.options).toEqual(["staging", "prod"]);
       expect(sent[0]!.address.rootMessageId).toBeUndefined();
 
-      // Terminal choice card stays on v2 InlineChoiceCard (never falls back to legacy v1 card) and preserves all original options.
+      // Terminal choice card keeps original buttons in disabled state with selected button highlighted!
       const turn1Terminal = sent.find((m) => m.decision?.itemId === "cli-ask:deploy-v2:t1" && Boolean(m.replaceMessageId))!;
       expect(turn1Terminal.decision?.originalOptions).toEqual(["staging", "prod"]);
       const terminalChoiceCard = buildOutboundDecisionCardV2(turn1Terminal);
       expect(terminalChoiceCard).not.toBeNull();
       const terminalChoiceJson = JSON.stringify(terminalChoiceCard);
       expect(terminalChoiceJson).toContain("第一步：发布到哪个环境？");
+      expect(terminalChoiceJson).toContain('"tag":"button"');
+      expect(terminalChoiceJson).toContain('"disabled":true');
       expect(terminalChoiceJson).toContain("✓ staging");
-      expect(terminalChoiceJson).toContain("prod");
+      expect(terminalChoiceJson).toContain('"content":"prod"');
       expect(terminalChoiceJson).toContain('"tag":"hr"');
 
       // Optimistic callback helper also restores full original title, prompt, and options from DB.
@@ -786,6 +792,38 @@ describe("overload ask core & session re-entry", () => {
       expect(cardJson).toContain('"tag":"select_static"');
       expect(cardJson).toContain('"kind":"ask_form_submit"');
       expect(cardJson).toContain('"behaviors":[{"type":"callback"');
+
+      // Answer with "5" and verify terminal dropdown card keeps ALL 1-8 options with initial_option="5" & disabled=true!
+      const openItem = getAttention(db, "cli-ask:many-opts-1:t1")!;
+      writeHumanAnswer(
+        db,
+        "extension",
+        openItem.item_id,
+        "5",
+        DEFAULT_TARGET.owner,
+        now + 100,
+        String(openItem.evidence.target_version),
+      );
+      const answered = await runAskCore(
+        { session: "many-opts-1", timeoutMs: 60_000 },
+        {
+          db,
+          channel,
+          resolveTarget: () => DEFAULT_TARGET,
+          isDaemonRunning: () => true,
+          now: () => now + 200,
+        },
+      );
+      expect(answered.status).toBe("answered");
+      const terminalDropdown = sent.find((m) => m.decision?.itemId === "cli-ask:many-opts-1:t1" && Boolean(m.replaceMessageId))!;
+      const terminalDropdownCard = buildOutboundDecisionCardV2(terminalDropdown);
+      expect(terminalDropdownCard).not.toBeNull();
+      const tdJson = JSON.stringify(terminalDropdownCard);
+      expect(tdJson).toContain('"tag":"select_static"');
+      expect(tdJson).toContain('"disabled":true');
+      expect(tdJson).toContain('"initial_option":"5"');
+      expect(tdJson).toContain('"value":"8"');
+      expect(tdJson).toContain('"content":"已提交"');
     } finally {
       db.close();
     }

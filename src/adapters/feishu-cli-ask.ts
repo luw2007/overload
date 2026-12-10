@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { getAttention, getAttentionMaterial } from "../control/store";
 import { writeHumanAnswer } from "../decision-bot/mailbox";
 import { buildReplyCard } from "./feishu-cardkit";
+import type { FormAskFieldSpec } from "./cards-v2";
 import { extractFormValue } from "./feishu-forms";
 import { actionValue, type FeishuChannelConfig, type FeishuSdkAction, type FeishuSdkMessage } from "./feishu-helpers";
 import {
@@ -10,7 +11,7 @@ import {
 } from "./feishu-proactive-action";
 import type { FeishuInboundEvent } from "./feishu-router";
 import { ensureAdapterSchema } from "./store";
-import type { ChannelAddress } from "./types";
+import type { ChannelAddress, DecisionFormField } from "./types";
 
 export type CliAskQuoteReplyOutcome =
   | { kind: "none" }
@@ -246,25 +247,81 @@ export function resolveCardActionValue(
   return resolveMissingFormActionValue(db, action);
 }
 
+function toFormAskFieldSpecs(
+  rawFields: DecisionFormField[] | undefined,
+  requestMethod: unknown,
+): FormAskFieldSpec[] {
+  if (rawFields?.length) {
+    return rawFields.map((f): FormAskFieldSpec => {
+      if (f.kind === "select") {
+        return {
+          kind: "single_select",
+          name: f.name,
+          label: f.label,
+          placeholder: f.placeholder,
+          required: f.required,
+          initialOption: f.defaultValue,
+          options: (f.options ?? []).map((opt) => ({ label: opt, value: opt })),
+        };
+      }
+      if (f.kind === "multi_select") {
+        return {
+          kind: "multi_select",
+          name: f.name,
+          label: f.label,
+          placeholder: f.placeholder,
+          required: f.required,
+          options: (f.options ?? []).map((opt) => ({ label: opt, value: opt })),
+        };
+      }
+      return {
+        kind: "input",
+        name: f.name,
+        label: f.label,
+        placeholder: f.placeholder,
+        required: f.required,
+        defaultValue: f.defaultValue,
+      };
+    });
+  }
+  if (requestMethod === "input" || requestMethod === "editor") {
+    return [
+      {
+        kind: "input",
+        name: "answer",
+        label: requestMethod === "editor" ? "输入内容" : "回复内容",
+        placeholder: "请输入内容后点击提交…",
+        required: true,
+      },
+    ];
+  }
+  return [];
+}
+
 /**
- * Loads the authoritative historical title, prompt, and option list from `control_attention`
- * so optimistic card updates append status onto the full original card instead of overwriting it.
+ * Loads the authoritative historical title, prompt, options, and form fields from `control_attention`
+ * so optimistic card updates preserve original controls in disabled+selected state instead of overwriting them.
  */
 export function resolveStoredCardContent(
   db: Database | undefined,
   itemId: string | undefined,
   fallback: { title: string; prompt: string; options?: string[] },
-): { title: string; prompt: string; options: string[] } {
+): { title: string; prompt: string; options: string[]; fields: FormAskFieldSpec[] } {
   if (db && itemId) {
     try {
       const item = getAttention(db, itemId);
       if (item) {
         const prompt = item.impact ? `${item.conclusion}\n${item.impact}` : item.conclusion;
         const options = item.options.filter((o) => o !== "__freeform__");
+        const rawFields = Array.isArray(item.evidence.form_fields)
+          ? (item.evidence.form_fields as DecisionFormField[])
+          : undefined;
+        const fields = toFormAskFieldSpecs(rawFields, item.evidence.request_method);
         return {
           title: item.conclusion || fallback.title,
           prompt: prompt || fallback.prompt,
           options: options.length > 0 ? options : (fallback.options ?? []),
+          fields,
         };
       }
     } catch {}
@@ -273,5 +330,6 @@ export function resolveStoredCardContent(
     title: fallback.title,
     prompt: fallback.prompt,
     options: fallback.options ?? [],
+    fields: [],
   };
 }
