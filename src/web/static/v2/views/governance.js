@@ -26,11 +26,11 @@ const SENSITIVE_QUERY_KEYS = new Set([
 ]);
 
 const DEFAULT_BREAKER_GATES = Object.freeze([
-  { id: "gate1_rigid_upcoming_bypass", label: "Gate 1 · 刚性 UPCOMING 直通" },
-  { id: "gate2_quiet_hours", label: `Gate 2 · 静默时段 (${QUIET_HOURS_WINDOW})` },
-  { id: "gate3_pending_gate_backpressure", label: "Gate 3 · 待批门禁背压" },
-  { id: "gate4_daily_budget_interval", label: "Gate 4 · 当日配额与最小间隔" },
-  { id: "gate5_dedup_cooldown", label: "Gate 5 · 去重冷却窗口" },
+  { id: "gate1_rigid_upcoming_bypass", label: "规则 1 · 定时提醒直通" },
+  { id: "gate2_quiet_hours", label: `规则 2 · 静默时段 (${QUIET_HOURS_WINDOW})` },
+  { id: "gate3_pending_gate_backpressure", label: "规则 3 · 待批审批积压" },
+  { id: "gate4_daily_budget_interval", label: "规则 4 · 当日配额与最小间隔" },
+  { id: "gate5_dedup_cooldown", label: "规则 5 · 去重冷却窗口" },
 ]);
 
 const OUTCOME_SYMBOLS = Object.freeze({
@@ -378,7 +378,7 @@ function renderExecutionFabricSectionVNode(fabric) {
     h(
       "header",
       { class: "v2-gov-section__head" },
-      h("h3", null, "执行底座三正交支柱（Agent Harness · Model 路由 · 本地工地）"),
+      h("h3", null, "运行环境（Agent 工具 · 模型与配额 · 本地目录）"),
       h("span", { class: "v2-badge" }, `${harnesses.filter((x) => x.installed).length}/${harnesses.length} Harness 已装`),
       h("span", { class: "v2-badge v2-badge--muted" }, `${workspaces.length} 本地工作区`),
       h("span", { class: "v2-badge v2-badge--muted" }, `${liveSessions.length} 会话`),
@@ -423,7 +423,7 @@ function renderExecutionFabricSectionVNode(fabric) {
                 h(
                   "span",
                   { class: `v2-badge v2-badge--${routing.highLock?.active ? "warning" : "ok"}` },
-                  routing.highLock?.active ? `高锁占用中 (${routing.highLock.runId || "active"})` : "High-Lock 空闲",
+                  routing.highLock?.active ? `高配额并发锁占用中 (${routing.highLock.runId || "active"})` : "高配额并发锁空闲",
                 ),
               ),
               h(
@@ -445,7 +445,7 @@ function renderExecutionFabricSectionVNode(fabric) {
       h(
         "div",
         { class: "v2-fabric-card" },
-        h("h4", null, "本地运行与 Worktree 工地"),
+        h("h4", null, "本地 Worktree 目录"),
         workspaces.length > 0
           ? h(
               "ul",

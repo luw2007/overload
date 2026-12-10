@@ -440,7 +440,7 @@ export function bootWorkbench({
       if (cmd.action === "clear-chips") {
         const chips = chipBus.getChips();
         chipBus.clear();
-        for (const { id } of chips) api.deleteSelectionChip(id).catch((err) => showToast(`清空芯片失败：${errorText(err, "请求异常")}`));
+        for (const { id } of chips) api.deleteSelectionChip(id).catch((err) => showToast(`清空引用失败：${errorText(err, "请求异常")}`));
       }
     }
   }
@@ -570,7 +570,7 @@ export function bootWorkbench({
         const chipId = target.dataset.chipId;
         chipBus.removeChip(chipId);
         api.deleteSelectionChip(chipId).catch((err) => {
-          showToast(`移除芯片同步失败：${errorText(err, "请求异常")}`);
+          showToast(`移除引用同步失败：${errorText(err, "请求异常")}`);
         });
       } else if (workstreamCtrl.handleClick(action, target)) {
         return;

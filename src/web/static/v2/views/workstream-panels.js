@@ -436,7 +436,7 @@ export function renderSessionsSubViewVNode(sessions = [], activeTopic = null, ha
       { class: "v2-subview-stack", "data-subview-panel": "sessions" },
       handoffBar,
       handoffCards,
-      h("p", { class: "v2-empty" }, "暂无绑定的本地算力会话（Session）"),
+      h("p", { class: "v2-empty" }, "暂无关联的本地会话"),
     );
   }
   return h(
@@ -520,7 +520,7 @@ export function renderWorkSummaryCardVNode(activeTopic, workDetail, contractEdit
     h(
       "div",
       { class: "v2-work-meta-card__head" },
-      h("h3", null, "契约与执行底座"),
+      h("h3", null, "目标与运行环境"),
       activeTopic.contractRevision ? h("span", { class: "v2-badge" }, `r${activeTopic.contractRevision}`) : null,
       activeTopic.state ? h("span", { class: "v2-badge v2-badge--muted" }, activeTopic.state) : null,
       !locked

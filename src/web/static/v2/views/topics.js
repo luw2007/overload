@@ -156,7 +156,7 @@ function renderWriteLockBadgeVNode(topic) {
         "data-write-lock": "locked",
         "data-allow-agent-writes": "false",
       },
-      "INV-05 归档写锁 · 只读",
+      "已归档 · 只读",
     );
   }
   return h(
@@ -387,7 +387,7 @@ function renderCenterPaneVNode(activeTopic, timeline = [], workDetail = null, ac
           ? h("button", { type: "button", class: "v2-btn--ghost", "data-action": "open-topic-memory", "data-topic-id": activeTopic.topicId || activeTopic.id }, "记忆文档 →")
           : null,
         !locked
-          ? h("button", { type: "button", class: "v2-btn--ghost", "data-action": "archive-work", "data-work-id": activeTopic.id }, "归档锁写")
+          ? h("button", { type: "button", class: "v2-btn--ghost", "data-action": "archive-work", "data-work-id": activeTopic.id }, "归档为只读")
           : null,
       ),
     ),
@@ -429,7 +429,7 @@ function renderCenterPaneVNode(activeTopic, timeline = [], workDetail = null, ac
       ? h(
           "div",
           { class: "v2-lock-banner", "data-write-lock-banner": "true" },
-          "该专题已触发 INV-05 归档写锁（allow_agent_writes = false），已禁止 Agent 继续写入。",
+          "该专题已归档为只读，已禁止 Agent 继续修改。",
         )
       : null,
     bodyNode,
@@ -471,7 +471,7 @@ function renderRightPaneVNode(activeTopic, evidence, selectedText = "", chips = 
         "data-topic-id": topicId,
         disabled: !activeTopic || atCap,
       },
-      atCap ? `芯片已满 (${MAX_SELECTION_CHIPS}/${MAX_SELECTION_CHIPS})` : "一键捕获选区 <mention>",
+      atCap ? `引用已满 (${MAX_SELECTION_CHIPS}/${MAX_SELECTION_CHIPS})` : "加入引用片段",
     ),
     h("span", { class: "v2-chip-count", "data-chip-count": String(chips.length) }, `已捕获 ${chips.length}/${MAX_SELECTION_CHIPS}`),
     selectedText
@@ -486,8 +486,8 @@ function renderRightPaneVNode(activeTopic, evidence, selectedText = "", chips = 
       "aside",
       { class: "v2-topics-pane v2-topics-pane--right", "data-pane": "topics-evidence", "data-readonly": "true" },
       metaCard,
-      h("header", { class: "v2-pane-head" }, h("h2", null, "EvidenceEnvelope 证据摘要"), h("span", { class: "v2-badge" }, "只读")),
-      h("p", { class: "v2-empty" }, "当前专题暂无绑定证据信封"),
+      h("header", { class: "v2-pane-head" }, h("h2", null, "来源证据"), h("span", { class: "v2-badge" }, "只读")),
+      h("p", { class: "v2-empty" }, "当前专题暂无关联证据"),
       captureBar,
     );
   }
@@ -503,7 +503,7 @@ function renderRightPaneVNode(activeTopic, evidence, selectedText = "", chips = 
     h(
       "header",
       { class: "v2-pane-head" },
-      h("h2", null, "EvidenceEnvelope 证据摘要"),
+      h("h2", null, "来源证据"),
       h("span", { class: "v2-badge", "data-readonly-badge": "true" }, "只读"),
       evidence.truncated ? h("span", { class: "v2-badge v2-badge--warning" }, "已截断") : null,
     ),
@@ -546,7 +546,7 @@ function renderFloatingSelectionPopoverVNode(popover, activeTopic, chipsCount) {
       class: "v2-selection-popover",
       "data-component": "selection-popover",
       role: "toolbar",
-      "aria-label": "选区捕获芯片",
+      "aria-label": "加入引用片段",
       style: { left: `${x}px`, top: `${y}px` },
     },
     h("span", { class: "v2-selection-popover__preview" }, truncateSnippet(popover.text, CHIP_LABEL_MAX_CHARS)),
@@ -559,7 +559,7 @@ function renderFloatingSelectionPopoverVNode(popover, activeTopic, chipsCount) {
         "data-topic-id": popover.topicId || activeTopic?.id || "",
         disabled: atCap,
       },
-      atCap ? `已达上限 (${MAX_SELECTION_CHIPS})` : "+ 捕获芯片",
+      atCap ? `已达上限 (${MAX_SELECTION_CHIPS})` : "+ 加入引用",
     ),
   );
 }

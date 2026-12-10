@@ -289,9 +289,9 @@ describe("v2/views/focus: keyboard workflow state machine & rendering", () => {
     expect(html).toContain('data-section="gate"');
     expect(html).toContain('data-section="now"');
     expect(html).toContain('data-section="upcoming"');
-    expect(html).toContain("待批高危门禁");
+    expect(html).toContain("高风险审批");
     expect(html).toContain("等待你介入");
-    expect(html).toContain("刚性 UPCOMING 提醒");
+    expect(html).toContain("定时提醒");
     expect(html).toContain('data-item-id="gate-1"');
     expect(html).toContain('data-focused="true"');
     expect(html).toContain('data-focus-detail="gate-1"');
@@ -360,14 +360,14 @@ describe("v2/views/topics: 3-pane rendering, INV-05 write-lock, Feishu anchors &
     expect(html).toContain("omt_11223344");
     expect(html).toContain('data-write-lock="locked"');
     expect(html).toContain('data-allow-agent-writes="false"');
-    expect(html).toContain("INV-05 归档写锁");
+    expect(html).toContain("已归档 · 只读");
     expect(html).toContain('data-write-lock-banner="true"');
     expect(html).toContain('data-write-lock="open"');
 
     // Timeline + EvidenceEnvelope + one-click capture button
     expect(html).toContain("完成灰度放量 20%");
     expect(html).toContain("收到飞书结论回流");
-    expect(html).toContain("EvidenceEnvelope 证据摘要");
+    expect(html).toContain("来源证据");
     expect(html).toContain("abcdef0123456789");
     expect(html).toContain('data-action="capture-selection-chip"');
     expect(html).toContain('data-chip-count="1"');

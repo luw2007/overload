@@ -304,7 +304,7 @@ export function createWorkstreamController({
       api
         .archiveWork(target.dataset.workId)
         .then(() => {
-          showToast("已归档并触发 INV-05 写锁", { tone: "ok" });
+          showToast("已归档为只读（禁止 Agent 修改）", { tone: "ok" });
           return refreshTopics();
         })
         .catch((err) => showToast(`归档失败：${errorText(err, "请求异常")}`));

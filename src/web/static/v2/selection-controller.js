@@ -49,13 +49,13 @@ export function createSelectionController({
         chipBus.syncFromServer(res.chips.map(mapServerChip));
       }
     } catch (err) {
-      refreshError(err, "同步选区芯片失败", refreshSelectionChips);
+      refreshError(err, "同步引用片段失败", refreshSelectionChips);
     }
   }
 
   async function handleCaptureSelection(topicId) {
     if (chipBus.size >= MAX_SELECTION_CHIPS) {
-      showToast(`选区芯片已达上限（最多 ${MAX_SELECTION_CHIPS} 枚），请先移除或清空后再捕获`, { tone: "warn" });
+      showToast(`引用片段已达上限（最多 ${MAX_SELECTION_CHIPS} 条），请先移除或清空后再添加`, { tone: "warn" });
       return;
     }
     const shell = getShellState();
@@ -84,7 +84,7 @@ export function createSelectionController({
         chipBus.addChip(serverChip);
       }
     } catch (err) {
-      showToast(`保存选区芯片失败：${errorText(err, "请求异常")}`, {
+      showToast(`保存引用片段失败：${errorText(err, "请求异常")}`, {
         retry: () => void handleCaptureSelection(topicId),
       });
     }
@@ -99,16 +99,16 @@ export function createSelectionController({
       (shell.activeTab === "topics" && shell.activeTargetId) ||
       chips.find((c) => c.sourcePane === "topics" && c.topicId)?.topicId ||
       list[0]?.id;
-    if (!topicId) return showToast("请先选择一个专题，再组合发送芯片", { tone: "warn" });
+    if (!topicId) return showToast("请先选择一个专题，再组合发送引用片段", { tone: "warn" });
     if (shell.activeTab !== "topics") setTab("topics", topicId);
     try {
       const composed = await api.composeSelection({ chipIds: chips.map((c) => c.id) });
       if (!composed?.composedText) return;
       await api.continueTopic(topicId, { prompt: composed.composedText });
-      showToast("已将组合芯片发送至专题继续推进", { tone: "ok" });
+      showToast("已将组合引用片段发送至专题继续推进", { tone: "ok" });
       if (getShellState().activeTab === "topics") void refreshTopics();
     } catch (err) {
-      showToast(`组合发送芯片失败：${errorText(err, "请求异常")}`, {
+      showToast(`组合发送引用片段失败：${errorText(err, "请求异常")}`, {
         retry: () => void handleComposeChips(),
       });
     }

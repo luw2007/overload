@@ -38,9 +38,9 @@ const BUCKET_META = Object.freeze({
 
 const SECTION_META = Object.freeze({
   gate: Object.freeze({
-    title: "待批高危门禁",
-    badge: "高危审批",
-    emptyText: "当前无待批高危门禁",
+    title: "高风险审批",
+    badge: "需审批",
+    emptyText: "当前无待处理的高风险审批",
   }),
   now: Object.freeze({
     title: "Now 挂起会话",
@@ -48,9 +48,9 @@ const SECTION_META = Object.freeze({
     emptyText: "当前无挂起会话",
   }),
   upcoming: Object.freeze({
-    title: "刚性 UPCOMING 提醒",
-    badge: "刚性日程",
-    emptyText: "当前无刚性提醒",
+    title: "定时提醒",
+    badge: "定时日程",
+    emptyText: "当前无定时提醒",
   }),
 });
 
