@@ -353,7 +353,7 @@ describe("plugins unified platform UI helpers", () => {
       manifestPath: "/tmp/plugins/invest.json",
       manifest: {
         id: "invest",
-        name: "Offer Stock Quant & Research",
+        name: "Demo Stock Quant & Research",
         version: "2.0.0",
         description: "Multi-market stock quant",
         cwd: "/Users/example/plugins/invest",

@@ -352,7 +352,7 @@ describe("UnifiedWorkRepository direct multi-turn conversation & confirmed hando
       TopicsViewVNode({ works: [work], activeTopicId: work.id, workDetail: detail, activeSubView: "conversations" }),
     );
     expect(convHtml).toContain(`data-full-id="${longOm}"`);
-    expect(convHtml).toContain("飞书 · …1d516b");
+    expect(convHtml).toContain("飞书 · …111111");
     expect(convHtml).toContain('data-action="copy-anchor"');
     expect(convHtml).toContain('data-truncated="true"');
     expect(convHtml).toContain("展开完整输出（共 24 行）");
