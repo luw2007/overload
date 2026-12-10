@@ -34,7 +34,6 @@ async function until(predicate: () => boolean, timeout: number, description: str
 }
 
 async function smoke(phase?: typeof phases[number]) {
-  if (!Bun.which('pi')) throw new Error('Harness cleanup smoke requires actual pi on PATH');
   const fixture = mkdtempSync(join(tmpdir(), 'overload-cleanup-fixture-'));
   const agent = join(fixture, 'agent'); mkdirSync(agent);
   writeFileSync(join(agent, 'models.json'), JSON.stringify({ providers: { 'cleanup-smoke': {
@@ -177,7 +176,7 @@ async function smoke(phase?: typeof phases[number]) {
   }
 }
 
-describe('browser harness private startup cleanup', () => {
+describe.skipIf(!Bun.which('pi'))('browser harness private startup cleanup', () => {
   for (const phase of phases) test(`cleans injected ${phase} failure`, () => smoke(phase), 90_000);
   test('SIGTERM stops interactive harness and real no-prompt child', () => smoke(), 90_000);
 });
