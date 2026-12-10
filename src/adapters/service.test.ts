@@ -391,7 +391,7 @@ test("terminal completion before reaction acknowledgement converges to DONE", as
    kind: "completed",
   });
   await h.service.tick();
-  expect(reactions).toEqual(["GoGoGo", "GoGoGo", "remove:reaction-id", "DONE"]);
+  expect(reactions).toEqual(["GoGoGo", "GoGoGo", "DONE", "remove:reaction-id"]);
   expect(
    h.db.query("SELECT reaction_state FROM conversation_turns").get(),
   ).toEqual({ reaction_state: "done" });

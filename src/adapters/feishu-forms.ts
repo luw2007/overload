@@ -23,18 +23,72 @@ export function extractFormValue(raw: unknown): Record<string, unknown> | undefi
   return fv as Record<string, unknown>;
 }
 
-export function decodeFormAnswer(formValue: Record<string, unknown>): string | null {
-  const hasValue = Object.values(formValue).some((v) =>
+export const DEFAULT_FORM_SUBMIT_BUTTON_NAMES: readonly string[] = [
+  "submit_ask_form_btn",
+  "ask_form_submit_btn",
+  "submit_form",
+  "btn_submit_form",
+  "submit",
+];
+
+/** Strips Feishu-echoed form submit button keys from `form_value` before decoding. */
+export function stripSubmitButtonEcho(
+  rawFormValue: Record<string, unknown>,
+  submitButtonNames: readonly string[] = DEFAULT_FORM_SUBMIT_BUTTON_NAMES,
+): Record<string, unknown> {
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(rawFormValue)) {
+    if (!submitButtonNames.includes(key)) {
+      cleaned[key] = value;
+    }
+  }
+  return cleaned;
+}
+
+export function formatFormSummary(
+  rawFormValue: Record<string, unknown>,
+  submitButtonNames: readonly string[] = DEFAULT_FORM_SUBMIT_BUTTON_NAMES,
+): string {
+  const cleaned = stripSubmitButtonEcho(rawFormValue, submitButtonNames);
+  const entries = Object.entries(cleaned)
+    .map(([key, value]) => {
+      if (typeof value === "string") {
+        const trimmed = value.trim();
+        return trimmed ? `${key}: ${trimmed}` : null;
+      }
+      if (Array.isArray(value)) {
+        const joined = value.map((item) => String(item).trim()).filter(Boolean).join(", ");
+        return joined ? `${key}: ${joined}` : null;
+      }
+      if (value !== undefined && value !== null) {
+        return `${key}: ${String(value)}`;
+      }
+      return null;
+    })
+    .filter((item): item is string => Boolean(item));
+  if (entries.length === 0) return "已提交";
+  if (entries.length === 1 && Object.keys(cleaned)[0] === "answer") {
+    return entries[0]!.replace(/^answer:\s*/, "");
+  }
+  return entries.join("；");
+}
+
+export function decodeFormAnswer(
+  formValue: Record<string, unknown>,
+  submitButtonNames: readonly string[] = DEFAULT_FORM_SUBMIT_BUTTON_NAMES,
+): string | null {
+  const cleaned = stripSubmitButtonEcho(formValue, submitButtonNames);
+  const hasValue = Object.values(cleaned).some((v) =>
     typeof v === "string" ? v.trim().length > 0 : Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null,
   );
   if (!hasValue) return null;
-  const keys = Object.keys(formValue);
+  const keys = Object.keys(cleaned);
   if (keys.length === 1 && keys[0] === "answer") {
-    const raw = formValue.answer;
+    const raw = cleaned.answer;
     if (typeof raw === "string") return raw.trim();
     if (Array.isArray(raw) && typeof raw[0] === "string") return raw[0].trim();
   }
-  return JSON.stringify(formValue);
+  return JSON.stringify(cleaned);
 }
 
 export function buildCollapsibleDetailElement(detail: string, title = "展开详情 / 证据"): Record<string, unknown> {

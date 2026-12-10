@@ -1,6 +1,8 @@
 import { Database } from "bun:sqlite";
 import { CARDKIT_MAX_CONTENT_BYTES, OVERFLOW_NOTICE, splitCardChunks, utf8ByteLength } from "./feishu-cardkit";
 import { replyAnchor } from "./feishu-helpers";
+import type { FeishuTransportPort } from "./feishu-ports";
+import { DEFAULT_PROGRESS_GATE_DELAY_MS, ProgressCardGate } from "./feishu-thread-tx";
 import {
   allocateProgressCardSequence,
   beginProgressCreate,
@@ -280,6 +282,56 @@ async function patchProgressCard(
   }
 }
 
+const progressGatesByDb = new WeakMap<Database, Map<string, ProgressCardGate>>();
+
+const NOOP_GATE_TRANSPORT: FeishuTransportPort = {
+  async sendCard() {
+    throw new Error("progress_gate_transport_unused");
+  },
+  async replyCard() {
+    throw new Error("progress_gate_transport_unused");
+  },
+  async patchCard() {
+    throw new Error("progress_gate_transport_unused");
+  },
+  async recallMessage() {
+    throw new Error("progress_gate_transport_unused");
+  },
+  async getChatInfo() {
+    return null;
+  },
+};
+
+function getOrCreateProgressGate(
+  db: Database,
+  row: ProgressRow,
+  view: ProgressView,
+  clock: () => number,
+): ProgressCardGate {
+  let map = progressGatesByDb.get(db);
+  if (!map) {
+    map = new Map<string, ProgressCardGate>();
+    progressGatesByDb.set(db, map);
+  }
+  const existing = map.get(row.turn_id);
+  if (existing) return existing;
+  const turn = db
+    .query("SELECT created_at, started_at FROM conversation_turns WHERE id=?")
+    .get(row.turn_id) as { created_at: number; started_at: number | null } | null;
+  const startedAtMs = turn?.started_at ?? turn?.created_at ?? row.created_at;
+  const gate = new ProgressCardGate({
+    transport: NOOP_GATE_TRANSPORT,
+    target: { kind: "chat", chatId: row.conversation_id },
+    cardId: `progress:${row.turn_id}`,
+    title: view.title,
+    delayMs: DEFAULT_PROGRESS_GATE_DELAY_MS,
+    startedAtMs,
+    now: clock,
+  });
+  map.set(row.turn_id, gate);
+  return gate;
+}
+
 export async function flushProgressOp(ctx: ProgressFlushContext): Promise<void> {
   const rank = (view: ProgressView) => (view.terminal ? 0 : view.state === "stale" ? 1 : 2);
   const due = listDueProgress(ctx.db, ctx.clock(), ctx.silentTurn, 200)
@@ -291,13 +343,34 @@ export async function flushProgressOp(ctx: ProgressFlushContext): Promise<void> 
     if (ctx.isStopping()) break;
     const now = ctx.clock();
     const channel = ctx.channels.find((c) => c.instanceId === row.channel_instance_id);
-    if (row.create_state === "none" ? !channel?.createProgress : !channel?.updateProgress) continue;
+    if (!channel || (row.create_state === "none" ? !channel.createProgress : !channel.updateProgress)) continue;
     const outRow = channel.capabilities.streamingProgress
       ? (ctx.db
           .query("SELECT LENGTH(COALESCE(output,'')) len FROM conversation_turns WHERE id=?")
           .get(row.turn_id) as { len: number } | null)
       : null;
     const hasNewOutput = Boolean(channel.capabilities.streamingProgress) && (outRow?.len ?? 0) > row.streamed_output_len;
+    if (row.create_state === "none" && !hasNewOutput) {
+      // INV-04: Enforce ProgressCardGate 10s delay; short turns (<10s) emit zero progress cards.
+      const gate = getOrCreateProgressGate(ctx.db, row, view, ctx.clock);
+      if (view.terminal) {
+        await gate.finish({
+          phase: view.state === "failed" ? "failed" : view.state === "cancelled" ? "cancelled" : "completed",
+          currentStep: view.summary,
+          nowMs: now,
+        });
+        progressGatesByDb.get(ctx.db)?.delete(row.turn_id);
+        continue;
+      }
+      const elapsed = gate.elapsedMs(now);
+      if (elapsed < DEFAULT_PROGRESS_GATE_DELAY_MS) {
+        const suppressed = await gate.update({ phase: "running", currentStep: view.summary, nowMs: now });
+        if (suppressed.action === "suppressed") {
+          minRetryDelayMs = Math.min(minRetryDelayMs, Math.max(10, DEFAULT_PROGRESS_GATE_DELAY_MS - elapsed));
+          continue;
+        }
+      }
+    }
     if (row.create_state === "sent") {
       const remaining = progressThrottleRemainingMs(ctx, row, view, now, hasNewOutput);
       if (remaining > 0) {
@@ -308,6 +381,9 @@ export async function flushProgressOp(ctx: ProgressFlushContext): Promise<void> 
     if (!progressBudgetOpen(ctx, now)) break;
     if (row.create_state === "none") await createProgressCard(ctx, channel!, row, view, now);
     else await patchProgressCard(ctx, channel!, row, view, now);
+    if (view.terminal) {
+      progressGatesByDb.get(ctx.db)?.delete(row.turn_id);
+    }
   }
   if (Number.isFinite(minRetryDelayMs) && !ctx.isStopping()) {
     ctx.scheduleFlush?.(Math.max(10, minRetryDelayMs));

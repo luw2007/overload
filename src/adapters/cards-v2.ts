@@ -89,6 +89,8 @@ export interface ThreadContractCardM1Input {
   cardId: string;
   topicId: string;
   workId?: string | undefined;
+  rootMessageId?: string | undefined;
+  threadId?: string | undefined;
   title: string;
   workspacePath: string;
   branchName?: string | undefined;
@@ -135,6 +137,8 @@ export function buildThreadContractCardM1(input: ThreadContractCardM1Input): Fei
     cardId: input.cardId,
     topicId: input.topicId,
     ...(input.workId ? { workId: input.workId } : {}),
+    ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+    ...(input.threadId ? { threadId: input.threadId } : {}),
     mutationKey: mutKey,
   };
   elements.push(
@@ -352,6 +356,7 @@ export interface SecurityGateCardV2Input {
   state?: "open" | "applying" | "resolved" | "denied" | "expired" | "cancelled" | undefined;
   receiptStage?: SecurityReceiptStage | undefined;
   allowSessionDirectoryGrant?: boolean | undefined;
+  highRiskExternalWrite?: boolean | undefined;
   externalMessageId?: string | undefined;
   messageRecalled?: boolean | undefined;
   mutSeq?: number | undefined;
@@ -388,11 +393,19 @@ export function buildSecurityGateCardV2(input: SecurityGateCardV2Input): FeishuC
     ? input.evidenceDetails.map(l => `- ${escapeCardMarkdown(l)}`).join("\n")
     : escapeCardMarkdown(String(input.evidenceDetails));
 
+  const isHighRiskExternalWrite =
+    input.highRiskExternalWrite === true ||
+    Boolean(input.externalMessageId) ||
+    /(external_write|external_message|send_message|post_|delete_|deploy|push|publish|外发|外部写|高危外部)/i.test(
+      `${input.title} ${input.humanConclusion} ${input.canonicalTarget}`,
+    );
+  const autoExpandEvidence = stale || isHighRiskExternalWrite;
+
   const elements: FeishuCardV2Element[] = [
     md(summary),
     {
       tag: "collapsible_panel",
-      expanded: false,
+      expanded: autoExpandEvidence,
       header: { title: plain("🔍 展开查看门禁证据与摘要指纹"), vertical_align: "center" },
       elements: [
         md(
@@ -635,7 +648,6 @@ export function buildFormAskCardV2(input: FormAskCardV2Input): FeishuCardV2 {
       action_type: "form_submit",
       form_action_type: "submit",
       value: payload,
-      behaviors: [{ type: "callback", value: payload }],
     });
 
     const cleanFormId = input.cardId.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 32) || "default";

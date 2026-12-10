@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { ProactiveStore } from "../proactive/store";
 import { SignalTriageRuleStore } from "../proactive/triage-rules";
 import { issueExchangeTicket } from "../web/auth-tickets";
 import { enforceCardByteBudget } from "./card-budget";
@@ -13,11 +14,22 @@ import {
   type FeishuCardV2,
 } from "./card-types";
 import {
+  buildFormAskCardV2,
+  buildInlineChoiceCardV2,
+  buildThreadContractCardM1,
+} from "./cards-v2";
+import {
   assertOkResponse,
   toastResponse,
   type FeishuCardCallbackResponse,
 } from "./feishu-cardkit";
 import { loadFeishuConfig } from "./feishu-config";
+import {
+  decodeFormAnswer,
+  extractFormValue,
+  formatFormSummary,
+  stripSubmitButtonEcho,
+} from "./feishu-forms";
 import {
   receivedAt,
   requiredString,
@@ -298,7 +310,68 @@ export async function executeFeishuTriageNow(params: {
   return { card, summary };
 }
 
-/** Dispatches V2 card action callbacks (security_gate_decision, revoke_external_message, triage_now, undo/mutation_receipt). Returns null if not handled. */
+function mapDecisionAcceptErrorToToast(error: unknown): FeishuCardCallbackResponse | null {
+  const code = error instanceof Error ? error.message : String(error);
+  if (code === "decision_owner_mismatch") {
+    return toastResponse("warning", "仅会话 Owner 可以提交决定。");
+  }
+  if (
+    code === "stale_decision" ||
+    code === "stale attention revision" ||
+    code === "target_version_mismatch" ||
+    code === "decision_material_unavailable" ||
+    code === "decision_card_mismatch" ||
+    code === "decision_conversation_mismatch"
+  ) {
+    return toastResponse("warning", "该决定已更新或失效，请刷新后查看当前状态。");
+  }
+  if (code === "already_consumed" || code === "expired" || code === "owner_conflict") {
+    return toastResponse(
+      "info",
+      code === "already_consumed"
+        ? "该决定已在其他入口被记录，本次回答不会重复生效。"
+        : code === "expired"
+          ? "该决定已过期，本次回答不会生效。"
+          : "该决定由其他入口持有，本次回答不会生效。",
+    );
+  }
+  if (code === "invalid_option") {
+    return toastResponse("warning", "不支持的选项，请刷新卡片后重试。");
+  }
+  return null;
+}
+
+function parseOptionalRevision(value: Record<string, unknown>): number | null {
+  const raw = value.revision ?? value.targetVersion;
+  if (typeof raw === "number" && Number.isSafeInteger(raw)) return raw;
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (Number.isSafeInteger(parsed)) return parsed;
+  }
+  return null;
+}
+
+function runInBackgroundOrAwait(
+  trackBackground: ((task: Promise<void>) => void) | undefined,
+  work: () => Promise<void>,
+): Promise<void> | void {
+  const task = work().catch((err) => {
+    console.warn("[feishu-v2-commands] background card update failed:", err instanceof Error ? err.message : String(err));
+  });
+  if (trackBackground) {
+    trackBackground(task);
+    return;
+  }
+  return task;
+}
+
+/**
+ * Dispatches V2 card action callbacks:
+ * - `security_gate_decision`, `revoke_external_message`, `triage_now`, `undo_action`/`mutation_receipt_action`
+ * - `ask_inline_choice`, `ask_form_submit`, `topic_control`
+ * Fast-acks with sync Toast (<2.5s) and performs card PATCH asynchronously via `trackBackground`.
+ * Returns null if not handled.
+ */
 export async function dispatchFeishuV2CardAction(params: {
   instanceId: string;
   config: FeishuChannelConfig;
@@ -310,6 +383,7 @@ export async function dispatchFeishuV2CardAction(params: {
     card: Record<string, unknown>,
     fallbackText: string,
   ) => Promise<unknown>;
+  trackBackground?: (task: Promise<void>) => void;
   action: FeishuSdkAction;
   value: Record<string, unknown>;
   identity: { eventId: string; tenantId: string };
@@ -321,6 +395,378 @@ export async function dispatchFeishuV2CardAction(params: {
   if (value.kind === "revoke_external_message") {
     return handleRevokeExternalMessageCallback(params);
   }
+
+  if (value.kind === "ask_inline_choice") {
+    const operatorId = requiredString(action.operator.openId, "operator");
+    const chatId = requiredString(action.chatId, "chat");
+    const messageId = requiredString(action.messageId, "message");
+    const allowed = isFeishuChannelOwnerAuthorized({
+      appId: params.config.appId,
+      instanceId: params.instanceId,
+      tenantId: identity.tenantId,
+      userId: operatorId,
+      chatId,
+    });
+    if (!allowed) return toastResponse("warning", "仅会话 Owner 可以提交选择。");
+
+    const chosen = requiredString(value.answer ?? value.optionId, "answer");
+    const itemId = typeof value.itemId === "string" && value.itemId ? value.itemId : undefined;
+    const askId = typeof value.askId === "string" && value.askId ? value.askId : itemId;
+    const explicitCardId = typeof value.cardId === "string" ? value.cardId : undefined;
+    const rootMessageId = typeof value.rootMessageId === "string" && value.rootMessageId ? value.rootMessageId : undefined;
+    const threadId = typeof value.threadId === "string" && value.threadId ? value.threadId : undefined;
+    const revision = parseOptionalRevision(value);
+    const address = {
+      instanceId: params.instanceId,
+      tenantId: identity.tenantId,
+      chatId,
+      ...(rootMessageId ? { rootMessageId } : {}),
+      ...(threadId ? { threadId } : {}),
+    };
+
+    try {
+      if (itemId && revision !== null && typeof value.materialFingerprint === "string") {
+        await params.accept({
+          kind: "decision",
+          eventId: identity.eventId,
+          identity: { instanceId: params.instanceId, tenantId: identity.tenantId, userId: operatorId },
+          address,
+          messageId,
+          itemId,
+          revision,
+          materialFingerprint: value.materialFingerprint,
+          answer: chosen,
+          receivedAt: Date.now(),
+        });
+      } else {
+        await params.accept({
+          kind: "message",
+          eventId: identity.eventId,
+          identity: { instanceId: params.instanceId, tenantId: identity.tenantId, userId: operatorId },
+          address,
+          messageId,
+          text: chosen,
+          receivedAt: Date.now(),
+        });
+      }
+    } catch (error) {
+      const mapped = mapDecisionAcceptErrorToToast(error);
+      if (mapped) return mapped;
+      throw error;
+    }
+
+    const updatedCard = buildInlineChoiceCardV2({
+      cardId: explicitCardId ?? messageId,
+      itemId: itemId ?? messageId,
+      askId: askId ?? messageId,
+      title: typeof value.title === "string" && value.title ? value.title : "快速选择",
+      prompt: typeof value.prompt === "string" && value.prompt ? value.prompt : `已选择：${chosen}`,
+      options: [{ label: chosen, value: chosen }],
+      selectedValue: chosen,
+      mutSeq: 1,
+    });
+    await runInBackgroundOrAwait(params.trackBackground, async () => {
+      await updateFeishuV2Card({
+        client: params.client,
+        db: params.config.db,
+        messageId,
+        explicitCardId,
+        card: updatedCard,
+        contextLabel: "ask_inline_choice",
+      });
+    });
+    return toastResponse("success", `已选择：${chosen.slice(0, 32)}`);
+  }
+
+  if (value.kind === "ask_form_submit") {
+    const operatorId = requiredString(action.operator.openId, "operator");
+    const chatId = requiredString(action.chatId, "chat");
+    const messageId = requiredString(action.messageId, "message");
+    const allowed = isFeishuChannelOwnerAuthorized({
+      appId: params.config.appId,
+      instanceId: params.instanceId,
+      tenantId: identity.tenantId,
+      userId: operatorId,
+      chatId,
+    });
+    if (!allowed) return toastResponse("warning", "仅会话 Owner 可以提交表单。");
+
+    const rawFormValue = extractFormValue(action.raw) ?? extractFormValue(action);
+    if (!rawFormValue) {
+      return toastResponse("warning", "请填写内容后再提交。");
+    }
+    const cleanedFormValue = stripSubmitButtonEcho(rawFormValue);
+    const decoded = decodeFormAnswer(cleanedFormValue);
+    if (!decoded) {
+      return toastResponse("warning", "请填写内容后再提交。");
+    }
+    const submittedSummary = formatFormSummary(cleanedFormValue);
+
+    const itemId = typeof value.itemId === "string" && value.itemId ? value.itemId : undefined;
+    const askId = typeof value.askId === "string" && value.askId ? value.askId : itemId;
+    const explicitCardId = typeof value.cardId === "string" ? value.cardId : undefined;
+    const rootMessageId = typeof value.rootMessageId === "string" && value.rootMessageId ? value.rootMessageId : undefined;
+    const threadId = typeof value.threadId === "string" && value.threadId ? value.threadId : undefined;
+    const revision = parseOptionalRevision(value);
+    const address = {
+      instanceId: params.instanceId,
+      tenantId: identity.tenantId,
+      chatId,
+      ...(rootMessageId ? { rootMessageId } : {}),
+      ...(threadId ? { threadId } : {}),
+    };
+
+    try {
+      if (itemId && revision !== null && typeof value.materialFingerprint === "string") {
+        await params.accept({
+          kind: "decision",
+          eventId: identity.eventId,
+          identity: { instanceId: params.instanceId, tenantId: identity.tenantId, userId: operatorId },
+          address,
+          messageId,
+          itemId,
+          revision,
+          materialFingerprint: value.materialFingerprint,
+          answer: decoded,
+          formValue: cleanedFormValue,
+          receivedAt: Date.now(),
+        });
+      } else {
+        await params.accept({
+          kind: "message",
+          eventId: identity.eventId,
+          identity: { instanceId: params.instanceId, tenantId: identity.tenantId, userId: operatorId },
+          address,
+          messageId,
+          text: decoded,
+          receivedAt: Date.now(),
+        });
+      }
+    } catch (error) {
+      const mapped = mapDecisionAcceptErrorToToast(error);
+      if (mapped) return mapped;
+      throw error;
+    }
+
+    const updatedCard = buildFormAskCardV2({
+      cardId: explicitCardId ?? messageId,
+      itemId: itemId ?? messageId,
+      askId: askId ?? messageId,
+      title: typeof value.title === "string" && value.title ? value.title : "表单提交",
+      prompt: typeof value.prompt === "string" && value.prompt ? value.prompt : "已完成信息收集",
+      fields: [],
+      submittedSummary,
+      mutSeq: 1,
+    });
+    await runInBackgroundOrAwait(params.trackBackground, async () => {
+      await updateFeishuV2Card({
+        client: params.client,
+        db: params.config.db,
+        messageId,
+        explicitCardId,
+        card: updatedCard,
+        contextLabel: "ask_form_submit",
+      });
+    });
+    return toastResponse("success", `已提交：${submittedSummary.slice(0, 40)}`);
+  }
+
+  if (value.kind === "topic_control") {
+    const operatorId = requiredString(action.operator.openId, "operator");
+    const chatId = requiredString(action.chatId, "chat");
+    const messageId = requiredString(action.messageId, "message");
+    const allowed = isFeishuChannelOwnerAuthorized({
+      appId: params.config.appId,
+      instanceId: params.instanceId,
+      tenantId: identity.tenantId,
+      userId: operatorId,
+      chatId,
+    });
+    if (!allowed) return toastResponse("warning", "仅会话 Owner 可以操作话题控制。");
+
+    const controlAction = String(value.action ?? value.command ?? "").trim().toLowerCase();
+    const topicId = typeof value.topicId === "string" ? value.topicId : "";
+    const workId = typeof value.workId === "string" ? value.workId : undefined;
+    const explicitCardId = typeof value.cardId === "string" ? value.cardId : undefined;
+    let rootMessageId = typeof value.rootMessageId === "string" && value.rootMessageId ? value.rootMessageId : undefined;
+    let threadId = typeof value.threadId === "string" && value.threadId ? value.threadId : undefined;
+
+    if (!rootMessageId || !threadId) {
+      const resolveHandle = openProactiveStoreIfConfigured(params.config);
+      if (resolveHandle) {
+        try {
+          const db = resolveHandle.store.database;
+          if (topicId) {
+            try {
+              const topicRow = db
+                .query("SELECT feishu_root_om_id, feishu_omt_id FROM personal_topics WHERE id=? LIMIT 1")
+                .get(topicId) as { feishu_root_om_id: string | null; feishu_omt_id: string | null } | null;
+              if (!rootMessageId && topicRow?.feishu_root_om_id) rootMessageId = topicRow.feishu_root_om_id;
+              if (!threadId && topicRow?.feishu_omt_id) threadId = topicRow.feishu_omt_id;
+            } catch {
+              // personal_topics may not exist in adapter-only databases
+            }
+          }
+          if (!rootMessageId || !threadId) {
+            try {
+              ensureAdapterSchema(db);
+              if (workId) {
+                const convRow = db
+                  .query("SELECT address FROM conversations WHERE work_id=? ORDER BY created_at DESC LIMIT 1")
+                  .get(workId) as { address: string } | null;
+                if (convRow?.address) {
+                  const parsed = JSON.parse(convRow.address) as { rootMessageId?: string; threadId?: string };
+                  if (!rootMessageId && parsed.rootMessageId) rootMessageId = parsed.rootMessageId;
+                  if (!threadId && parsed.threadId) threadId = parsed.threadId;
+                }
+              }
+              if (!rootMessageId || !threadId) {
+                const ledgerRow = db
+                  .query("SELECT root_message_id, thread_id FROM channel_outbound_ledger WHERE message_id=? LIMIT 1")
+                  .get(messageId) as { root_message_id: string | null; thread_id: string | null } | null;
+                if (!rootMessageId && ledgerRow?.root_message_id) rootMessageId = ledgerRow.root_message_id;
+                if (!threadId && ledgerRow?.thread_id) threadId = ledgerRow.thread_id;
+              }
+            } catch {
+              // ignore adapter lookup errors
+            }
+          }
+        } finally {
+          if (resolveHandle.owned) resolveHandle.store.close();
+        }
+      }
+    }
+
+    const address = {
+      instanceId: params.instanceId,
+      tenantId: identity.tenantId,
+      chatId,
+      ...(rootMessageId ? { rootMessageId } : {}),
+      ...(threadId ? { threadId } : {}),
+    };
+
+    if (controlAction === "cancel") {
+      try {
+        await params.accept({
+          kind: "message",
+          eventId: identity.eventId,
+          identity: { instanceId: params.instanceId, tenantId: identity.tenantId, userId: operatorId },
+          address,
+          messageId,
+          text: "/cancel",
+          receivedAt: Date.now(),
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (msg === "conversation_not_found") {
+          return toastResponse("info", "当前话题没有进行中的任务。");
+        }
+        return toastResponse("warning", `中止任务失败：${msg}`);
+      }
+
+      const cancelledCard = buildThreadContractCardM1({
+        cardId: explicitCardId ?? messageId,
+        topicId: topicId || messageId,
+        workId,
+        rootMessageId,
+        threadId,
+        title: `已中止 · ${topicId || "话题任务"}`,
+        workspacePath: typeof value.workspacePath === "string" ? value.workspacePath : "(已中止)",
+        guardrails: ["Owner 已通过话题控制按钮发起中止请求。"],
+        mutSeq: 1,
+      });
+      await runInBackgroundOrAwait(params.trackBackground, async () => {
+        await updateFeishuV2Card({
+          client: params.client,
+          db: params.config.db,
+          messageId,
+          explicitCardId,
+          card: cancelledCard,
+          contextLabel: "topic_control_cancel",
+        });
+      });
+      return toastResponse("success", "已发起中止任务请求。");
+    }
+
+    if (controlAction === "status" || controlAction === "refresh") {
+      let statusLine = "话题状态正常，暂无活跃异常。";
+      const handle = openProactiveStoreIfConfigured(params.config);
+      if (handle) {
+        try {
+          const db = handle.store.database;
+          ensureAdapterSchema(db);
+          const turn = (threadId
+            ? db
+                .query(
+                  `SELECT t.state, t.reason FROM conversation_turns t
+                   JOIN conversations c ON c.id=t.conversation_id
+                   WHERE json_extract(c.address,'$.chatId')=? AND json_extract(c.address,'$.threadId')=?
+                   ORDER BY t.created_at DESC LIMIT 1`,
+                )
+                .get(chatId, threadId)
+            : rootMessageId
+              ? db
+                  .query(
+                    `SELECT t.state, t.reason FROM conversation_turns t
+                     JOIN conversations c ON c.id=t.conversation_id
+                     WHERE json_extract(c.address,'$.chatId')=? AND json_extract(c.address,'$.rootMessageId')=?
+                     ORDER BY t.created_at DESC LIMIT 1`,
+                  )
+                  .get(chatId, rootMessageId)
+              : workId
+                ? db
+                    .query(
+                      `SELECT t.state, t.reason FROM conversation_turns t
+                       JOIN conversations c ON c.id=t.conversation_id
+                       WHERE c.work_id=?
+                       ORDER BY t.created_at DESC LIMIT 1`,
+                    )
+                    .get(workId)
+                : db
+                    .query(
+                      `SELECT t.state, t.reason FROM conversation_turns t
+                       JOIN conversations c ON c.id=t.conversation_id
+                       WHERE json_extract(c.address,'$.chatId')=?
+                       ORDER BY t.created_at DESC LIMIT 1`,
+                    )
+                    .get(chatId)) as { state: string; reason: string | null } | null;
+          if (turn) {
+            statusLine = `最新回合状态：${turn.state}${turn.reason ? `（${turn.reason}）` : ""}`;
+          }
+        } catch {
+          // keep default statusLine
+        } finally {
+          if (handle.owned) handle.store.close();
+        }
+      }
+
+      const refreshedCard = buildThreadContractCardM1({
+        cardId: explicitCardId ?? messageId,
+        topicId: topicId || messageId,
+        workId,
+        rootMessageId,
+        threadId,
+        title: typeof value.title === "string" && value.title ? value.title : (topicId || "话题工作区契约"),
+        workspacePath: typeof value.workspacePath === "string" ? value.workspacePath : "(当前工作区)",
+        guardrails: [statusLine, `刷新时间：${new Date().toISOString().replace("T", " ").slice(0, 19)} UTC`],
+        mutSeq: 1,
+      });
+      await runInBackgroundOrAwait(params.trackBackground, async () => {
+        await updateFeishuV2Card({
+          client: params.client,
+          db: params.config.db,
+          messageId,
+          explicitCardId,
+          card: refreshedCard,
+          contextLabel: "topic_control_status",
+        });
+      });
+      return toastResponse("info", statusLine.slice(0, 60));
+    }
+
+    return toastResponse("warning", `不支持的话题控制动作：${controlAction || "unknown"}`);
+  }
+
   if (value.kind === "triage_now") {
     const operatorId = requiredString(action.operator.openId, "operator");
     const chatId = requiredString(action.chatId, "chat");
@@ -333,13 +779,13 @@ export async function dispatchFeishuV2CardAction(params: {
     });
     if (!allowed) return toastResponse("warning", "仅会话 Owner 可以触发立即分诊。");
     const triaged = await executeFeishuTriageNow({ config: params.config, chatId, actorId: operatorId });
-    await params.sendCard(
-      { instanceId: params.instanceId, tenantId: identity.tenantId, chatId },
-      action.messageId,
-      triaged.card as unknown as Record<string, unknown>,
-      triaged.summary,
-    ).catch((err) => {
-      console.warn("[feishu-v2-ops] triage_now sendCard failed:", err instanceof Error ? err.message : String(err));
+    await runInBackgroundOrAwait(params.trackBackground, async () => {
+      await params.sendCard(
+        { instanceId: params.instanceId, tenantId: identity.tenantId, chatId },
+        action.messageId,
+        triaged.card as unknown as Record<string, unknown>,
+        triaged.summary,
+      );
     });
     return toastResponse("success", triaged.summary.slice(0, 60));
   }
@@ -364,13 +810,15 @@ export async function dispatchFeishuV2CardAction(params: {
         toRevision: typeof value.toRevision === "number" ? value.toRevision : 1,
         summary: result.summary,
       });
-      await updateFeishuV2Card({
-        client: params.client,
-        db: params.config.db,
-        messageId: action.messageId,
-        explicitCardId,
-        card: revertedCard,
-        contextLabel: "undo_action",
+      await runInBackgroundOrAwait(params.trackBackground, async () => {
+        await updateFeishuV2Card({
+          client: params.client,
+          db: params.config.db,
+          messageId: action.messageId,
+          explicitCardId,
+          card: revertedCard,
+          contextLabel: "undo_action",
+        });
       });
     }
     return toastResponse(result.ok ? "success" : "warning", result.summary);

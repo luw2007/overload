@@ -497,7 +497,8 @@ export function decideFeishuRoute(
 
   const rawText = event.text ?? "";
   const cleanedText = stripMentionPlaceholders(rawText, event.mentions, selfOpenId).trim();
-  if (cleanedText.length === 0 && !mentionsSelf) {
+  const isMediaMessage = isActionableMediaMessageType(event.messageType);
+  if (cleanedText.length === 0 && !mentionsSelf && !isMediaMessage) {
     return { kind: "ignore", reason: "non_actionable_message", chatMode };
   }
 
@@ -681,10 +682,16 @@ function isPureEmojiOrStickerText(text: string): boolean {
   return BRACKET_EMOJI_RE.test(t) || UNICODE_EMOJI_RE.test(t);
 }
 
+function isActionableMediaMessageType(messageType?: string | null): boolean {
+  const msgType = normLower(messageType);
+  return msgType === "image" || msgType === "file" || msgType === "media" || msgType === "audio" || msgType === "post";
+}
+
 function isNonActionableEvent(event: FeishuInboundEvent): boolean {
   if (event.isSystemEvent === true || normLower(event.senderType) === "system") return true;
   const msgType = normLower(event.messageType);
   if (msgType === "system" || msgType === "sticker") return true;
+  if (isActionableMediaMessageType(msgType)) return false;
   const raw = (event.text ?? "").trim();
   if (!raw) return true;
   if (!event.mentionsSelf && (!event.mentions || event.mentions.length === 0)) {

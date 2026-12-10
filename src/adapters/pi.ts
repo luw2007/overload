@@ -118,6 +118,21 @@ export class PiSessionHandle implements SessionHandle {
     return this.client.command({ type: "abort" }, turnId);
   }
 
+  async steer(turnId: string, text: string): Promise<CommandReceipt> {
+    if (this.closed) return { state: "rejected", commandId: `cmd-${randomUUID()}`, reason: "runtime_closed" };
+    if (!this.activeTurn || this.activeTurn !== turnId) {
+      return { state: "rejected", commandId: `cmd-${randomUUID()}`, reason: "turn_not_active" };
+    }
+    if (this.uncertainTurn) {
+      return { state: "rejected", commandId: `cmd-${randomUUID()}`, reason: "prior_turn_unknown" };
+    }
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return { state: "rejected", commandId: `cmd-${randomUUID()}`, reason: "empty_steer_instruction" };
+    }
+    return this.client.command({ type: "steer", message: trimmed }, turnId);
+  }
+
   async answer(requestId: string, value: string): Promise<CommandReceipt> {
     if (this.closed) return { state: "rejected", commandId: `cmd-${randomUUID()}`, reason: "runtime_closed" };
     const request = this.uiMethods.get(requestId);
@@ -145,7 +160,7 @@ export class PiSessionHandle implements SessionHandle {
 
 export class PiRuntime implements AgentRuntime {
   readonly kind = "pi";
-  readonly capabilities = { restore: true, answer: true, steer: false } as const;
+  readonly capabilities = { restore: true, answer: true, steer: true } as const;
   private readonly runtimeRoot: string;
   private readonly command: string;
   private readonly commandTimeoutMs: number;

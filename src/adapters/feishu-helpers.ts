@@ -15,6 +15,7 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { FeishuConfigOptions } from "./feishu-config";
 import type { FeishuOAuthRefreshFn } from "./feishu-oauth";
+import type { FeishuBoundThreadHit } from "./feishu-router";
 import type { RecallMessageTransport } from "./message-recaller";
 import { assertOkResponse, type FeishuCardCallbackResponse, type FeishuRawCardKitApi } from "./feishu-cardkit";
 import type { OutboundLedgerEntry, OutboundLedgerRow } from "./store";
@@ -39,11 +40,16 @@ export type FeishuChannelConfig = {
   profilePath?: string;
   maxMessageAgeMs?: number;
   lookupOutbound?: (messageId: string) => OutboundLedgerRow | null;
+  lookupBoundThread?: (threadId: string) => FeishuBoundThreadHit | null;
   recordOutbound?: (entry: OutboundLedgerEntry) => void;
   executeUndo?: (token: string) => { ok: boolean; summary: string };
   botOpenId?: string;
   ambientWake?: boolean;
   followOpenIds?: string[];
+  workspaceDir?: string;
+  inboundMediaDir?: string;
+  vipDebounceMs?: number;
+  vipCooldownMs?: number;
   db?: Database;
   webBaseUrl?: string;
   recallTransport?: RecallMessageTransport;
@@ -117,13 +123,19 @@ export type FeishuRawClient = {
     v1: {
       message: FeishuRawMessageApi;
       messageReaction: FeishuRawReactionApi;
+      messageResource?: {
+        get(payload: {
+          path: { message_id: string; file_key: string };
+          params: { type: "image" | "file" };
+        }): Promise<unknown>;
+      };
       chat?: { get(payload: { path: { chat_id: string } }): Promise<unknown> };
     };
   };
   cardkit: {
     v1: FeishuRawCardKitApi;
   };
-  request(payload: { url: string; method: string }): Promise<unknown>;
+  request(payload: { url: string; method: string; responseType?: string }): Promise<unknown>;
 };
 
 export type FeishuTransportHandlers = {

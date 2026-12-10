@@ -1,6 +1,4 @@
 import type { Database } from "bun:sqlite";
-import { ProactiveStore } from "../proactive/store";
-import { loadProactiveConfig } from "../proactive/types";
 import {
   assertOkResponse,
   boundStreamingOutput,
@@ -38,14 +36,22 @@ import {
   type FeishuTransport,
   type FeishuTransportFactory,
 } from "./feishu-helpers";
-import { FORM_SUBMIT_ANSWER, decodeFormAnswer, extractFormValue } from "./feishu-forms";
+import { FORM_SUBMIT_ANSWER, decodeFormAnswer, extractFormValue, stripSubmitButtonEcho } from "./feishu-forms";
 import {
+  buildFormAskCardV2,
+  buildInlineChoiceCardV2,
   buildMutationReceiptCardV2,
   buildSecurityGateCardV2,
+  type FormAskCardV2Input,
+  type InlineChoiceCardV2Input,
   type MutationReceiptCardV2Input,
   type SecurityGateCardV2Input,
 } from "./cards-v2";
 import { loadFeishuConfig } from "./feishu-config";
+import {
+  formatInboundMediaContext,
+  materializeFeishuInboundMedia,
+} from "./feishu-inbound-media";
 import {
   fetchFeishuHistoryMessagesWithUserOAuth,
   startFeishuOAuthAutoRefresh,
@@ -53,11 +59,20 @@ import {
   type FeishuOAuthAutoRefresher,
 } from "./feishu-oauth";
 import {
+  buildOutboundDecisionCardV2,
   dispatchFeishuV2CardAction,
   handleFeishuV2MechanicalCommand,
   recordFeishuAmbientOrVipSignal,
   resolveStructuredOutboundCard,
 } from "./feishu-v2-ops";
+import {
+  createFeishuBoundThreadLookup,
+  createFeishuOutboundLookup,
+} from "./feishu-lookup";
+import {
+  FeishuVipDebounceBatcher,
+} from "./feishu-vip-batcher";
+import { executeSpawnTopicThread } from "./feishu-topic-spawn";
 import {
   handleProactiveCardAction,
   resolveFeishuChannelOwnerIds,
@@ -81,7 +96,7 @@ import {
   type RecallMessageTransport,
   type RouteFeishuInboundV2Context,
 } from "./feishu-transport-adapter";
-import { lookupOutboundMessage, type OutboundLedgerEntry } from "./store";
+import type { OutboundLedgerEntry } from "./store";
 import type {
   ChannelAdapter,
   ChannelAddress,
@@ -125,12 +140,33 @@ export class FeishuChannel implements ChannelAdapter {
   private readonly proactiveCardQueues = new Map<string, Promise<unknown>>();
   private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly chatModeCache = new ChatModeCache();
+  private readonly vipBatcher: FeishuVipDebounceBatcher;
   private oauthRefresher: FeishuOAuthAutoRefresher | null = null;
 
   constructor(readonly config: FeishuChannelConfig) {
     this.instanceId = config.instanceId;
     const factory = config.createTransport ?? createNativeFeishuTransport;
     this.transport = factory(config);
+    this.vipBatcher = new FeishuVipDebounceBatcher({
+      debounceMs: config.vipDebounceMs,
+      cooldownMs: config.vipCooldownMs,
+      onFlush: async (envelope) => {
+        const cfg = loadFeishuConfig(this.config.oauthConfigOptions);
+        if (!cfg?.ownerOpenId && !cfg?.ownerChatId) return;
+        await this.sendPrivateCardToOperator(
+          cfg.ownerOpenId ?? "",
+          "",
+          envelope.chatId,
+          envelope.card as unknown as Record<string, unknown>,
+          envelope.fallbackText,
+        ).catch((err) => {
+          console.warn(
+            "[feishu] VIP digest delivery failed:",
+            err instanceof Error ? err.message : String(err),
+          );
+        });
+      },
+    });
   }
 
   async start(accept: (event: ChannelEvent) => Promise<void>): Promise<void> {
@@ -356,6 +392,7 @@ export class FeishuChannel implements ChannelAdapter {
   }
 
   async stop(): Promise<void> {
+    this.vipBatcher.stop();
     this.oauthRefresher?.stop();
     this.oauthRefresher = null;
     await this.flushBackgroundTasks();
@@ -394,28 +431,8 @@ export class FeishuChannel implements ChannelAdapter {
       this.chatModeCache,
     );
     const chatContainerMode = toChatContainerMode(chatMode);
-    const lookupOutbound =
-      this.config.lookupOutbound ??
-      ((id: string) => {
-        if (this.config.db) {
-          try {
-            return lookupOutboundMessage(this.config.db, id);
-          } catch {
-            return null;
-          }
-        }
-        try {
-          const cfg = loadProactiveConfig(this.config.proactiveStateDir, { controlPath: this.config.controlPath });
-          const store = new ProactiveStore(cfg.stateDir, { controlPath: cfg.controlPath });
-          try {
-            return lookupOutboundMessage(store.database, id);
-          } finally {
-            store.close();
-          }
-        } catch {
-          return null;
-        }
-      });
+    const lookupOutbound = createFeishuOutboundLookup(this.config);
+    const lookupBoundThread = createFeishuBoundThreadLookup(this.config);
     const ownerOpenIds = resolveFeishuChannelOwnerIds({
       appId: this.config.appId,
       instanceId: this.instanceId,
@@ -430,6 +447,7 @@ export class FeishuChannel implements ChannelAdapter {
       ...(ownerOpenIds.length ? { ownerOpenIds } : {}),
       followOpenIds: this.config.followOpenIds,
       ambientWake: this.config.ambientWake,
+      boundThreadLookup: (tid) => lookupBoundThread(tid),
       ledgerLookup: (id) => adaptOutboundLedgerRow(lookupOutbound(id)),
     });
     if (decision.kind === "ignore") {
@@ -444,6 +462,17 @@ export class FeishuChannel implements ChannelAdapter {
         kind: decision.kind,
         text: decision.text,
       });
+      if (decision.kind === "vip_follow_signal") {
+        this.vipBatcher.enqueue({
+          chatId,
+          senderOpenId: decision.senderOpenId,
+          messageId: message.messageId,
+          text: decision.text,
+          occurredAtMs: receivedAt(message.createTime),
+          ...(message.threadId ? { threadId: message.threadId } : {}),
+          ...(message.rootId ? { rootId: message.rootId } : {}),
+        });
+      }
       return;
     }
     if (
@@ -497,6 +526,19 @@ export class FeishuChannel implements ChannelAdapter {
       ...(threadId ? { threadId } : {}),
     };
     const replyTarget = rootMessageId ?? message.messageId;
+    const materializedMedia = await materializeFeishuInboundMedia({
+      client: this.transport.client,
+      message,
+      workspaceDir: this.config.workspaceDir,
+      inboundMediaDir: this.config.inboundMediaDir,
+    });
+    const mediaContext = formatInboundMediaContext(materializedMedia);
+    const baseText = typeof message.content === "string" ? message.content.trim() : "";
+    const effectiveText = mediaContext
+      ? baseText
+        ? `${baseText}\n\n${mediaContext}`
+        : mediaContext
+      : requiredString(message.content, "content");
     try {
       await this.accept({
         kind: "message",
@@ -508,7 +550,7 @@ export class FeishuChannel implements ChannelAdapter {
         },
         address,
         messageId: requiredString(message.messageId, "message"),
-        text: requiredString(message.content, "content"),
+        text: effectiveText,
         receivedAt: receivedAt(message.createTime),
         chatMode: chatContainerMode,
         ...(entity.kind === "reuse_thread" && entity.workId ? { quotedWorkId: entity.workId } : {}),
@@ -571,6 +613,7 @@ export class FeishuChannel implements ChannelAdapter {
       accept: this.accept,
       sendCard: (addr, replyTo, card, fallback) =>
         this.sendPlainCardOrFallback(addr, replyTo, card, fallback, undefined),
+      trackBackground: (task) => this.trackBackground(task),
       action,
       value,
       identity,
@@ -584,7 +627,8 @@ export class FeishuChannel implements ChannelAdapter {
     let answer = rawAnswer;
     let formValue: Record<string, unknown> | undefined;
     if (rawAnswer === FORM_SUBMIT_ANSWER) {
-      formValue = extractFormValue(action.raw) ?? extractFormValue(action);
+      const rawFormValue = extractFormValue(action.raw) ?? extractFormValue(action);
+      formValue = rawFormValue ? stripSubmitButtonEcho(rawFormValue) : undefined;
       const decoded = formValue ? decodeFormAnswer(formValue) : null;
       if (!decoded || !formValue) {
         return toastResponse("warning", "请填写内容后再提交。");
@@ -684,7 +728,7 @@ export class FeishuChannel implements ChannelAdapter {
             return { state: "sent", messageId: message.replaceMessageId };
           }
           if (message.decision) {
-            const cardJson = buildDecisionCard(message);
+            const cardJson = buildOutboundDecisionCardV2(message) ?? buildDecisionCard(message);
             if (message.replaceCardId) {
               let localSeq = message.replaceCardSequence ?? 0;
               const nextSeq = message.allocateSequence ?? (() => ++localSeq);
@@ -751,7 +795,7 @@ export class FeishuChannel implements ChannelAdapter {
       const replyTo = fresh ? undefined : (replyAnchor(message.address) ?? message.replyTo);
       const uuid = message.deliveryUuid;
       if (message.decision) {
-        const cardJson = buildDecisionCard(message);
+        const cardJson = buildOutboundDecisionCardV2(message) ?? buildDecisionCard(message);
         try {
           const sent = await this.sendCardEntity(message.address, replyTo, cardJson, uuid);
           return { state: "sent", messageId: sent.messageId, cardId: sent.cardId, cardSequence: 0 };
@@ -899,80 +943,7 @@ export class FeishuChannel implements ChannelAdapter {
       onInitThread?: (rootMessageId: string) => Promise<void>;
     },
   ): Promise<{ rootMessageId: string; threadId?: string }> {
-    const client = this.transport.client;
-    const resolvedDb = opts.db ?? this.config.db;
-    if (resolvedDb && opts.topicId) {
-      const txResult = await spawnTopicThreadTx({
-        db: resolvedDb,
-        transport: createFeishuTransportPortFromClient(client as unknown as FeishuRawClientLike),
-        chatId: address.chatId,
-        topicId: opts.topicId,
-        workId: opts.workId,
-        title: opts.label,
-        workspaceSummary: opts.cwd ?? "default",
-        workspacePath: opts.cwd ?? "",
-        guardrails: opts.guardrails ?? [],
-      });
-      if (!txResult.ok) {
-        throw new Error(`spawn_topic_thread_tx_failed:${txResult.stage}:${txResult.error}`);
-      }
-      const ledgerEntry: OutboundLedgerEntry = {
-        messageId: txResult.m0MessageId,
-        chatId: address.chatId,
-        rootMessageId: txResult.m0MessageId,
-        workId: opts.workId ?? null,
-        cardKind: "spawn_root",
-        identityMode: "bot",
-      };
-      if (opts.recordLedger) opts.recordLedger(ledgerEntry);
-      else this.config.recordOutbound?.(ledgerEntry);
-      return { rootMessageId: txResult.m0MessageId, threadId: txResult.threadId };
-    }
-    const spawnCard = buildSpawnRootCard({
-      label: opts.label,
-      sourceMessageId: opts.sourceBriefId ?? opts.uuid,
-      targetCwd: opts.cwd,
-      promptText: opts.promptText,
-    });
-    const spawnRes = await client.im.v1.message.create({
-      params: { receive_id_type: "chat_id" },
-      data: {
-        receive_id: address.chatId,
-        msg_type: "interactive",
-        content: JSON.stringify(spawnCard),
-        uuid: opts.uuid,
-      },
-    });
-    const rootMessageId = rawMessageId(spawnRes);
-    const ledgerEntry: OutboundLedgerEntry = {
-      messageId: rootMessageId,
-      chatId: address.chatId,
-      rootMessageId,
-      workId: opts.workId ?? null,
-      cardKind: "spawn_root",
-      identityMode: "bot",
-    };
-    if (opts.recordLedger) opts.recordLedger(ledgerEntry);
-    else this.config.recordOutbound?.(ledgerEntry);
-    if (opts.onInitThread) {
-      try {
-        await opts.onInitThread(rootMessageId);
-      } catch (err) {
-        await client.im.v1.message.patch({
-          path: { message_id: rootMessageId },
-          data: {
-            content: JSON.stringify({
-              schema: "2.0",
-              config: { wide_screen_mode: true, update_multi: true },
-              header: { title: { tag: "plain_text", content: `话题初始化失败 · ${opts.label.slice(0, 32)}` }, template: "red" },
-              body: { elements: [{ tag: "markdown", content: "话题初始化失败，请重试。" }] },
-            }),
-          },
-        }).catch(() => {});
-        throw err;
-      }
-    }
-    return { rootMessageId };
+    return executeSpawnTopicThread(this.transport.client, this.config, address, opts);
   }
 
   async sendSecurityGateCard(
@@ -1007,6 +978,46 @@ export class FeishuChannel implements ChannelAdapter {
         opts?.replyTo ?? replyAnchor(address),
         card as unknown as Record<string, unknown>,
         `变更回执：${input.resourceLabel} — ${input.summary}`,
+        opts?.uuid,
+      );
+      return { state: "sent", messageId: sent.messageId, ...(sent.cardId ? { cardId: sent.cardId, cardSequence: 0 } : {}) };
+    } catch (error) {
+      return receipt(error);
+    }
+  }
+
+  async sendInlineChoiceCard(
+    address: ChannelAddress,
+    input: InlineChoiceCardV2Input,
+    opts?: { replyTo?: string; uuid?: string },
+  ): Promise<DeliveryReceipt> {
+    try {
+      const card = buildInlineChoiceCardV2(input);
+      const sent = await this.sendPlainCardOrFallback(
+        address,
+        opts?.replyTo ?? replyAnchor(address),
+        card as unknown as Record<string, unknown>,
+        `快速选择：${input.title}`,
+        opts?.uuid,
+      );
+      return { state: "sent", messageId: sent.messageId, ...(sent.cardId ? { cardId: sent.cardId, cardSequence: 0 } : {}) };
+    } catch (error) {
+      return receipt(error);
+    }
+  }
+
+  async sendFormAskCard(
+    address: ChannelAddress,
+    input: FormAskCardV2Input,
+    opts?: { replyTo?: string; uuid?: string },
+  ): Promise<DeliveryReceipt> {
+    try {
+      const card = buildFormAskCardV2(input);
+      const sent = await this.sendPlainCardOrFallback(
+        address,
+        opts?.replyTo ?? replyAnchor(address),
+        card as unknown as Record<string, unknown>,
+        `需要你的决策：${input.title}`,
         opts?.uuid,
       );
       return { state: "sent", messageId: sent.messageId, ...(sent.cardId ? { cardId: sent.cardId, cardSequence: 0 } : {}) };

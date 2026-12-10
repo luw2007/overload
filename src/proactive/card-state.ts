@@ -46,6 +46,15 @@ function escapeMarkdown(text: string): string {
   return text.replace(/[<>`*_\\]/g, "");
 }
 
+export function isActionableProactiveCard(document: unknown): boolean {
+  if (!record(document) || document.type === "card") return false;
+  const body = record(document.body) ? document.body : document;
+  if (!Array.isArray(body.elements)) return false;
+  return elements(document).some((row) =>
+    buttons(row).some((button) => extractButtonCallbackValue(button) !== undefined),
+  );
+}
+
 /** Durable per-item selection. A disabled UI is backed by an atomic first-choice-wins fence. */
 export class ProactiveCardStore {
   constructor(private readonly db: Database) {
@@ -99,7 +108,10 @@ export class ProactiveCardStore {
     const row = this.db.query<CardRow, [string]>("SELECT document,selections FROM proactive_brief_cards WHERE message_id=?").get(messageId);
     return row ? { document: JSON.parse(row.document), selections: JSON.parse(row.selections) } : undefined;
   }
-  has(messageId: string): boolean { return Boolean(this.load(messageId)); }
+  has(messageId: string): boolean {
+    const state = this.load(messageId);
+    return Boolean(state && isActionableProactiveCard(state.document));
+  }
   select(messageId: string, requested: ActionValue): { fresh: boolean; key: string; action: ActionValue; phase: Selection["state"] } {
     return this.atomic(() => {
       const state = this.load(messageId);

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { ProactiveCardStore } from "../proactive/card-state";
+import { isActionableProactiveCard, ProactiveCardStore } from "../proactive/card-state";
 import { loadDomains, matchDomainForSignal } from "../proactive/domains";
 import { MessageFilterStore } from "../proactive/message-filters";
 import { ProactiveStore } from "../proactive/store";
@@ -200,11 +200,7 @@ export async function handleProactiveCardAction(
       } catch {
         throw new Error("Original card document is unavailable");
       }
-      const bodyObj = field(parsed, "body");
-      const hasElements =
-        Array.isArray(parsed.elements) ||
-        (bodyObj && typeof bodyObj === "object" && Array.isArray((bodyObj as Record<string, unknown>).elements));
-      if (parsed.type === "card" || !hasElements) {
+      if (!isActionableProactiveCard(parsed)) {
         return toastResponse(
           "warning",
           "该简报卡片未在本实例注册或已过期，请前往 Web Pulse 查看与操作。",

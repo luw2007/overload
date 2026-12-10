@@ -37,17 +37,19 @@ export async function syncConversationReactionsOp(
         "state" | "received_reaction_id" | "reaction_state"
       >;
       if (current.reaction_state === "done_pending") {
-        await channel.removeReaction(
-          turn.source_message_id!,
-          current.received_reaction_id!,
-        );
-        db.run(
-          "UPDATE conversation_turns SET reaction_state='done' WHERE id=? AND reaction_state='done_pending'",
-          [turn.id],
-        );
         await channel.addReaction(
           turn.source_message_id!,
           current.state === "completed" ? "DONE" : "ERROR",
+        );
+        if (current.received_reaction_id) {
+          await channel.removeReaction(
+            turn.source_message_id!,
+            current.received_reaction_id,
+          );
+        }
+        db.run(
+          "UPDATE conversation_turns SET reaction_state='done' WHERE id=? AND reaction_state='done_pending'",
+          [turn.id],
         );
       }
     } catch {

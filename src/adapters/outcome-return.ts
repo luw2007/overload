@@ -88,6 +88,7 @@ export interface OutcomeReturnDeliveryInput {
   readonly webDeepLinkUrl: string;
   readonly ownerP2pChatId?: string;
   readonly includeAckButton?: boolean;
+  readonly mode?: string;
   readonly nowMs?: number;
 }
 
@@ -237,6 +238,23 @@ export async function deliverOutcomeReturnPath(
 ): Promise<OutcomeReturnDeliveryResult> {
   const status = normalizeOutcomeStatus(input.status);
   const outcomeKey = `outcome:${input.topicId.trim()}:${input.runId.trim()}`;
+  if (input.mode === "interrupt") {
+    const threadKey = buildOutcomeBusinessKey(input.topicId, input.runId, "thread");
+    return {
+      ok: true,
+      deduplicated: true,
+      outcomeKey,
+      thread: {
+        ok: true,
+        deduplicated: true,
+        state: "sent",
+        deliveryId: `interrupt:${threadKey}`,
+        businessKey: threadKey,
+        reason: "interrupt_turn_silenced",
+      },
+      ownerP2p: null,
+    };
+  }
   const outcomeId = input.outcomeId?.trim() || outcomeKey;
   const conversationId = input.conversationId?.trim() || `topic:${input.topicId.trim()}`;
   const baseCard = {

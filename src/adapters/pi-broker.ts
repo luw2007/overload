@@ -1,7 +1,16 @@
-import { createServer, createConnection, type Server, type Socket } from "node:net";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, appendFileSync, renameSync, chmodSync, openSync, closeSync, writeSync } from "node:fs";
+import { createServer, type Server, type Socket } from "node:net";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, appendFileSync, renameSync, chmodSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import {
+  JsonlFramer,
+  brokerMetadataPath,
+  brokerSocketPath,
+  connectPiBroker,
+  PiBrokerClient,
+  readBrokerMetadata,
+  stopPiBroker,
+} from "./pi-broker-client";
 import {
   acquireOwnershipLock,
   brokerLockPath,
@@ -17,13 +26,20 @@ import {
   buildCoordinatorToolProfile,
 } from "../personal-agent/coordinator-profile";
 import { resolveCurrentProcessGroupId } from "../personal-agent/session-recovery";
-import type { CommandReceipt, RuntimeEvent, SessionReference } from "./types";
+import type { RuntimeEvent, SessionReference } from "./types";
 
 export {
+  JsonlFramer,
+  PiBrokerClient,
   acquireOwnershipLock,
   brokerLockPath,
+  brokerMetadataPath,
+  brokerSocketPath,
   captureProcessIdentity,
+  connectPiBroker,
   processLiveness,
+  readBrokerMetadata,
+  stopPiBroker,
   type OwnershipLease,
   type ProcessIdentity,
   type ProcessLiveness,
@@ -56,32 +72,6 @@ export function toolActivityEvent(record: JsonObject, sessionId: string, turnId:
 type PiStdin = { write(data: string): number | Promise<number>; flush?: () => void | Promise<void> };
 type PiProcess = { stdin: unknown; stdout: unknown; stderr: unknown; exited: Promise<number>; kill?: (signal?: string) => void };
 type AsyncBytes = AsyncIterable<Uint8Array>;
-
-export class JsonlFramer {
-  private pending = "";
-  push(chunk: string | Uint8Array): JsonObject[] {
-    this.pending += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk, { stream: true });
-    const lines = this.pending.split("\n");
-    this.pending = lines.pop() ?? "";
-    const values: JsonObject[] = [];
-    for (const line of lines) {
-      const text = line.endsWith("\r") ? line.slice(0, -1) : line;
-      if (!text) continue;
-      const value: unknown = JSON.parse(text);
-      if (!isObject(value)) throw new Error("rpc_non_object_record");
-      values.push(value);
-    }
-    return values;
-  }
-  finish(): JsonObject[] {
-    if (!this.pending) return [];
-    const text = this.pending.endsWith("\r") ? this.pending.slice(0, -1) : this.pending;
-    this.pending = "";
-    const value: unknown = JSON.parse(text);
-    if (!isObject(value)) throw new Error("rpc_non_object_record");
-    return [value];
-  }
-}
 
 function isObject(value: unknown): value is JsonObject { return typeof value === "object" && value !== null && !Array.isArray(value); }
 function stringValue(value: unknown): string | undefined { return typeof value === "string" ? value : undefined; }
@@ -158,6 +148,8 @@ class PiBroker {
   private readonly eventSeq = { value: 0 };
   private readonly issued=new Set<string>();
   private readonly toolEventIds=new Set<string>(); // broker-level dedupe of re-delivered tool records; cleared at turn end
+  private readonly activeToolCalls=new Set<string>(); // INV-07: in-flight tool steps; steers wait for safe boundary
+  private readonly pendingSteers: Array<{ turnId: string; message: string }> = [];
   private activeTurn: { turnId: string; commandId: string; cancelRequested: boolean; failureReason?: string } | undefined;
   private shutdownRequested = false;
   private sessionFile: string | undefined;
@@ -346,6 +338,8 @@ class PiBroker {
       this.publish({ eventId: randomUUID(), sessionId: this.config.sessionId, turnId: active.turnId, kind, ...(active.failureReason ? { reason: active.failureReason } : {}) });
       this.activeTurn = undefined;
       this.toolEventIds.clear();
+      this.activeToolCalls.clear();
+      this.pendingSteers.length = 0;
       return;
     }
     if (type === "extension_error") {
@@ -354,16 +348,37 @@ class PiBroker {
     }
     if (type === "tool_execution_start" || type === "tool_execution_end") {
       if (!this.activeTurn) return;
+      const callId = stringValue(record.toolCallId);
+      if (callId) {
+        if (type === "tool_execution_start") this.activeToolCalls.add(callId);
+        else this.activeToolCalls.delete(callId);
+      }
       const event = toolActivityEvent(record, this.config.sessionId, this.activeTurn.turnId);
-      if (!event || this.toolEventIds.has(event.eventId)) return;
-      this.toolEventIds.add(event.eventId);
-      this.publish(event);
+      if (event && !this.toolEventIds.has(event.eventId)) {
+        this.toolEventIds.add(event.eventId);
+        this.publish(event);
+      }
+      if (type === "tool_execution_end" && this.activeToolCalls.size === 0 && this.pendingSteers.length > 0) {
+        this.flushPendingSteers();
+      }
       return;
     }
     if (type === "message_update") {
       const update = isObject(record.assistantMessageEvent) ? record.assistantMessageEvent : undefined;
       const delta = update?.type === "text_delta" ? stringValue(update.delta) : undefined;
       if (delta && this.activeTurn) this.publish({ eventId: randomUUID(), sessionId: this.config.sessionId, turnId: this.activeTurn.turnId, kind: "output", text: delta });
+    }
+  }
+
+  private flushPendingSteers(): void {
+    if (!this.activeTurn || this.activeToolCalls.size > 0 || this.pendingSteers.length === 0) return;
+    const turnId = this.activeTurn.turnId;
+    const queued = this.pendingSteers.splice(0, this.pendingSteers.length);
+    for (const item of queued) {
+      if (item.turnId !== turnId) continue;
+      void this.sendPi({ type: "steer", message: item.message, id: `steer-${randomUUID()}` }).catch(() => {
+        /* best-effort boundary flush; turn settlement remains authoritative */
+      });
     }
   }
 
@@ -411,7 +426,7 @@ class PiBroker {
     const type = stringValue(payload.type);
     if (!type) { sendSocket(client.socket, { type: "command_response", commandId, state: "rejected", reason: "missing_command_type" }); return; }
     if (!this.clients.has(client) || client.socket.destroyed) return;
-    if ((type === "prompt" && !turnId) || ((type === "abort" || type === "clear_queue") && (!turnId || !this.activeTurn || this.activeTurn.turnId !== turnId))) {
+    if ((type === "prompt" && !turnId) || ((type === "abort" || type === "clear_queue" || type === "steer") && (!turnId || !this.activeTurn || this.activeTurn.turnId !== turnId))) {
       sendSocket(client.socket, { type: "command_response", commandId, state: "rejected", reason: type === "prompt" ? "missing_turn_id" : "turn_not_active" });
       return;
     }
@@ -426,6 +441,25 @@ class PiBroker {
     if (type === "shutdown") {
       sendSocket(client.socket, { type: "command_response", commandId, state: "accepted" });
       this.requestShutdown();
+      return;
+    }
+    if (type === "steer") {
+      const message = stringValue(payload.message)?.trim();
+      if (!message) {
+        sendSocket(client.socket, { type: "command_response", commandId, state: "rejected", reason: "empty_steer_instruction" });
+        return;
+      }
+      // INV-07: Never interrupt an in-flight tool execution; defer steer until the current tool step settles.
+      if (this.activeToolCalls.size > 0) {
+        this.pendingSteers.push({ turnId: turnId!, message });
+        sendSocket(client.socket, { type: "command_response", commandId, state: "accepted", reason: "queued_for_tool_boundary" });
+        return;
+      }
+      this.pending.set(commandId, { socket: client.socket, commandId, turnId, type });
+      void this.sendPi({ ...payload, message, id: commandId }).catch(error => {
+        this.pending.delete(commandId);
+        sendSocket(client.socket, { type: "command_response", commandId, state: "unknown", reason: String(error) });
+      });
       return;
     }
     if (type === "abort" && this.activeTurn && this.activeTurn.turnId === turnId) this.activeTurn.cancelRequested = true;
@@ -486,84 +520,6 @@ class PiBroker {
 
 export async function runPiBroker(config: PiBrokerConfig): Promise<void> {
   await new PiBroker(config).run();
-}
-
-export function connectPiBroker(socketPath: string, token: string, after: number, timeoutMs = 5000): Promise<PiBrokerClient> {
-  return new Promise((resolve, reject) => {
-    const socket = createConnection(socketPath);
-    const framer = new JsonlFramer();
-    const timer = setTimeout(() => { socket.destroy(); reject(new Error("runtime_connect_timeout")); }, timeoutMs);
-    const client = new PiBrokerClient(socket, framer, token, after, timeoutMs);
-    socket.once("error", error => { clearTimeout(timer); reject(error); client.fail(error); });
-    socket.on("data", chunk => {
-      try { for (const record of framer.push(chunk)) client.receive(record, () => clearTimeout(timer), resolve, reject); }
-      catch (error) { clearTimeout(timer); socket.destroy(); reject(error); }
-    });
-    socket.once("close", () => client.fail(new Error("runtime_broker_closed")));
-  });
-}
-
-export class PiBrokerClient {
-  private readonly pending = new Map<string, { resolve: (receipt: CommandReceipt) => void; timer: ReturnType<typeof setTimeout> }>();
-  private readonly queue: RuntimeEvent[] = [];
-  private readonly waiters: Array<(result: IteratorResult<RuntimeEvent>) => void> = [];
-  private ended = false;
-  private lastSeq: number;
-  private referenceValue: SessionReference | undefined;
-  constructor(private readonly socket: Socket, private readonly framer: JsonlFramer, private readonly token: string, private readonly after: number, private readonly timeoutMs: number) {
-    this.lastSeq = after;
-    sendSocket(socket, { op: "hello", token, after });
-  }
-  get reference(): SessionReference | undefined { return this.referenceValue; }
-  receive(record: JsonObject, done: () => void, resolve: (client: PiBrokerClient) => void, reject: (error: Error) => void): void {
-    const type = stringValue(record.type);
-    if (type === "hello") {
-      done();
-      if (boolValue(record.ok) !== true || !isObject(record.reference)) { reject(new Error(stringValue(record.reason) ?? "runtime_hello_rejected")); this.socket.destroy(); return; }
-      const r = record.reference;
-      const runtimeKind = stringValue(r.runtimeKind), sessionId = stringValue(r.sessionId), ownerId = stringValue(r.ownerId), cwd = stringValue(r.cwd);
-      if (!runtimeKind || !sessionId || !ownerId || !cwd) { reject(new Error("runtime_reference_invalid")); this.socket.destroy(); return; }
-      this.referenceValue = { runtimeKind, sessionId, ownerId, cwd, ...(stringValue(r.sessionFile) ? { sessionFile: stringValue(r.sessionFile) } : {}), ...(numberValue(r.pgid) ? { pgid: numberValue(r.pgid) } : {}), ...(numberValue(r.pid) ? { pid: numberValue(r.pid) } : {}) };
-      resolve(this); return;
-    }
-    if (type === "event") {
-      const seq = numberValue(record.seq) ?? this.lastSeq;
-      this.lastSeq = Math.max(this.lastSeq, seq);
-      if (isObject(record.event)) this.pushEvent(record.event as unknown as RuntimeEvent);
-      return;
-    }
-    if (type === "command_response") {
-      const commandId = stringValue(record.commandId); if (!commandId) return;
-      const item = this.pending.get(commandId); if (!item) return;
-      this.pending.delete(commandId); clearTimeout(item.timer);
-      const state = stringValue(record.state);
-      item.resolve(state === "accepted" || state === "rejected" || state === "unknown" ? { state, commandId, ...(stringValue(record.reason) ? { reason: stringValue(record.reason) } : {}) } : { state: "unknown", commandId, reason: "runtime_invalid_receipt" });
-    }
-  }
-  command(payload: JsonObject, turnId?: string): Promise<CommandReceipt> {
-    const commandId = `cmd-${randomUUID()}`;
-    return new Promise(resolve => {
-      const timer = setTimeout(() => { this.pending.delete(commandId); resolve({ state: "unknown", commandId, reason: "runtime_command_timeout" }); }, this.timeoutMs);
-      this.pending.set(commandId, { resolve, timer });
-      try { sendSocket(this.socket, { op: "command", token: this.token, commandId, ...(turnId ? { turnId } : {}), payload }); }
-      catch (error) { clearTimeout(timer); this.pending.delete(commandId); resolve({ state: "unknown", commandId, reason: String(error) }); }
-    });
-  }
-  pushEvent(event: RuntimeEvent): void { if (this.waiters.length) this.waiters.shift()!({ value: event, done: false }); else this.queue.push(event); }
-  fail(_error: Error): void { if (this.ended) return; this.ended = true; for (const item of this.pending.values()) { clearTimeout(item.timer); item.resolve({ state: "unknown", commandId: "", reason: "runtime_broker_closed" }); } this.pending.clear(); while (this.waiters.length) this.waiters.shift()!({ value: undefined, done: true }); }
-  async *events(): AsyncIterable<RuntimeEvent> { while (!this.ended || this.queue.length) { if (this.queue.length) { yield this.queue.shift()!; continue; } const next = await new Promise<IteratorResult<RuntimeEvent>>(resolve => this.waiters.push(resolve)); if (next.done) return; yield next.value; } }
-  close(): void { this.socket.destroy(); this.fail(new Error("runtime_client_closed")); }
-}
-
-export async function stopPiBroker(socketPath: string, ownerToken: string, timeoutMs = 5_000): Promise<CommandReceipt> {
-  const client = await connectPiBroker(socketPath, ownerToken, 0, timeoutMs);
-  try { return await client.command({ type: "shutdown" }); } finally { client.close(); }
-}
-
-export function brokerMetadataPath(runtimeRoot: string, sessionId: string): string { return join(runtimeRoot, "metadata", `${sessionId}.json`); }
-export function brokerSocketPath(runtimeRoot: string, sessionId: string): string { return join(runtimeRoot, "sockets", `${sessionId}.sock`); }
-export function readBrokerMetadata(path: string): BrokerMetadata | null {
-  try { const value: unknown = JSON.parse(readFileSync(path, "utf8")); return isObject(value) && typeof value.sessionId === "string" && typeof value.ownerId === "string" && typeof value.ownerToken === "string" && typeof value.socketPath === "string" ? value as unknown as BrokerMetadata : null; } catch { return null; }
 }
 
 // The token-bearing config is handed off via a private (mode-0600) file, never

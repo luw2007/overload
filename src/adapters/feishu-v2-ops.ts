@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { getAttention } from "../control/store";
 import { getExternalMessageReceipt } from "../decision-bot/external-receipts";
+import { findTopicByFeishuAnchor } from "../personal-agent/topics";
 import { ProactiveStore } from "../proactive/store";
 import { SignalTriageRuleStore } from "../proactive/triage-rules";
 import { loadProactiveConfig } from "../proactive/types";
@@ -17,8 +18,11 @@ import {
   type FeishuCardV2,
 } from "./card-types";
 import {
+  buildFormAskCardV2,
+  buildInlineChoiceCardV2,
   buildMutationReceiptCardV2,
   buildSecurityGateCardV2,
+  type FormAskFieldSpec,
 } from "./cards-v2";
 import {
   assertOkResponse,
@@ -27,6 +31,7 @@ import {
   type FeishuCardCallbackResponse,
 } from "./feishu-cardkit";
 import { loadFeishuConfig } from "./feishu-config";
+import { isFormDecision } from "./feishu-forms";
 import {
   receivedAt,
   requiredString,
@@ -39,6 +44,7 @@ import {
   isFeishuChannelOwnerAuthorized,
   resolveFeishuChannelOwnerIds,
 } from "./feishu-proactive-action";
+import type { FeishuBoundThreadHit } from "./feishu-router";
 import {
   createFeishuRecallTransportFromClient,
   type FeishuRawClientLike,
@@ -76,7 +82,8 @@ function extractCardFallbackText(card: Record<string, unknown>, defaultText: str
 function isCardKitEntityId(cardId: string | undefined | null, messageId: string): cardId is string {
   if (!cardId || typeof cardId !== "string") return false;
   const trimmed = cardId.trim();
-  if (!trimmed || trimmed === messageId || trimmed.startsWith("om_")) return false;
+  // Reject empty, message IDs (`om_*`), and local synthetic business IDs (`ask:*`, `m1:*`, `gate:*`, etc.).
+  if (!trimmed || trimmed === messageId || trimmed.startsWith("om_") || trimmed.includes(":")) return false;
   return true;
 }
 
@@ -104,7 +111,7 @@ export async function updateFeishuV2Card(params: {
       const binding = params.db
         .query("SELECT card_id, card_sequence FROM channel_card_bindings WHERE message_id=? LIMIT 1")
         .get(params.messageId) as { card_id: string | null; card_sequence: number } | null;
-      if (!cardId && isCardKitEntityId(binding?.card_id, params.messageId)) {
+      if (isCardKitEntityId(binding?.card_id, params.messageId)) {
         cardId = binding!.card_id!.trim();
       }
       if (binding && typeof binding.card_sequence === "number") {
@@ -168,6 +175,185 @@ export function normalizeSecurityGateAnswer(rawAnswer: string, grantScope?: stri
   }
   if (answer === "reject") return "deny";
   return rawAnswer.trim();
+}
+
+/**
+ * Tier 1 quote resolution lookup: resolves a Feishu `omt_*` thread ID to its bound Topic/Work/Conversation
+ * across `personal_topics`, `conversations`, and `channel_outbound_ledger`.
+ */
+export function lookupBoundThreadByFeishuId(
+  db: Database,
+  threadId: string,
+): FeishuBoundThreadHit | null {
+  const cleanThreadId = threadId.trim();
+  if (!cleanThreadId) return null;
+
+  let topicId: string | undefined;
+  let workId: string | undefined;
+  let conversationId: string | undefined;
+  let rootOmId: string | undefined;
+
+  try {
+    const topic = findTopicByFeishuAnchor(db, { feishuOmtId: cleanThreadId });
+    if (topic) {
+      topicId = topic.id;
+      rootOmId = topic.feishuRootOmId;
+    }
+  } catch {
+    // personal_topics table may not exist in adapter-only databases
+  }
+
+  try {
+    ensureAdapterSchema(db);
+    const conv = (db
+      .query(
+        "SELECT id, work_id FROM conversations WHERE json_extract(address,'$.threadId')=? ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(cleanThreadId) ??
+      (rootOmId
+        ? db
+            .query(
+              "SELECT id, work_id FROM conversations WHERE json_extract(address,'$.rootMessageId')=? ORDER BY created_at DESC LIMIT 1",
+            )
+            .get(rootOmId)
+        : null)) as { id: string; work_id: string | null } | null;
+    if (conv) {
+      conversationId = conv.id;
+      if (conv.work_id) workId = conv.work_id;
+    }
+    if (!conversationId || !workId) {
+      const ledger = db
+        .query(
+          "SELECT conversation_id, work_id, root_message_id FROM channel_outbound_ledger WHERE thread_id=? ORDER BY created_at DESC LIMIT 1",
+        )
+        .get(cleanThreadId) as {
+        conversation_id: string | null;
+        work_id: string | null;
+        root_message_id: string | null;
+      } | null;
+      if (ledger) {
+        if (!conversationId && ledger.conversation_id) conversationId = ledger.conversation_id;
+        if (!workId && ledger.work_id) workId = ledger.work_id;
+        if (!topicId && ledger.root_message_id) topicId = ledger.root_message_id;
+      }
+    }
+  } catch {
+    // ignore schema/lookup errors
+  }
+
+  if (!topicId && !workId && !conversationId) return null;
+  return {
+    threadId: cleanThreadId,
+    ...(topicId ? { topicId } : {}),
+    ...(workId ? { workId } : {}),
+    ...(conversationId ? { conversationId } : {}),
+  };
+}
+
+/**
+ * Production V2 ask/clarification card selector for `ChannelMessage.decision`:
+ * - Form decisions (`input`/`editor`/`formFields`) -> `buildFormAskCardV2` (no illegal `behaviors` on submit)
+ * - Lightweight non-gate 2–4 option `select` decisions -> `buildInlineChoiceCardV2`
+ * - Returns null for security gates / grants / confirm cards so they continue using `buildDecisionCard`.
+ */
+export function buildOutboundDecisionCardV2(
+  message: ChannelMessage,
+): Record<string, unknown> | null {
+  const decision = message.decision;
+  if (!decision) return null;
+  const isGate = decision.options.includes("approve") && decision.options.includes("deny");
+  if (isGate || decision.itemId.startsWith("grant:")) return null;
+
+  const extraActionValue: Record<string, unknown> = {
+    revision: decision.revision,
+    ...(decision.materialFingerprint !== undefined
+      ? { materialFingerprint: decision.materialFingerprint }
+      : {}),
+    ...(message.address.threadId ? { threadId: message.address.threadId } : {}),
+    ...(message.address.rootMessageId ? { rootMessageId: message.address.rootMessageId } : {}),
+  };
+  const isTerminal = Boolean(message.terminal) || decision.options.length === 0;
+  const cardId = message.replaceCardId ?? `ask:${decision.itemId}`;
+
+  if (isFormDecision(decision)) {
+    const fields: FormAskFieldSpec[] = decision.formFields?.length
+      ? decision.formFields.map((f): FormAskFieldSpec => {
+          if (f.kind === "select") {
+            return {
+              kind: "single_select",
+              name: f.name,
+              label: f.label,
+              placeholder: f.placeholder,
+              required: f.required,
+              initialOption: f.defaultValue,
+              options: (f.options ?? []).map((opt) => ({ label: opt, value: opt })),
+            };
+          }
+          if (f.kind === "multi_select") {
+            return {
+              kind: "multi_select",
+              name: f.name,
+              label: f.label,
+              placeholder: f.placeholder,
+              required: f.required,
+              options: (f.options ?? []).map((opt) => ({ label: opt, value: opt })),
+            };
+          }
+          return {
+            kind: "input",
+            name: f.name,
+            label: f.label,
+            placeholder: f.placeholder,
+            required: f.required,
+            defaultValue: f.defaultValue,
+          };
+        })
+      : [
+          {
+            kind: "input",
+            name: "answer",
+            label: decision.requestMethod === "editor" ? "输入内容" : "回复内容",
+            placeholder: "请输入内容后点击提交…",
+            required: true,
+          },
+        ];
+
+    const card = buildFormAskCardV2({
+      cardId,
+      itemId: decision.itemId,
+      askId: decision.itemId,
+      targetVersion: decision.revision,
+      title: decision.title,
+      prompt: decision.detail ? `${decision.title}\n${decision.detail}` : decision.title,
+      fields,
+      ...(isTerminal ? { submittedSummary: decision.state } : {}),
+      extraActionValue,
+      fallbackWebUrl: decision.reviewUrl,
+    });
+    return card as unknown as Record<string, unknown>;
+  }
+
+  if (
+    decision.requestMethod === "select" &&
+    decision.options.length >= 2 &&
+    decision.options.length <= 4
+  ) {
+    const card = buildInlineChoiceCardV2({
+      cardId,
+      itemId: decision.itemId,
+      askId: decision.itemId,
+      targetVersion: decision.revision,
+      title: decision.title,
+      prompt: decision.detail ? `${decision.title}\n${decision.detail}` : decision.title,
+      options: decision.options.map((opt) => ({ label: opt, value: opt })),
+      ...(isTerminal ? { selectedValue: decision.state } : {}),
+      extraActionValue,
+      fallbackWebUrl: decision.reviewUrl,
+    });
+    return card as unknown as Record<string, unknown>;
+  }
+
+  return null;
 }
 
 /**
@@ -384,6 +570,7 @@ export async function handleSecurityGateDecisionCallback(params: {
   config: FeishuChannelConfig;
   client: FeishuRawClient;
   accept: (event: ChannelEvent) => Promise<void>;
+  trackBackground?: (task: Promise<void>) => void;
   action: FeishuSdkAction;
   value: Record<string, unknown>;
   identity: { eventId: string; tenantId: string };
@@ -500,15 +687,30 @@ export async function handleSecurityGateDecisionCallback(params: {
       state: isDenied ? "denied" : "resolved",
       receiptStage: "recorded",
     });
-    const updateRes = await updateFeishuV2Card({
-      client: params.client,
-      db: storeHandle?.store.database,
-      messageId,
-      explicitCardId,
-      card: updatedCard,
-      contextLabel: "security_gate_decision",
-    });
-
+    const patchTask = async (): Promise<{ ok: boolean }> => {
+      try {
+        const res = await updateFeishuV2Card({
+          client: params.client,
+          db: params.config.db,
+          messageId,
+          explicitCardId,
+          card: updatedCard,
+          contextLabel: "security_gate_decision",
+        });
+        return { ok: res.ok };
+      } catch (err) {
+        console.warn(
+          "[feishu-v2-ops] security_gate_decision background patch failed:",
+          err instanceof Error ? err.message : String(err),
+        );
+        return { ok: false };
+      }
+    };
+    if (params.trackBackground) {
+      params.trackBackground(patchTask().then(() => undefined));
+      return toastResponse("success", isDenied ? "已拒绝该高危操作。" : "已批准，正在执行…");
+    }
+    const updateRes = await patchTask();
     if (!updateRes.ok) {
       return toastResponse(
         "warning",
@@ -531,6 +733,7 @@ export async function handleRevokeExternalMessageCallback(params: {
   instanceId: string;
   config: FeishuChannelConfig;
   client: FeishuRawClient;
+  trackBackground?: (task: Promise<void>) => void;
   action: FeishuSdkAction;
   value: Record<string, unknown>;
   identity: { eventId: string; tenantId: string };
@@ -681,14 +884,21 @@ export async function handleRevokeExternalMessageCallback(params: {
       externalMessageId: result.externalMessageId,
       messageRecalled: true,
     });
-    await updateFeishuV2Card({
-      client: params.client,
-      db,
-      messageId: params.action.messageId,
-      explicitCardId,
-      card: recalledCard,
-      contextLabel: "revoke_external_message",
-    });
+    const patchRecalled = async () => {
+      await updateFeishuV2Card({
+        client: params.client,
+        db: params.config.db,
+        messageId: params.action.messageId,
+        explicitCardId,
+        card: recalledCard,
+        contextLabel: "revoke_external_message",
+      });
+    };
+    if (params.trackBackground) {
+      params.trackBackground(patchRecalled().catch(() => undefined));
+    } else {
+      await patchRecalled();
+    }
 
     return toastResponse("success", `已撤回外发消息 ${result.externalMessageId.slice(0, 14)}…`);
   } finally {

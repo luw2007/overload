@@ -9,6 +9,7 @@ import {
 import { PersonalTopicService } from "../personal-agent/topics";
 import { ProactiveStore } from "../proactive/store";
 import { issueExchangeTicket } from "../web/auth-tickets";
+import { buildFeishuAppLink } from "./feishu-vip-batcher";
 import type { ChannelCardTransportPort } from "./outcome-return";
 import { enqueueDelivery, ensureAdapterSchema } from "./store";
 import type { ChannelAdapter, ChannelAddress, SessionHandle } from "./types";
@@ -569,12 +570,6 @@ export async function reconcileOutcomeReturnPathsOp(params: {
 
       const targetPath = `/?topic=${encodeURIComponent(topic.id)}`;
       const focusRef = `topic:${topic.id}:${conv.owner_id}`;
-      const threadTicket = issueExchangeTicket(params.db, {
-        targetPath,
-        focusRef,
-        nowMs: params.nowMs,
-        hmacSecret,
-      });
       const deepLinkTicket = issueExchangeTicket(params.db, {
         targetPath,
         focusRef,
@@ -587,7 +582,7 @@ export async function reconcileOutcomeReturnPathsOp(params: {
         sourceChatType: ownerDm ? "group" : "p2p",
         rootMessageId: topic.feishuRootOmId,
         threadId: topic.feishuOmtId,
-        threadUrl: `${webBase}${threadTicket.exchangePath}`,
+        threadUrl: buildFeishuAppLink({ chatId: address.chatId, messageId: topic.feishuRootOmId }),
         webDeepLinkUrl: `${webBase}${deepLinkTicket.exchangePath}`,
         ownerP2pChatId: ownerDm?.chatId,
         nowMs: params.nowMs,

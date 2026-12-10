@@ -234,7 +234,26 @@ export class AdapterService {
     return;
    }
    if (command === "/next" || command.startsWith("/next ")) {
-    handleNextCommandOp(this.db, event, owner, workId, command, () => void this.syncReactions().catch(() => {}));
+    await handleNextCommandOp(
+     this.db,
+     event,
+     owner,
+     workId,
+     command,
+     () => void this.syncReactions().catch(() => {}),
+     {
+      steerActiveTurn: async (conversationId, turnId, instruction) => {
+       if (!this.config.runtime.capabilities.steer) return null;
+       const handle = this.handles.get(conversationId);
+       if (!handle?.steer) return null;
+       const lease = this.db
+        .query("SELECT owner_token FROM runtime_ownership WHERE session_id=? AND expires_at>?")
+        .get(handle.reference.sessionId, Date.now()) as { owner_token: string } | null;
+       if (lease?.owner_token !== this.token) return null;
+       return handle.steer(turnId, instruction);
+      },
+     },
+    );
     return;
    }
    if (
