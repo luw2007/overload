@@ -156,7 +156,9 @@ function updateProps(dom, nextProps, prevProps) {
   }
 }
 
-function createDomNode(vnode) {
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function createDomNode(vnode, isSvg = false) {
   const resolved = resolveVNode(vnode);
   if (resolved === null || resolved === undefined || typeof resolved === "boolean") {
     return document.createTextNode("");
@@ -174,14 +176,18 @@ function createDomNode(vnode) {
   if (resolved.type === Fragment) {
     const frag = document.createDocumentFragment();
     for (const child of resolved.props.children || []) {
-      frag.appendChild(createDomNode(child));
+      frag.appendChild(createDomNode(child, isSvg));
     }
     return frag;
   }
-  const el = document.createElement(resolved.type);
+  const elIsSvg = resolved.type === "svg" ? true : isSvg;
+  const el = elIsSvg && typeof document.createElementNS === "function"
+    ? document.createElementNS(SVG_NS, resolved.type)
+    : document.createElement(resolved.type);
   updateProps(el, resolved.props, {});
+  const childIsSvg = resolved.type === "foreignObject" ? false : elIsSvg;
   for (const child of resolved.props.children || []) {
-    el.appendChild(createDomNode(child));
+    el.appendChild(createDomNode(child, childIsSvg));
   }
   el._vnode = resolved;
   return el;
@@ -195,7 +201,7 @@ function isSameVNode(a, b) {
   return a.type === b.type && a.key === b.key;
 }
 
-function patchNode(parent, dom, nextVNode, prevVNode) {
+function patchNode(parent, dom, nextVNode, prevVNode, isSvg = false) {
   const next = resolveVNode(nextVNode);
   const prev = resolveVNode(prevVNode);
 
@@ -205,7 +211,7 @@ function patchNode(parent, dom, nextVNode, prevVNode) {
   }
 
   if (!dom) {
-    const created = createDomNode(next);
+    const created = createDomNode(next, isSvg);
     parent.appendChild(created);
     return created;
   }
@@ -229,24 +235,25 @@ function patchNode(parent, dom, nextVNode, prevVNode) {
       dom._vnode = next;
       return dom;
     }
-    const created = createDomNode(next);
+    const created = createDomNode(next, isSvg);
     parent.replaceChild(created, dom);
     return created;
   }
 
   if (!prev || typeof prev !== "object" || prev.type !== next.type || prev.key !== next.key || dom.nodeType !== 1) {
-    const created = createDomNode(next);
+    const created = createDomNode(next, isSvg);
     parent.replaceChild(created, dom);
     return created;
   }
 
+  const nextIsSvg = next.type === "svg" ? true : (next.type === "foreignObject" ? false : isSvg);
   updateProps(dom, next.props, prev.props || {});
-  patchChildren(dom, next.props.children || [], prev.props?.children || []);
+  patchChildren(dom, next.props.children || [], prev.props?.children || [], nextIsSvg);
   dom._vnode = next;
   return dom;
 }
 
-function patchChildren(parent, nextChildren, prevChildren) {
+function patchChildren(parent, nextChildren, prevChildren, isSvg = false) {
   const hasKeys = nextChildren.some((c) => c && typeof c === "object" && c.key !== null);
 
   if (!hasKeys) {
@@ -258,9 +265,9 @@ function patchChildren(parent, nextChildren, prevChildren) {
       if (i >= nextChildren.length) {
         if (existingDom) parent.removeChild(existingDom);
       } else if (!existingDom) {
-        parent.appendChild(createDomNode(nextChild));
+        parent.appendChild(createDomNode(nextChild, isSvg));
       } else {
-        patchNode(parent, existingDom, nextChild, prevChild);
+        patchNode(parent, existingDom, nextChild, prevChild, isSvg);
       }
     }
     while (parent.childNodes.length > nextChildren.length) {
@@ -298,9 +305,9 @@ function patchChildren(parent, nextChildren, prevChildren) {
 
     let patchedDom;
     if (match && isSameVNode(match.vnode, nextChild)) {
-      patchedDom = patchNode(parent, match.dom, nextChild, match.vnode);
+      patchedDom = patchNode(parent, match.dom, nextChild, match.vnode, isSvg);
     } else {
-      patchedDom = createDomNode(nextChild);
+      patchedDom = createDomNode(nextChild, isSvg);
       if (match && match.dom.parentNode === parent) parent.replaceChild(patchedDom, match.dom);
     }
     if (patchedDom) nextDoms.push(patchedDom);

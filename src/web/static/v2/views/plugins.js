@@ -5,6 +5,7 @@
 
 import { formatTimestamp } from "../format.js";
 import { escapeHtml, h, renderToString } from "../vendor/preact-lite.js";
+import { renderSvgLineChartVNode, renderSvgRrgChartVNode } from "./plugins-charts.js";
 
 export { escapeHtml };
 
@@ -188,6 +189,9 @@ function renderNativePageBodyVNode(pluginId, pageSpec, payload, loading, error) 
         )
       : null,
     sections.map((sec, sIdx) => {
+      if (!sec || typeof sec !== "object") return null;
+      if (sec.kind === "svg_line") return renderSvgLineChartVNode(sec, `sec-${sIdx}`);
+      if (sec.kind === "svg_rrg") return renderSvgRrgChartVNode(sec, `sec-${sIdx}`);
       if (sec.kind === "table") {
         const cols = Array.isArray(sec.columns) ? sec.columns : [];
         const rows = Array.isArray(sec.rows) ? sec.rows : [];
@@ -225,7 +229,33 @@ function renderNativePageBodyVNode(pluginId, pageSpec, payload, loading, error) 
               ),
         );
       }
-      if (sec.kind === "markdown" && sec.text) {
+      if (sec.kind === "kv") {
+        const items = Array.isArray(sec.items)
+          ? sec.items
+          : (sec.entries && typeof sec.entries === "object"
+            ? Object.entries(sec.entries).map(([label, value]) => ({ label, value }))
+            : []);
+        return h(
+          "div",
+          { key: `sec-${sIdx}`, class: "v2-native-section" },
+          sec.title ? h("h5", { class: "v2-plugin-subhead" }, String(sec.title)) : null,
+          items.length === 0
+            ? h("p", { class: "v2-empty" }, "暂无数据")
+            : h(
+                "div",
+                { class: "v2-kpis" },
+                items.map((item, ii) =>
+                  h(
+                    "div",
+                    { key: `kv-${ii}`, class: `v2-kpi${item?.tone ? ` v2-kpi--${item.tone}` : ""}` },
+                    h("span", { class: "v2-kpi__label" }, String(item?.label || "")),
+                    h("strong", { class: "v2-kpi__value" }, String(item?.value ?? "—")),
+                  ),
+                ),
+              ),
+        );
+      }
+      if ((sec.kind === "markdown" || sec.kind === "text") && sec.text) {
         return h(
           "div",
           { key: `sec-${sIdx}`, class: "v2-native-section" },

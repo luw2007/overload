@@ -413,13 +413,33 @@ describe("plugins unified platform UI helpers", () => {
           activeMarket: "USD",
           kpis: [{ label: "主策略年化", value: "+40.91%", tone: "ok" }],
           alerts: [{ tone: "warning", text: "模拟账本隔离" }],
-          sections: [{ title: "策略榜", kind: "table", columns: ["策略", "年化"], rows: [["hmm_regime_defensive", "+40.91%"]] }],
+          sections: [
+            {
+              title: "主策略净值曲线",
+              kind: "svg_line",
+              valueFormat: "currency",
+              labels: ["2025-12", "2026-06", "2026-12"],
+              series: [{ name: "hmm_regime_defensive", values: [100000, 118500, 140910] }],
+            },
+            {
+              title: "OpenBB RRG 四象限轨迹",
+              kind: "svg_rrg",
+              points: [
+                { symbol: "US.NVDA", rs_ratio: 105.2, rs_mom: 103.4, quadrant: "Leading", tail: [[101, 100.5], [105.2, 103.4]] },
+                { symbol: "US.TLT", rs_ratio: 96.4, rs_mom: 97.1, quadrant: "Lagging" },
+              ],
+            },
+            { title: "策略榜", kind: "table", columns: ["策略", "年化"], rows: [["hmm_regime_defensive", "+40.91%"]] },
+          ],
         },
       },
     });
     expect(pagesHtml).toContain('data-native-page="overview"');
     expect(pagesHtml).toContain("+40.91%");
     expect(pagesHtml).toContain("hmm_regime_defensive");
+    expect(pagesHtml).toContain("v2-svg-chart");
+    expect(pagesHtml).toContain("Leading 领涨");
+    expect(pagesHtml).toContain("US.NVDA");
 
     const embedHtml = renderPluginsPanel({
       pluginsDir: "/tmp/plugins",
