@@ -8,9 +8,11 @@ import {
   localCalendarDay,
   runDailyBrief,
   runWatch,
+  savePulseNotifyState,
   type StructuredBrief,
 } from "./brief";
 import {
+  DEFAULT_ATTENTION_BREAKER_CONFIG,
   evaluateAttentionBreaker,
   type AttentionBreakerConfig,
   type AttentionBreakerResult,
@@ -25,7 +27,17 @@ import {
 } from "./evidence-envelope";
 import type { CollectedSignals, CollectHighSignalOptions } from "./collect";
 import { distillDecisionFriction } from "./distill";
-import { OutcomeReturnPath, runPersonalAgentTick, type PersonalAgentTickSummary } from "../personal-agent";
+import {
+  initiativePolicyFor,
+  loadProactivePolicy,
+  type InitiativeLevel,
+} from "./initiative";
+import {
+  OutcomeReturnPath,
+  runPersonalAgentTick,
+  type PersonalAgentTickSummary,
+} from "../personal-agent";
+import { retireExpiredNoSideEffectCards } from "../control/attention-material";
 import { reconcileProactiveOutbox } from "./outbox-bridge";
 import type { PiCodeRunnerDeps } from "./pi-runner";
 import { executeProactiveTask } from "./runtime";
@@ -44,6 +56,10 @@ export interface PulseOptions {
   force?: boolean;
   skipInvestScan?: boolean;
   skipDailyBrief?: boolean;
+  initiativeLevel?: InitiativeLevel;
+  briefWeekdaysOnly?: boolean;
+  skipEmptyBrief?: boolean;
+  antiStacking?: boolean;
   now?: Date;
   collectFn?: (windowHours: number, options?: CollectHighSignalOptions) => Promise<CollectedSignals>;
   synthesizeFn?: (prompt: string, model?: string) => Promise<string>;
@@ -55,6 +71,8 @@ export interface PulseOptions {
 export interface PulseSummary {
   at: string;
   paused: boolean;
+  initiativeLevel?: InitiativeLevel;
+  retiredExpiredCards?: number;
   recoveredRuns: number;
   outboxReconciled: number;
   watch: {
@@ -151,31 +169,113 @@ function writePulseHeartbeat(path: string, summary: PulseSummary): void {
   renameSync(tmp, path);
 }
 
-function countTodayElasticSends(store: ProactiveStore, now: Date): number {
+interface OutboundLedgerSnapshot {
+  dailyElasticSentCount: number;
+  lastInterruptAt: number | null;
+  lastElasticSentAt: number | null;
+  recentDedupTimestamps: Record<string, number>;
+}
+
+function aggregateOutboundLedgerState(
+  store: ProactiveStore,
+  now: Date,
+  dedupWindowMs = DEFAULT_ATTENTION_BREAKER_CONFIG.dedupCooldownMs,
+): OutboundLedgerSnapshot {
   const exists = store.database
     .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_outbound_ledger'")
     .get();
-  if (!exists) return 0;
+  if (!exists) {
+    return {
+      dailyElasticSentCount: 0,
+      lastInterruptAt: null,
+      lastElasticSentAt: null,
+      recentDedupTimestamps: {},
+    };
+  }
+  const nowMs = now.getTime();
   const startOfDayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const endOfDayMs = startOfDayMs + 86_400_000;
-  const row = store.database
+  const countRow = store.database
     .query<{ n: number }, [number, number]>(
       "SELECT count(*) AS n FROM channel_outbound_ledger WHERE card_kind = 'watch' AND created_at >= ? AND created_at < ?",
     )
     .get(startOfDayMs, endOfDayMs);
-  return row?.n ?? 0;
+
+  const lastInterruptRow = store.database
+    .query<{ ts: number | null }, [number]>(
+      "SELECT MAX(created_at) AS ts FROM channel_outbound_ledger WHERE card_kind IN ('watch', 'brief', 'decision', 'action_message') AND created_at <= ?",
+    )
+    .get(nowMs);
+
+  const lastElasticRow = store.database
+    .query<{ ts: number | null }, [number]>(
+      "SELECT MAX(created_at) AS ts FROM channel_outbound_ledger WHERE card_kind = 'watch' AND created_at <= ?",
+    )
+    .get(nowMs);
+
+  const dedupSinceMs = nowMs - dedupWindowMs;
+  const recentRows = store.database
+    .query<
+      { message_id: string; card_kind: string; item_id: string | null; work_id: string | null; created_at: number },
+      [number, number]
+    >(
+      "SELECT message_id, card_kind, item_id, work_id, created_at FROM channel_outbound_ledger WHERE created_at >= ? AND created_at <= ? ORDER BY created_at DESC",
+    )
+    .all(dedupSinceMs, nowMs);
+
+  const recentDedupTimestamps: Record<string, number> = {};
+  const recordKey = (key: string | null | undefined, ts: number): void => {
+    if (!key) return;
+    const prev = recentDedupTimestamps[key];
+    if (prev === undefined || ts > prev) recentDedupTimestamps[key] = ts;
+  };
+
+  for (const row of recentRows) {
+    recordKey(row.item_id, row.created_at);
+    recordKey(row.work_id, row.created_at);
+  }
+
+  const hasDeliveries = store.database
+    .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_deliveries'")
+    .get();
+  if (hasDeliveries) {
+    const deliveryRows = store.database
+      .query<{ business_key: string; created_at: number }, [number, number]>(
+        `SELECT d.business_key, l.created_at
+         FROM channel_deliveries d
+         JOIN channel_outbound_ledger l ON l.message_id = d.message_id
+         WHERE d.state = 'sent' AND l.created_at >= ? AND l.created_at <= ?`,
+      )
+      .all(dedupSinceMs, nowMs);
+    for (const row of deliveryRows) {
+      recordKey(row.business_key, row.created_at);
+    }
+  }
+
+  return {
+    dailyElasticSentCount: countRow?.n ?? 0,
+    lastInterruptAt: typeof lastInterruptRow?.ts === "number" ? lastInterruptRow.ts : null,
+    lastElasticSentAt: typeof lastElasticRow?.ts === "number" ? lastElasticRow.ts : null,
+    recentDedupTimestamps,
+  };
 }
 
-function shouldTriggerDailyBrief(
+export function shouldTriggerDailyBrief(
   now: Date,
   briefHour: number,
   briefMinute: number,
   quietStart: string,
   quietEnd: string,
   lastBriefDay?: string,
+  options?: { weekdaysOnly?: boolean; lastBriefFailedDay?: string },
 ): { due: boolean; reason?: string } {
   const today = localCalendarDay(now);
   if (lastBriefDay === today) return { due: false, reason: "already_sent_today" };
+  if (options?.lastBriefFailedDay === today) return { due: false, reason: "failed_today_backoff" };
+  if (options?.weekdaysOnly !== false) {
+    const dow = now.getDay();
+    if (dow === 0 || dow === 6) return { due: false, reason: "weekend_skipped" };
+  }
   if (isQuietHours(now, quietStart, quietEnd)) return { due: false, reason: "quiet_hours" };
   const nowMins = now.getHours() * 60 + now.getMinutes();
   const targetMins = briefHour * 60 + briefMinute;
@@ -217,24 +317,52 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
       return summary;
     }
 
+    const policy = loadProactivePolicy(config.stateDir, store);
+    const initiativeLevel = options?.initiativeLevel ?? policy.initiativeLevel;
+    const tierPolicy = initiativePolicyFor(initiativeLevel);
+    const briefWeekdaysOnly = options?.briefWeekdaysOnly ?? policy.briefWeekdaysOnly;
+    const skipEmptyBrief = options?.skipEmptyBrief ?? policy.skipEmptyBrief;
+    const antiStacking = options?.antiStacking ?? policy.antiStacking;
+
+    const hasControlAttention = Boolean(
+      store.database
+        .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_attention'")
+        .get(),
+    );
+    const retiredExpiredCards =
+      !options?.dryRun && hasControlAttention
+        ? retireExpiredNoSideEffectCards(
+            store.database,
+            now.getTime(),
+            policy.expiredCardGraceHours * 3600_000,
+          )
+        : 0;
+
     const pendingGateCount = store.listPendingApprovals().length;
-    const dailyElasticSentCount = countTodayElasticSends(store, now);
+    const ledgerState = aggregateOutboundLedgerState(store, now);
     const dayKey = localCalendarDay(now);
+    const attentionCandidate: AttentionCandidate = {
+      signalId: `pulse-watch:${dayKey}`,
+      kind: "elastic_nudge",
+      dedupKey: `pulse-watch:${now.getTime()}`,
+    };
+
     const attentionGate = evaluatePulseAttentionGate(
-      {
-        signalId: `pulse-watch:${dayKey}`,
-        kind: "elastic_nudge",
-        dedupKey: `pulse-watch:${dayKey}`,
-      },
+      attentionCandidate,
       {
         now,
         pendingGateCount,
-        dailyElasticSentCount,
+        dailyElasticSentCount: ledgerState.dailyElasticSentCount,
+        lastInterruptAt: ledgerState.lastInterruptAt,
+        lastElasticSentAt: ledgerState.lastElasticSentAt,
+        recentDedupTimestamps: ledgerState.recentDedupTimestamps,
       },
       {
         quietStart: config.quietStart,
         quietEnd: config.quietEnd,
         timezoneOffsetMinutes: -now.getTimezoneOffset(),
+        maxDailyElasticPushes: tierPolicy.maxDailyElasticPushes,
+        minInterruptIntervalMs: tierPolicy.minInterruptIntervalMs,
       },
     );
 
@@ -247,6 +375,7 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
             controlPath: config.controlPath,
             store,
             now,
+            initiativeLevel,
             skipInvestScan: options?.skipInvestScan,
             collectFn: options?.collectFn,
             sendCard: options?.sendCard,
@@ -274,6 +403,9 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
     const personalAgent = runPersonalAgentTick(store, config, {
       now,
       dryRun: options?.dryRun,
+      enableGoalFollowUps: tierPolicy.allowGoalFollowUps,
+      enableCheckins: tierPolicy.allowCheckins,
+      antiStacking,
     });
 
     const runnableTasks = store
@@ -290,6 +422,10 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
           config.quietStart,
           config.quietEnd,
           notifyState.lastBriefDay,
+          {
+            weekdaysOnly: briefWeekdaysOnly,
+            lastBriefFailedDay: notifyState.lastBriefFailedDay,
+          },
         );
 
     const distillRes = distillDecisionFriction(store.database, {
@@ -312,6 +448,8 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
       const summary: PulseSummary = {
         at: now.toISOString(),
         paused: false,
+        initiativeLevel,
+        retiredExpiredCards,
         recoveredRuns,
         outboxReconciled,
         watch: {
@@ -340,7 +478,7 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
     if (!options?.skipDailyBrief) {
       const check = briefCheck;
       if (check.due) {
-        let briefOut: { messageId?: string; brief: StructuredBrief };
+        let briefOut: { messageId?: string; brief: StructuredBrief; skipped?: boolean; reason?: string };
         try {
           briefOut = await runDailyBrief({
             dryRun: options?.dryRun,
@@ -348,17 +486,30 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
             controlPath: config.controlPath,
             store,
             now,
+            initiativeLevel,
+            skipEmptyBrief,
             collectFn: options?.collectFn,
             synthesizeFn: options?.synthesizeFn,
             sendCard: options?.sendCard,
           });
-          dailyBrief = {
-            triggered: !options?.dryRun,
-            messageId: briefOut.messageId,
-            items: briefOut.brief.items.length,
-            reason: options?.dryRun ? "dry_run" : undefined,
-          };
+          dailyBrief = briefOut.skipped
+            ? {
+                triggered: false,
+                items: 0,
+                reason: briefOut.reason ?? "empty_signals",
+              }
+            : {
+                triggered: !options?.dryRun,
+                messageId: briefOut.messageId,
+                items: briefOut.brief.items.length,
+                reason: options?.dryRun ? "dry_run" : undefined,
+              };
         } catch (err) {
+          if (!options?.dryRun) {
+            const latestState = loadPulseNotifyState(store, allowLegacy);
+            latestState.lastBriefFailedDay = dayKey;
+            savePulseNotifyState(store, latestState, now.getTime());
+          }
           dailyBrief = {
             triggered: false,
             reason: `error:${err instanceof Error ? err.message : String(err)}`,
@@ -389,6 +540,8 @@ export async function runProactivePulse(options?: PulseOptions): Promise<PulseSu
     const summary: PulseSummary = {
       at: now.toISOString(),
       paused: false,
+      initiativeLevel,
+      retiredExpiredCards,
       recoveredRuns,
       outboxReconciled,
       watch: {

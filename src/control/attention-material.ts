@@ -41,13 +41,108 @@ export function upsertAttention(db:Database,input:Omit<AttentionItem,"revision"|
     emitAttention(db,item,row?"attention.updated":"attention.created");return item;});return tx.immediate() as AttentionItem;
 }
 export function getAttention(db:Database,itemId:string):AttentionItem|null {ensureControlSchema(db);const row=db.query("SELECT * FROM control_attention WHERE item_id=?").get(itemId) as Record<string,unknown>|null;return row?attentionFrom(row):null;}
-export function listAttention(db: Database, zone?: AttentionZone, now = Date.now(), options: { updated_since?: number; limit?: number } = {}): AttentionItem[] {
+export const DEFAULT_EXPIRED_CARD_GRACE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Auto-transitions open, no-side-effect attention cards whose `expires_at` has elapsed
+ * past `graceMs` from `open` (Now) to `superseded` (Done), preventing stale cards from
+ * cluttering Now while never silently retiring cards with in-flight/unverified side effects.
+ */
+export function retireExpiredNoSideEffectCards(
+  db: Database,
+  now = Date.now(),
+  graceMs = DEFAULT_EXPIRED_CARD_GRACE_MS,
+): number {
+  ensureControlSchema(db);
+  const cutoff = now - Math.max(0, graceMs);
+  const hasCandidate = db
+    .query(
+      "SELECT 1 FROM control_attention WHERE state='open' AND effect_state='not_started' AND expires_at IS NOT NULL AND expires_at<=? LIMIT 1",
+    )
+    .get(cutoff);
+  if (!hasCandidate) return 0;
+
+  const hasReceipts = tableExists(db, "decision_receipts");
+  const unappliedReceiptStmt = hasReceipts
+    ? db.query(
+        "SELECT 1 FROM decision_receipts WHERE consumer_owner=? AND approval_id=? AND applied_at IS NULL LIMIT 1",
+      )
+    : null;
+
+  const runRetirement = (): number => {
+    const rows = db
+      .query(
+        "SELECT * FROM control_attention WHERE state='open' AND effect_state='not_started' AND expires_at IS NOT NULL AND expires_at<=? ORDER BY expires_at ASC, item_id ASC",
+      )
+      .all(cutoff) as Record<string, unknown>[];
+    let retired = 0;
+    for (const row of rows) {
+      const prior = attentionFrom(row);
+      if (unappliedReceiptStmt && prior.consumer_owner && prior.approval_id) {
+        if (unappliedReceiptStmt.get(prior.consumer_owner, prior.approval_id)) continue;
+      }
+      const detail = {
+        reason: "expired_grace_elapsed",
+        expired_at: prior.expires_at,
+        grace_ms: Math.max(0, graceMs),
+      };
+      const superseded: AttentionItem = {
+        ...prior,
+        revision: prior.revision + 1,
+        state: "superseded",
+        updated_at: now,
+        evidence: {
+          ...prior.evidence,
+          auto_superseded_reason: "expired_grace_elapsed",
+          auto_superseded_at: now,
+        },
+      };
+      persistAttention(db, prior, superseded, "superseded", detail, now);
+      retired += 1;
+    }
+    return retired;
+  };
+
+  if (db.inTransaction) return runRetirement();
+  return db.transaction(runRetirement).immediate() as number;
+}
+
+function resolveExpiredCardGraceMs(db: Database, explicitGraceMs?: number): number {
+  if (explicitGraceMs !== undefined) return explicitGraceMs;
+  if (!tableExists(db, "proactive_settings")) return DEFAULT_EXPIRED_CARD_GRACE_MS;
+  const row = db
+    .query("SELECT value FROM proactive_settings WHERE key='proactive:policy'")
+    .get() as { value: unknown } | null;
+  if (!row || typeof row.value !== "string") return DEFAULT_EXPIRED_CARD_GRACE_MS;
+  try {
+    const parsed = JSON.parse(row.value) as Record<string, unknown> | null;
+    const nested =
+      parsed && typeof parsed.proactive === "object" && parsed.proactive !== null
+        ? (parsed.proactive as Record<string, unknown>)
+        : null;
+    const raw =
+      nested && "expiredCardGraceHours" in nested
+        ? nested.expiredCardGraceHours
+        : parsed?.expiredCardGraceHours;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+      return Math.min(168, raw) * 3600_000;
+    }
+  } catch {
+    // Ignore malformed policy setting
+  }
+  return DEFAULT_EXPIRED_CARD_GRACE_MS;
+}
+
+export function listAttention(db: Database, zone?: AttentionZone, now = Date.now(), options: { updated_since?: number; limit?: number; expired_grace_ms?: number } = {}): AttentionItem[] {
   ensureControlSchema(db);
   if (options.updated_since !== undefined && (!Number.isSafeInteger(options.updated_since) || options.updated_since < 0)) {
     throw new ControlError("invalid", "updated_since must be a nonnegative integer");
   }
   if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 1)) {
     throw new ControlError("invalid", "limit must be a positive integer");
+  }
+  if (zone === "now" || zone === "done" || zone === undefined) {
+    retireExpiredNoSideEffectCards(db, now, resolveExpiredCardGraceMs(db, options.expired_grace_ms));
   }
   let sql = zone === "done" ? "SELECT * FROM control_attention INDEXED BY control_attention_done_updated WHERE state IN ('resolved','superseded')" : "SELECT * FROM control_attention WHERE 1=1";
   const params: unknown[] = [];
@@ -66,7 +161,7 @@ export function listAttention(db: Database, zone?: AttentionZone, now = Date.now
 export function listAttentionPage(
   db: Database,
   zone: AttentionZone,
-  options: AttentionPageOptions = {},
+  options: AttentionPageOptions & { expired_grace_ms?: number } = {},
   now = Date.now()
 ): AttentionPage {
   ensureControlSchema(db);
@@ -76,6 +171,9 @@ export function listAttentionPage(
   }
   if (options.updated_since !== undefined && (!Number.isSafeInteger(options.updated_since) || options.updated_since < 0)) {
     throw new ControlError("invalid", "updated_since must be a nonnegative integer");
+  }
+  if (zone === "now" || zone === "done") {
+    retireExpiredNoSideEffectCards(db, now, resolveExpiredCardGraceMs(db, options.expired_grace_ms));
   }
   let cursorTuple: { u: number; i: string } | null = null;
   if (options.cursor !== undefined) {

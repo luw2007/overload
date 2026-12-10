@@ -312,3 +312,55 @@ test("an already-delivered card is loaded once and updated in-place; unreadable 
     expect(ctx.fake.sent).toHaveLength(0);
   } finally { await ctx.restore(); }
 });
+
+test("degraded CardKit 2.0 message.get fallback returns Web Pulse warning without poisoning card store", async () => {
+  const ctx = await proactiveHarness();
+  try {
+    const degradedFallback = {
+      title: "Overload 外部强信号提醒",
+      elements: [[
+        { tag: "img", image_key: "img_v3_test" },
+        { tag: "text", text: "请升级至最新版本客户端，以查看内容" },
+        { tag: "text", text: "" },
+      ]],
+    };
+    const clickValue = {
+      kind: "proactive_action",
+      actionType: "dispatch",
+      cardItemId: "degraded-item-1",
+      label: "投研盘前研究异常 (2026-12-02)",
+      prompt: "核对投研信号",
+      source: "invest",
+    };
+
+    ctx.fake.originalCards.set("degraded-unregistered", {
+      chatId: "owner-dm",
+      card: degradedFallback,
+    });
+    const res1 = await ctx.fake.emit("cardAction", {
+      ...ctx.action(clickValue, "degraded-1"),
+      messageId: "degraded-unregistered",
+    });
+    expect(res1?.toast).toMatchObject({ type: "warning" });
+    expect(res1?.toast?.content).toContain("未在本实例注册或已过期");
+    expect(ctx.cards.has("degraded-unregistered")).toBeFalse();
+    const row1 = ctx.store.database
+      .query("SELECT message_id FROM proactive_brief_cards WHERE message_id=?")
+      .get("degraded-unregistered");
+    expect(row1).toBeNull();
+
+    // Simulate a previously poisoned degraded row already persisted in proactive_brief_cards
+    ctx.cards.register("poisoned-degraded-card", degradedFallback);
+    expect(ctx.cards.has("poisoned-degraded-card")).toBeFalse();
+    ctx.fake.originalCards.set("poisoned-degraded-card", {
+      chatId: "owner-dm",
+      card: degradedFallback,
+    });
+    const res2 = await ctx.fake.emit("cardAction", {
+      ...ctx.action(clickValue, "degraded-2"),
+      messageId: "poisoned-degraded-card",
+    });
+    expect(res2?.toast).toMatchObject({ type: "warning" });
+    expect(res2?.toast?.content).toContain("Web Pulse");
+  } finally { await ctx.restore(); }
+});

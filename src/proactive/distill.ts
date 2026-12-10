@@ -6,7 +6,7 @@ import { immediateTx } from "../shared/sqlite";
 export interface DistillationCandidate {
   proposalId: string;
   itemId: string;
-  kind: "repeated_rejection" | "negative_feedback";
+  kind: "repeated_rejection" | "negative_feedback" | "repeated_cancellation";
   patternKey: string;
   sampleCount: number;
   proposedEffect: "mute" | "downgrade_inbox";
@@ -17,6 +17,7 @@ export interface DistillationCandidate {
 export interface DistillResult {
   evaluatedReceipts: number;
   evaluatedFeedback: number;
+  evaluatedCancellations: number;
   nominated: DistillationCandidate | null;
 }
 
@@ -71,6 +72,7 @@ export function distillDecisionFriction(
 
   let evaluatedReceipts = 0;
   let evaluatedFeedback = 0;
+  let evaluatedCancellations = 0;
 
   type CandidateDraft = Omit<DistillationCandidate, "attention">;
   const drafts: CandidateDraft[] = [];
@@ -163,13 +165,57 @@ export function distillDecisionFriction(
     }
   }
 
+  if (tables.has("proactive_tasks")) {
+    const sinceIso = new Date(since).toISOString();
+    const cancelledRows = db
+      .query(
+        `SELECT id, title, category, error, updated_at
+         FROM proactive_tasks
+         WHERE status = 'cancelled' AND updated_at >= ?`,
+      )
+      .all(sinceIso) as Array<{
+      id: string;
+      title: string;
+      category: string;
+      error: string | null;
+      updated_at: string;
+    }>;
+    evaluatedCancellations = cancelledRows.length;
+
+    const groupedCancelled = new Map<string, { count: number; category: string; sampleTitle: string }>();
+    for (const row of cancelledRows) {
+      const normalizedTitle = row.title.replace(/\s+/g, " ").trim().slice(0, 32);
+      const category = (row.category || "general").trim();
+      const key = `${category}:${normalizedTitle}`;
+      const cur = groupedCancelled.get(key) ?? { count: 0, category, sampleTitle: normalizedTitle };
+      cur.count++;
+      groupedCancelled.set(key, cur);
+    }
+
+    for (const [patternKey, stat] of groupedCancelled) {
+      if (stat.count < minSamples) continue;
+      const hash = createHash("sha256").update(`cancel:${patternKey}`).digest("hex").slice(0, 16);
+      const itemId = `distill:proposal:${hash}`;
+      if (tables.has("control_attention") && getAttention(db, itemId)) continue;
+      drafts.push({
+        proposalId: hash,
+        itemId,
+        kind: "repeated_cancellation",
+        patternKey,
+        sampleCount: stat.count,
+        proposedEffect: "downgrade_inbox",
+        summary: `近 ${Math.round(windowMs / 86_400_000)} 天内连续 ${stat.count} 次取消同类任务「${stat.sampleTitle}」(${stat.category})`,
+      });
+    }
+  }
+
   drafts.sort((a, b) => b.sampleCount - a.sampleCount || a.proposalId.localeCompare(b.proposalId));
   const best = drafts[0] ?? null;
   if (!best) {
-    return { evaluatedReceipts, evaluatedFeedback, nominated: null };
+    return { evaluatedReceipts, evaluatedFeedback, evaluatedCancellations, nominated: null };
   }
   if (options?.dryRun) {
-    return { evaluatedReceipts, evaluatedFeedback, nominated: best };
+    return { evaluatedReceipts, evaluatedFeedback, evaluatedCancellations, nominated: best };
   }
 
   const attention = immediateTx(db, () => {
@@ -210,6 +256,7 @@ export function distillDecisionFriction(
   return {
     evaluatedReceipts,
     evaluatedFeedback,
+    evaluatedCancellations,
     nominated: { ...best, attention },
   };
 }

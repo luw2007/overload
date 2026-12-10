@@ -116,9 +116,10 @@ export async function runPluginSubprocess(
 
 export async function runPluginPreCollect(
   plugin: PluginManifest,
-  options?: { dryRun?: boolean; stateDir?: string },
+  options?: { dryRun?: boolean; stateDir?: string; force?: boolean },
 ): Promise<void> {
   if (!plugin.collector?.preCollect) return;
+  if (!options?.force && plugin.tasksEnabled === false) return;
   try {
     await runPluginSubprocess(plugin, plugin.collector.preCollect, {
       extraArgs: options?.dryRun ? ["--dry-run"] : undefined,
@@ -131,11 +132,14 @@ export async function runPluginPreCollect(
 
 export async function collectPluginSignals(
   plugin: PluginManifest,
-  options?: { windowHours?: number; now?: Date; stateDir?: string },
+  options?: { windowHours?: number; now?: Date; stateDir?: string; force?: boolean },
 ): Promise<{ summary: SourceSummary; items: SignalItem[] }> {
   const source = plugin.collector?.source ?? plugin.id;
   if (!plugin.collector) {
     return { summary: { source, ok: true, count: 0 }, items: [] };
+  }
+  if (!options?.force && plugin.tasksEnabled === false) {
+    return { summary: { source, ok: true, count: 0, details: "tasks paused" }, items: [] };
   }
   const now = options?.now ?? new Date();
   const windowHours = options?.windowHours ?? 24;

@@ -1,6 +1,6 @@
 import { isRecord } from "../proactive/types";
-import { getPlugin, inspectPluginHealth, loadPlugins, setPluginEnabled } from "./registry";
-import { collectPluginSignals, readPluginConfigFile } from "./runtime";
+import { getPlugin, inspectPluginHealth, loadPlugins, setPluginEnabled, setPluginTasksEnabled } from "./registry";
+import { collectPluginSignals, readPluginConfigFile, runPluginPreCollect } from "./runtime";
 import type { PluginSidecarManager } from "./sidecar";
 
 function jsonNoStore(data: unknown, init?: ResponseInit): Response {
@@ -36,8 +36,11 @@ export async function pluginRoute(
   // Sidecar reverse proxy: /plugins/:id/sidecar(/*)
   const sidecarProxyMatch = path.match(/^\/plugins\/([^/]+)\/sidecar(\/.*)?$/);
   if (sidecarProxyMatch) {
+    if (!sidecarProxyMatch[2]) {
+      return Response.redirect(`${path}/${url.search}`, 308);
+    }
     const id = decodeURIComponent(sidecarProxyMatch[1]!);
-    const subPath = sidecarProxyMatch[2] || "/";
+    const subPath = sidecarProxyMatch[2];
     const loaded = getPlugin(id, options.stateDir, { pluginsDir: options.pluginsDir, includeDisabled: true });
     if (!loaded) return jsonNoStore({ error: "plugin not found" }, { status: 404 });
     if (!loaded.manifest.enabled) return jsonNoStore({ error: "plugin is disabled" }, { status: 409 });
@@ -105,7 +108,71 @@ export async function pluginRoute(
       ok: true,
       manifest: updated.loaded.manifest,
       health: inspectPluginHealth(updated.loaded),
+      sidecar: updated.loaded.manifest.sidecar ? options.sidecars.status(id) : null,
     });
+  }
+
+  const tasksToggleMatch = path.match(/^\/api\/plugins\/([^/]+)\/tasks\/toggle$/);
+  if (request.method === "POST" && tasksToggleMatch) {
+    const id = decodeURIComponent(tasksToggleMatch[1]!);
+    let body: Record<string, unknown> = {};
+    try {
+      const parsed = (await request.json()) as unknown;
+      if (isRecord(parsed)) body = parsed;
+    } catch {
+      return jsonNoStore({ error: "JSON object required" }, { status: 400 });
+    }
+    if (typeof body.tasksEnabled !== "boolean") {
+      return jsonNoStore({ error: "boolean 'tasksEnabled' is required" }, { status: 400 });
+    }
+    const updated = setPluginTasksEnabled(id, body.tasksEnabled, options.stateDir, { pluginsDir: options.pluginsDir });
+    if (!updated.ok) return jsonNoStore({ error: updated.error }, { status: 404 });
+    return jsonNoStore({
+      ok: true,
+      manifest: updated.loaded.manifest,
+      health: inspectPluginHealth(updated.loaded),
+      sidecar: updated.loaded.manifest.sidecar ? options.sidecars.status(id) : null,
+    });
+  }
+
+  const runMatch = path.match(/^\/api\/plugins\/([^/]+)\/run$/);
+  if (request.method === "POST" && runMatch) {
+    const id = decodeURIComponent(runMatch[1]!);
+    const loaded = getPlugin(id, options.stateDir, { pluginsDir: options.pluginsDir, includeDisabled: true });
+    if (!loaded) return jsonNoStore({ error: "plugin not found" }, { status: 404 });
+    if (!loaded.manifest.enabled) return jsonNoStore({ error: "plugin is disabled" }, { status: 409 });
+    if (!loaded.manifest.collector) return jsonNoStore({ error: "plugin has no collector slot" }, { status: 400 });
+    let preCollectRan = false;
+    if (loaded.manifest.collector.preCollect) {
+      await runPluginPreCollect(loaded.manifest, { dryRun: false, stateDir: options.stateDir, force: true });
+      preCollectRan = true;
+    }
+    const res = await collectPluginSignals(loaded.manifest, {
+      windowHours: 24,
+      stateDir: options.stateDir,
+      force: true,
+    });
+    return jsonNoStore({ ok: res.summary.ok, preCollectRan, summary: res.summary, items: res.items });
+  }
+
+  const startSidecarMatch = path.match(/^\/api\/plugins\/([^/]+)\/sidecar\/start$/);
+  if (request.method === "POST" && startSidecarMatch) {
+    const id = decodeURIComponent(startSidecarMatch[1]!);
+    const loaded = getPlugin(id, options.stateDir, { pluginsDir: options.pluginsDir, includeDisabled: true });
+    if (!loaded) return jsonNoStore({ error: "plugin not found" }, { status: 404 });
+    if (!loaded.manifest.enabled) return jsonNoStore({ error: "plugin is disabled" }, { status: 409 });
+    if (!loaded.manifest.sidecar) return jsonNoStore({ error: "plugin has no sidecar slot" }, { status: 404 });
+    try {
+      await options.sidecars.ensureStarted(loaded.manifest);
+      return jsonNoStore({
+        ok: true,
+        pluginId: id,
+        sidecar: options.sidecars.status(id),
+        url: `/plugins/${encodeURIComponent(id)}/sidecar/`,
+      });
+    } catch (err) {
+      return jsonNoStore({ error: err instanceof Error ? err.message : String(err) }, { status: 502 });
+    }
   }
 
   const collectMatch = path.match(/^\/api\/plugins\/([^/]+)\/collect$/);
@@ -130,7 +197,7 @@ export async function pluginRoute(
   if (request.method === "POST" && stopSidecarMatch) {
     const id = decodeURIComponent(stopSidecarMatch[1]!);
     const stopped = options.sidecars.stop(id);
-    return jsonNoStore({ ok: true, pluginId: id, stopped });
+    return jsonNoStore({ ok: true, pluginId: id, stopped, sidecar: options.sidecars.status(id) });
   }
 
   return null;

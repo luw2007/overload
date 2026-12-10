@@ -42,6 +42,7 @@ import { ProactiveCardStore } from "./card-state";
 import { findPluginBySource, loadPlugins } from "../plugins/registry";
 import { runPluginPreCollect } from "../plugins/runtime";
 import { findInvestDomain, loadDomains, matchDomainForSignal, type DomainConfig } from "./domains";
+import { filterSignalsForInitiative, loadProactivePolicy, type InitiativeLevel } from "./initiative";
 import { ProactiveStore } from "./store";
 import { defaultProactiveStateDir, loadProactiveConfig } from "./types";
 
@@ -76,6 +77,8 @@ export async function runInvestSignalScan(dryRun: boolean, stateDir = OVERLOAD_D
 export interface PulseNotifyState {
   lastBriefAt?: string;
   lastBriefDay?: string;
+  lastBriefSkipReason?: string;
+  lastBriefFailedDay?: string;
   notifiedIds: Record<string, string>;
 }
 
@@ -146,6 +149,8 @@ export function savePulseNotifyState(store: ProactiveStore, state: PulseNotifySt
     JSON.stringify({
       lastBriefAt: state.lastBriefAt,
       lastBriefDay: state.lastBriefDay,
+      ...(state.lastBriefSkipReason ? { lastBriefSkipReason: state.lastBriefSkipReason } : {}),
+      ...(state.lastBriefFailedDay ? { lastBriefFailedDay: state.lastBriefFailedDay } : {}),
       notifiedIds: cleaned,
     }),
   );
@@ -507,6 +512,8 @@ export interface RunDailyBriefOptions {
   controlPath?: string;
   store?: ProactiveStore;
   now?: Date;
+  initiativeLevel?: InitiativeLevel;
+  skipEmptyBrief?: boolean;
   collectFn?: (windowHours: number, options?: CollectHighSignalOptions) => Promise<CollectedSignals>;
   synthesizeFn?: (prompt: string, model?: string) => Promise<string>;
   sendCard?: (card: FeishuCardV2) => Promise<string>;
@@ -514,23 +521,27 @@ export interface RunDailyBriefOptions {
 
 export async function runDailyBrief(
   options?: RunDailyBriefOptions,
-): Promise<{ messageId?: string; brief: StructuredBrief; signals: CollectedSignals }> {
+): Promise<{ messageId?: string; brief: StructuredBrief; signals: CollectedSignals; skipped?: boolean; reason?: string }> {
   const now = options?.now ?? new Date();
   const cfg = loadProactiveConfig(options?.stateDir, { controlPath: options?.controlPath });
   const ownsStore = !options?.store;
   const store = options?.store ?? new ProactiveStore(cfg.stateDir, { controlPath: cfg.controlPath });
+  const policy = loadProactivePolicy(cfg.stateDir, store);
+  const initiativeLevel = options?.initiativeLevel ?? policy.initiativeLevel;
+  const skipEmptyBrief = options?.skipEmptyBrief ?? policy.skipEmptyBrief;
   const collect = options?.collectFn ?? collectHighSignal;
   const synthesize = options?.synthesizeFn ?? synthesizeWithPi;
   const send = options?.sendCard ?? sendFeishuInteractiveCard;
 
   try {
-    const signals = filterCollectedMessages(await collect(options?.windowHours ?? 24, {
+    const rawSignals = filterCollectedMessages(await collect(options?.windowHours ?? 24, {
       store,
       includeOverloadContext: true,
       sources: cfg.sources,
       localInboxDir: cfg.sources.localInbox,
       now,
     }), store);
+    const { signals } = filterSignalsForInitiative(rawSignals, initiativeLevel);
     const sourceLine = signals.sources
       .map(s => `${s.source}:${s.ok ? s.count : "ERR"}${s.filteredOut ? `(已滤${s.filteredOut})` : ""}`)
       .join(" · ");
@@ -569,12 +580,28 @@ export async function runDailyBrief(
 
     let brief: StructuredBrief;
     if (signals.items.length === 0) {
-      // D8(A): Zero-LLM short-circuit when all sources have 0 actionable items.
+      // D8(A) + weekdays-and-skip-empty: Zero-LLM short-circuit & silent skip when 0 actionable signals.
       brief = {
         overview: "当前无新增待处理高信噪比信号。",
         items: [],
         agenda: [],
       };
+      if (skipEmptyBrief) {
+        const reason = "empty_signals";
+        if (!options?.dryRun) {
+          const allowLegacy = cfg.stateDir === defaultProactiveStateDir();
+          const state = loadPulseNotifyState(store, allowLegacy);
+          state.lastBriefAt = now.toISOString();
+          state.lastBriefDay = localCalendarDay(now);
+          state.lastBriefSkipReason = reason;
+          savePulseNotifyState(store, state, now.getTime());
+          store.addEvent("brief_skipped", "0 信号静默跳过晨报推送", state.lastBriefDay, {
+            reason,
+            sourceLine,
+          });
+        }
+        return { brief, signals, skipped: true, reason };
+      }
     } else {
       try {
         const raw = await synthesize(prompt, cfg.briefModel);
@@ -611,6 +638,8 @@ export async function runDailyBrief(
     const state = loadPulseNotifyState(store, allowLegacy);
     state.lastBriefAt = now.toISOString();
     state.lastBriefDay = localCalendarDay(now);
+    state.lastBriefSkipReason = undefined;
+    state.lastBriefFailedDay = undefined;
     for (const item of signals.items) {
       if (item.source !== "overload") state.notifiedIds[item.id] = state.lastBriefAt;
     }
@@ -627,6 +656,7 @@ export interface RunWatchOptions {
   controlPath?: string;
   store?: ProactiveStore;
   now?: Date;
+  initiativeLevel?: InitiativeLevel;
   skipInvestScan?: boolean;
   collectFn?: (windowHours: number, options?: CollectHighSignalOptions) => Promise<CollectedSignals>;
   sendCard?: (card: FeishuCardV2) => Promise<string>;
@@ -656,17 +686,20 @@ export async function runWatch(
   }
   const ownsStore = !options?.store;
   const store = options?.store ?? new ProactiveStore(cfg.stateDir, { controlPath: cfg.controlPath });
+  const policy = loadProactivePolicy(cfg.stateDir, store);
+  const initiativeLevel = options?.initiativeLevel ?? policy.initiativeLevel;
   const collect = options?.collectFn ?? collectHighSignal;
   const send = options?.sendCard ?? sendFeishuInteractiveCard;
 
   try {
-    const signals = filterCollectedMessages(await collect(2, {
+    const rawSignals = filterCollectedMessages(await collect(2, {
       store,
       includeOverloadContext: false,
       sources: cfg.sources,
       localInboxDir: cfg.sources.localInbox,
       now,
     }), store);
+    const { signals } = filterSignalsForInitiative(rawSignals, initiativeLevel);
     const allowLegacy = cfg.stateDir === defaultProactiveStateDir();
     const state = loadPulseNotifyState(store, allowLegacy);
     const freshUrgent: SignalItem[] = filterExternalUrgentSignals(signals.items, state.notifiedIds);

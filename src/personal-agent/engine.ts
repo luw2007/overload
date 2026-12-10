@@ -24,11 +24,119 @@ import {
 
 export const CHECKIN_MIN_GAP_MS = 18 * 60 * 60 * 1000;
 
+export interface NeedsHumanSnapshot {
+  readonly factFingerprint: string;
+  readonly questionValid?: boolean;
+  readonly updatedAtMs?: number;
+}
+
+export interface NeedsHumanResurfaceDecision {
+  readonly resurface: boolean;
+  readonly reason: "facts_changed" | "question_invalidated" | "unchanged_anti_nag";
+}
+
+/**
+ * Anti-nag guard for pending `needs_human` items: only update/re-surface when
+ * underlying facts changed or the original question became invalid—never solely
+ * because time elapsed.
+ */
+export function shouldResurfaceNeedsHuman(
+  previous: NeedsHumanSnapshot,
+  current: NeedsHumanSnapshot,
+): NeedsHumanResurfaceDecision {
+  if (current.questionValid === false) {
+    return { resurface: true, reason: "question_invalidated" };
+  }
+  if (current.factFingerprint !== previous.factFingerprint) {
+    return { resurface: true, reason: "facts_changed" };
+  }
+  return { resurface: false, reason: "unchanged_anti_nag" };
+}
+
+function tableExists(db: ProactiveStore["database"], name: string): boolean {
+  return Boolean(
+    db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name),
+  );
+}
+
+/**
+ * Anti-Stacking guard: returns true if the latest proactive outreach (`checkin` / `goal_followup`)
+ * is still unacknowledged and no user reply/inbound activity occurred after it.
+ */
+export function hasUnrepliedProactiveOutreach(
+  db: ProactiveStore["database"],
+  nowMs: number,
+): boolean {
+  const latest = db
+    .query<{ id: string; acknowledged: number; created_at: string }, []>(
+      "SELECT id, acknowledged, created_at FROM personal_coordinator_events WHERE kind IN ('checkin', 'goal_followup') ORDER BY created_at DESC LIMIT 1",
+    )
+    .get();
+  if (!latest || latest.acknowledged === 1) return false;
+  const sentMs = Date.parse(latest.created_at);
+  if (!Number.isFinite(sentMs) || sentMs > nowMs) return false;
+
+  if (tableExists(db, "conversation_turns")) {
+    const reply = db
+      .query<{ created_at: number }, [number, number]>(
+        "SELECT created_at FROM conversation_turns WHERE created_at > ? AND created_at <= ? LIMIT 1",
+      )
+      .get(sentMs, nowMs);
+    if (reply) return false;
+  }
+  if (tableExists(db, "channel_inbound")) {
+    const inbound = db
+      .query<{ received_at: number }, [number, number]>(
+        "SELECT received_at FROM channel_inbound WHERE received_at > ? AND received_at <= ? LIMIT 1",
+      )
+      .get(sentMs, nowMs);
+    if (inbound) return false;
+  }
+  return true;
+}
+
+function hasOpenNeedsHumanAttention(db: ProactiveStore["database"]): boolean {
+  if (!tableExists(db, "control_attention")) return false;
+  return Boolean(
+    db
+      .query(
+        "SELECT 1 FROM control_attention WHERE state='open' AND decision_mode='human_only' LIMIT 1",
+      )
+      .get(),
+  );
+}
+
+function lastGoalFollowUpFact(
+  db: ProactiveStore["database"],
+  goalId: string,
+): { lastUpdatedAt?: string; acknowledged: boolean } | undefined {
+  const rows = db
+    .query<{ metadata: string; acknowledged: number }, []>(
+      "SELECT metadata, acknowledged FROM personal_coordinator_events WHERE kind='goal_followup' ORDER BY created_at DESC LIMIT 20",
+    )
+    .all();
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.metadata) as Record<string, unknown>;
+      if (parsed?.goalId === goalId) {
+        return {
+          lastUpdatedAt: typeof parsed.lastUpdatedAt === "string" ? parsed.lastUpdatedAt : undefined,
+          acknowledged: row.acknowledged === 1,
+        };
+      }
+    } catch {
+      // Ignore malformed metadata
+    }
+  }
+  return undefined;
+}
+
 export interface PersonalAgentTickOptions {
   now?: Date;
   timeZone?: string;
   enableCheckins?: boolean;
   enableGoalFollowUps?: boolean;
+  antiStacking?: boolean;
   dryRun?: boolean;
 }
 
@@ -194,9 +302,19 @@ export function runPersonalAgentTick(
     return summary;
   }
 
-  // Step 3: Quiet hours guard for proactive goal follow-ups & check-ins.
+  // Step 3: Quiet hours, Anti-Stacking, and needs_human anti-nag guards for proactive follow-ups & check-ins.
   if (isQuietHoursInZone(nowMs, config.quietStart, config.quietEnd, timeZone)) {
     summary.skippedReason = "quiet_hours";
+    return summary;
+  }
+
+  if (options?.antiStacking !== false && hasUnrepliedProactiveOutreach(store.database, nowMs)) {
+    summary.skippedReason = "anti_stacking_unreplied";
+    return summary;
+  }
+
+  if (hasOpenNeedsHumanAttention(store.database)) {
+    summary.skippedReason = "needs_human_pending";
     return summary;
   }
 
@@ -223,6 +341,18 @@ export function runPersonalAgentTick(
         const recentlyFollowedIds = new Set(recentGoals.map(r => r.claim_key.split("@")[0]!));
         const stale = findStaleGoal(goals, nowMs, recentlyFollowedIds);
         if (stale) {
+          const prevFollowUp = lastGoalFollowUpFact(store.database, stale.id);
+          const resurfaceCheck =
+            prevFollowUp && !prevFollowUp.acknowledged && prevFollowUp.lastUpdatedAt
+              ? shouldResurfaceNeedsHuman(
+                  { factFingerprint: `goal:${stale.id}:${prevFollowUp.lastUpdatedAt}` },
+                  { factFingerprint: `goal:${stale.id}:${stale.updated_at}`, updatedAtMs: nowMs },
+                )
+              : { resurface: true as const, reason: "facts_changed" as const };
+          if (!resurfaceCheck.resurface) {
+            summary.skippedReason = "needs_human_anti_nag";
+            return summary;
+          }
           const claimId = `goal-${randomUUID()}`;
           const gKey = goalClaimKey(stale.id, day);
           const gotDay = claims.tryClaim("checkin", day, claimId, "pulse", nowMs);

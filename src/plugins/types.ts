@@ -89,6 +89,7 @@ export interface PluginManifest {
   description?: string;
   cwd: string;
   enabled: boolean;
+  tasksEnabled?: boolean;
   category?: string;
   keywords?: string[];
   readOnlyByDefault?: boolean;

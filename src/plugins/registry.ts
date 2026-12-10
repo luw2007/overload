@@ -111,6 +111,7 @@ export function validatePluginManifest(
     description: typeof raw.description === "string" && raw.description.trim() ? raw.description.trim() : undefined,
     cwd,
     enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
+    tasksEnabled: raw.tasksEnabled === undefined ? true : Boolean(raw.tasksEnabled),
     category: typeof raw.category === "string" && raw.category.trim() ? raw.category.trim() : undefined,
     keywords: Array.isArray(raw.keywords)
       ? raw.keywords.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map(v => v.trim())
@@ -355,6 +356,22 @@ export function setPluginEnabled(
   if (!existing) return { ok: false, error: `Plugin '${id}' not found` };
   const raw = JSON.parse(readFileSync(existing.manifestPath, "utf8")) as Record<string, unknown>;
   raw.enabled = enabled;
+  const validated = validatePluginManifest(raw, existing.manifest.id);
+  if (!validated.ok) return validated;
+  writeFileSync(existing.manifestPath, JSON.stringify(raw, null, 2) + "\n", { mode: 0o600 });
+  return { ok: true, loaded: { manifest: validated.manifest, manifestPath: existing.manifestPath } };
+}
+
+export function setPluginTasksEnabled(
+  id: string,
+  tasksEnabled: boolean,
+  stateDir?: string,
+  options?: { pluginsDir?: string },
+): { ok: true; loaded: LoadedPlugin } | { ok: false; error: string } {
+  const existing = getPlugin(id, stateDir, { pluginsDir: options?.pluginsDir, includeDisabled: true });
+  if (!existing) return { ok: false, error: `Plugin '${id}' not found` };
+  const raw = JSON.parse(readFileSync(existing.manifestPath, "utf8")) as Record<string, unknown>;
+  raw.tasksEnabled = tasksEnabled;
   const validated = validatePluginManifest(raw, existing.manifest.id);
   if (!validated.ok) return validated;
   writeFileSync(existing.manifestPath, JSON.stringify(raw, null, 2) + "\n", { mode: 0o600 });

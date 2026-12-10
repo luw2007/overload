@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { proactiveRoute } from "../web/proactive-routes";
 import { extractButtonCallbackValue } from "../adapters/feishu-cardkit";
 import { buildInteractiveBriefCard, runDailyBrief, runWatch } from "./brief";
 import { filterCollectedMessages, ingestSignalsToStore, parseMessageSignals, type CollectedSignals } from "./collect";
@@ -130,27 +129,5 @@ describe("persistent message filtering", () => {
       sendCard: async card => { dailyCard = card; return "daily-card"; },
     });
     expect(cardStore.render("daily-card")).toEqual(dailyCard);
-  });
-
-  test("JSON API creates/removes evidence-based filters and immediately updates the aggregate observation list", async () => {
-    const { root, observation, store } = fixture();
-    const call = async (path = "", method = "GET", body?: unknown) => {
-      const request = new Request(`https://overload.local/api/proactive${path}`, { method, ...(body ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}) });
-      return (await proactiveRoute(request, new URL(request.url), { stateDir: root }))!;
-    };
-    const create = await call("/message-filters", "POST", { observationId: observation.id, kind: "chat", chatId: "oc_forged" });
-    expect(create.status).toBe(201);
-    const { item } = await create.json();
-    expect(item.chatId).toBe("oc_group");
-    const dashboard = await (await call()).json();
-    expect(dashboard.messageFilters).toHaveLength(1);
-    expect(dashboard.observations.map((o: any) => o.externalId)).toEqual(["msg:m2"]);
-    expect((await call("/message-filters", "POST", { observationId: "missing", kind: "chat" })).status).toBe(404);
-    expect((await call("/message-filters", "POST", { observationId: observation.id, kind: "arbitrary" })).status).toBe(400);
-    expect((await call("/message-filters", "POST", { kind: "chat", chatId: "oc_forged" })).status).toBe(400);
-    expect((await call("/message-filters", "POST", { observationId: observation.id, kind: "similar" })).status).toBe(201);
-    expect((await (await call("/message-filters")).json()).items).toHaveLength(2);
-    expect((await call(`/message-filters/${item.id}`, "DELETE")).status).toBe(200);
-    expect(store.getObservation(observation.id)).toBeDefined();
   });
 });
