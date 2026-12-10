@@ -4,6 +4,7 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
+import { FactWorker } from "../control/fact-worker";
 import { getAttention, openStore } from "../control/store";
 import { openMailbox } from "../decision-bot/mailbox";
 import { Orchestrator } from "../orchestrator/orchestrator";
@@ -576,6 +577,7 @@ async function startLockedDaemon(
   let ownsCoordinatorDb = false;
   let bridge: CoordinatorBridge | null = null;
   let workers: CoordinatorWorkers | null = null;
+  let factWorker: FactWorker | null = null;
   let service: AdapterService | undefined;
   let timer: NodeJS.Timeout | undefined;
 
@@ -780,6 +782,8 @@ async function startLockedDaemon(
       }
     };
     await service.start();
+    factWorker = new FactWorker(db);
+    factWorker.start();
     timer = setInterval(() => void tick(), 1000);
     await tick();
     let stopped = false;
@@ -791,6 +795,7 @@ async function startLockedDaemon(
         if (stopping) return stopping;
         stopping = (async () => {
           clearInterval(timer);
+          factWorker?.stop();
           await service!.stop();
           web?.stop(true);
           await workers?.close();
@@ -807,6 +812,7 @@ async function startLockedDaemon(
     };
   } catch (error) {
     clearInterval(timer);
+    factWorker?.stop();
     const failures: unknown[] = [];
     try {
       await service?.stop();

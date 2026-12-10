@@ -431,3 +431,127 @@ export function unlinkProblemObject(db: Database, problem_id: string, object_id:
   ensureControlSchema(db);
   db.query("DELETE FROM control_context_problem_objects WHERE problem_id=? AND object_id=? AND role=?").run(problem_id, object_id, role);
 }
+
+// ========== 实时薄目录纯 SQL 分页查询（零 LLM） ==========
+
+export type LiveOverviewKind = "topic" | "attention" | "wait" | "work" | "receipt";
+
+export interface LiveOverviewRow {
+  readonly id: string;
+  readonly kind: LiveOverviewKind;
+  readonly status: string;
+  readonly title: string;
+  readonly updatedAt: number;
+}
+
+function existingTables(db: Database, names: readonly string[]): Set<string> {
+  const placeholders = names.map(() => "?").join(",");
+  const rows = db
+    .query(`SELECT name FROM sqlite_master WHERE type='table' AND name IN (${placeholders})`)
+    .all(...names) as Array<{ name: string }>;
+  return new Set(rows.map((r) => r.name));
+}
+
+/**
+ * Pure SQL paginated directory query across active topics, open attention items,
+ * active waits, active works, and recent outcome receipts. Zero LLM calls.
+ */
+export function queryLiveOverviewRows(
+  db: Database,
+  opts: { page?: number; pageSize?: number; workId?: string } = {},
+): { rows: LiveOverviewRow[]; hasMore: boolean } {
+  const page = Number.isSafeInteger(opts.page) && (opts.page ?? 1) >= 1 ? opts.page! : 1;
+  const pageSize = Math.max(1, Math.min(opts.pageSize ?? 50, 200));
+  const offset = (page - 1) * pageSize;
+
+  const tables = existingTables(db, [
+    "personal_topics",
+    "control_attention",
+    "control_waits",
+    "control_works",
+    "personal_outcomes",
+  ]);
+
+  const branches: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (tables.has("control_works")) {
+    if (opts.workId) {
+      branches.push(
+        "SELECT work_id AS id, 'work' AS kind, state AS status, title AS title, updated_at AS updated_at FROM control_works WHERE state='active' AND work_id=?",
+      );
+      params.push(opts.workId);
+    } else {
+      branches.push(
+        "SELECT work_id AS id, 'work' AS kind, state AS status, title AS title, updated_at AS updated_at FROM control_works WHERE state='active'",
+      );
+    }
+  }
+
+  if (tables.has("control_attention")) {
+    if (opts.workId) {
+      branches.push(
+        "SELECT item_id AS id, 'attention' AS kind, urgency AS status, conclusion AS title, updated_at AS updated_at FROM control_attention WHERE state='open' AND work_id=?",
+      );
+      params.push(opts.workId);
+    } else {
+      branches.push(
+        "SELECT item_id AS id, 'attention' AS kind, urgency AS status, conclusion AS title, updated_at AS updated_at FROM control_attention WHERE state='open'",
+      );
+    }
+  }
+
+  if (tables.has("control_waits")) {
+    if (opts.workId) {
+      branches.push(
+        "SELECT wait_id AS id, 'wait' AS kind, state AS status, condition_kind AS title, updated_at AS updated_at FROM control_waits WHERE state IN ('watching','ready') AND work_id=?",
+      );
+      params.push(opts.workId);
+    } else {
+      branches.push(
+        "SELECT wait_id AS id, 'wait' AS kind, state AS status, condition_kind AS title, updated_at AS updated_at FROM control_waits WHERE state IN ('watching','ready')",
+      );
+    }
+  }
+
+  if (!opts.workId && tables.has("personal_topics")) {
+    branches.push(
+      "SELECT topic_id AS id, 'topic' AS kind, CASE WHEN current_task_id IS NOT NULL THEN 'active' ELSE 'idle' END AS status, title AS title, COALESCE(CAST(strftime('%s', updated_at) AS INTEGER) * 1000, 0) AS updated_at FROM personal_topics",
+    );
+  }
+
+  if (!opts.workId && tables.has("personal_outcomes")) {
+    branches.push(
+      "SELECT outcome_key AS id, 'receipt' AS kind, status AS status, summary AS title, COALESCE(CAST(strftime('%s', delivered_at) AS INTEGER) * 1000, 0) AS updated_at FROM personal_outcomes",
+    );
+  }
+
+  if (branches.length === 0) return { rows: [], hasMore: false };
+
+  const sql = `
+    SELECT id, kind, status, title, updated_at
+    FROM (${branches.join(" UNION ALL ")})
+    ORDER BY updated_at DESC, id ASC
+    LIMIT ? OFFSET ?
+  `;
+  const rawRows = db.query(sql).all(...params, pageSize + 1, offset) as Array<{
+    id: string;
+    kind: LiveOverviewKind;
+    status: string;
+    title: string;
+    updated_at: number;
+  }>;
+
+  const hasMore = rawRows.length > pageSize;
+  const rows: LiveOverviewRow[] = rawRows.slice(0, pageSize).map((r) =>
+    Object.freeze({
+      id: String(r.id),
+      kind: r.kind,
+      status: String(r.status),
+      title: String(r.title ?? "").replace(/\s+/g, " ").trim().slice(0, 160),
+      updatedAt: Number(r.updated_at ?? 0),
+    }),
+  );
+
+  return { rows, hasMore };
+}

@@ -1,12 +1,15 @@
 import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { deriveAttentionDecisionOptions, deriveAttentionMaterialInputs, ensureControlSchema, getAttention, getWork, projectAttentionMaterial } from "./store";
 import type { AttentionItem, DecisionOption, Work } from "./types";
 import { listSemanticAssessments, type SemanticAssessment } from "./semantic-assessments";
 import {
   getProblemTree,
   listObjectsByProblem,
+  queryLiveOverviewRows,
   type ContextCtype,
   type ContextObject,
+  type LiveOverviewRow,
   type ObjectVersion,
 } from "./context-pool";
 import { checkVisibility, type VisibilityLevel, type Purpose } from "./visibility-policy";
@@ -123,6 +126,42 @@ export interface SceneCheckpoint {
   checkpoint?: string;
 }
 
+export const DEFAULT_LIVE_OVERVIEW_MAX_CHARS = 9000;
+export const MAX_LIVE_OVERVIEW_CHARS = 9000;
+
+export interface FrozenEntityRef {
+  readonly kind: string;
+  readonly id: string;
+}
+
+export interface FrozenRawEvidence {
+  readonly source: string;
+  readonly excerpt: string;
+  readonly sha256: string;
+}
+
+export interface FrozenEvidencePack {
+  readonly snapshotId: string;
+  readonly frozenAt: number;
+  readonly entityRefs: ReadonlyArray<FrozenEntityRef>; // 仅 *_id / *_ids
+  readonly rawEvidence: ReadonlyArray<FrozenRawEvidence>;
+  // 禁止声明或透传 upstreamReasoning / inferredSummary 等未验证推理字段
+}
+
+export interface LiveOverviewSlice {
+  readonly generatedAt: number;
+  readonly maxChars: number; // 默认 9000，硬封顶 9000
+  readonly page: number;
+  readonly rows: ReadonlyArray<{
+    readonly id: string;
+    readonly kind: string;
+    readonly status: string;
+    readonly title: string;
+    readonly updatedAt: number;
+  }>;
+  readonly truncated: boolean;
+}
+
 export interface AgentTaskPackage {
   package_type: "agent_task";
   consumer_id: string;
@@ -134,6 +173,8 @@ export interface AgentTaskPackage {
   prior_decisions: PriorDecisionWithOwner[];
   artifacts: ArtifactRef[];
   scene_checkpoint: SceneCheckpoint | null;
+  frozen_evidence?: FrozenEvidencePack;
+  live_overview?: LiveOverviewSlice;
   budget_limited?: boolean;
 }
 
@@ -552,6 +593,33 @@ export function assembleAgentTask(db: Database, input: GetContextPackageInput): 
     }
   }
 
+  const frozen_evidence = buildFrozenEvidencePack({
+    rawEvidence: [
+      ...relevant_facts.map((f) => ({
+        source: f.reference,
+        excerpt: f.summary,
+      })),
+      ...artifacts.map((a) => ({
+        source: a.reference,
+        excerpt: `artifact:${a.object_id}`,
+        sha256: a.content_hash,
+      })),
+    ],
+    associations: {
+      work_id: input.work_id,
+      consumer_id: input.consumer_id,
+      ...(input.problem_id ? { problem_id: input.problem_id } : {}),
+      fact_object_ids: relevant_facts.map((f) => f.object_id),
+      decision_object_ids: prior_decisions.map((d) => d.object_id),
+      artifact_object_ids: artifacts.map((a) => a.object_id),
+    },
+  });
+
+  const live_overview = buildLiveOverviewSlice(db, {
+    workId: input.work_id,
+    maxChars: DEFAULT_LIVE_OVERVIEW_MAX_CHARS,
+  });
+
   const pkg: AgentTaskPackage = {
     package_type: "agent_task",
     consumer_id: input.consumer_id,
@@ -563,6 +631,8 @@ export function assembleAgentTask(db: Database, input: GetContextPackageInput): 
     prior_decisions,
     artifacts,
     scene_checkpoint,
+    frozen_evidence,
+    live_overview,
   };
 
   applyAgentTaskBudget(pkg, budget.max_bytes);
@@ -575,7 +645,13 @@ function applyAgentTaskBudget(pkg: AgentTaskPackage, maxBytes?: number): void {
   pkg.budget_limited = true;
   let guard = 0;
   while (estimatePackageSize(pkg) > maxBytes && guard++ < 100) {
-    if (pkg.relevant_facts.length > 2) {
+    if (pkg.live_overview && pkg.live_overview.rows.length > 0) {
+      pkg.live_overview = Object.freeze({
+        ...pkg.live_overview,
+        rows: Object.freeze(pkg.live_overview.rows.slice(0, Math.floor(pkg.live_overview.rows.length / 2))),
+        truncated: true,
+      });
+    } else if (pkg.relevant_facts.length > 2) {
       pkg.relevant_facts.length = Math.ceil(pkg.relevant_facts.length / 2);
     } else if (pkg.prior_decisions.length > 1) {
       pkg.prior_decisions.length = Math.floor(pkg.prior_decisions.length / 2);
@@ -652,6 +728,147 @@ export function getContextPackage(input: GetContextPackageInput): AssemblyResult
     default:
       return blocked(`unknown package_type: ${input.package_type}`, "needs_context");
   }
+}
+
+// ========== 双视图硬隔离：frozen_evidence + live_overview ==========
+
+const ENTITY_ID_KEY_RE = /^([a-z][a-z0-9_]*)_(id|ids)$/i;
+
+/**
+ * Extracts ONLY `*_id` / `*_ids` entity references from an arbitrary association bag.
+ * All upstream model reasoning, guesses, inferred summaries, or free-form prose fields
+ * are mechanically dropped at the boundary.
+ */
+export function extractEntityIdRefs(
+  associations?: Record<string, unknown> | null,
+): ReadonlyArray<FrozenEntityRef> {
+  if (!associations || typeof associations !== "object") return Object.freeze([]);
+  const refs: FrozenEntityRef[] = [];
+  const seen = new Set<string>();
+  for (const [key, value] of Object.entries(associations)) {
+    const match = ENTITY_ID_KEY_RE.exec(key);
+    if (!match) continue;
+    const kind = match[1]!.toLowerCase();
+    const isPlural = match[2]!.toLowerCase() === "ids";
+    if (isPlural && Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item !== "string") continue;
+        const id = item.trim();
+        if (!id) continue;
+        const dedupe = `${kind}:${id}`;
+        if (!seen.has(dedupe)) {
+          seen.add(dedupe);
+          refs.push(Object.freeze({ kind, id }));
+        }
+      }
+    } else if (!isPlural && typeof value === "string") {
+      const id = value.trim();
+      if (!id) continue;
+      const dedupe = `${kind}:${id}`;
+      if (!seen.has(dedupe)) {
+        seen.add(dedupe);
+        refs.push(Object.freeze({ kind, id }));
+      }
+    }
+  }
+  return Object.freeze(refs);
+}
+
+/**
+ * Freezes raw evidence and `*_id` / `*_ids` entity references at task creation time.
+ * Deliberately strips any upstream unverified model reasoning or inferred conclusions.
+ */
+export function buildFrozenEvidencePack(input: {
+  snapshotId?: string;
+  frozenAt?: number;
+  rawEvidence: ReadonlyArray<{ source: string; excerpt: string; sha256?: string }>;
+  associations?: Record<string, unknown> | null;
+}): FrozenEvidencePack {
+  const frozenAt = input.frozenAt ?? Date.now();
+  const entityRefs = extractEntityIdRefs(input.associations);
+  const rawEvidence: FrozenRawEvidence[] = [];
+  for (const entry of input.rawEvidence) {
+    const source = String(entry.source ?? "").trim();
+    const excerpt = String(entry.excerpt ?? "");
+    if (!source) continue;
+    const sha256 =
+      typeof entry.sha256 === "string" && entry.sha256.trim()
+        ? entry.sha256.trim()
+        : createHash("sha256").update(`${source}\0${excerpt}`).digest("hex");
+    rawEvidence.push(Object.freeze({ source, excerpt, sha256 }));
+  }
+  const frozenEvidenceList = Object.freeze(rawEvidence);
+  const snapshotId =
+    input.snapshotId?.trim() ||
+    createHash("sha256")
+      .update(
+        JSON.stringify({
+          entityRefs,
+          hashes: frozenEvidenceList.map((e) => e.sha256),
+        }),
+      )
+      .digest("hex")
+      .slice(0, 24);
+  return Object.freeze({
+    snapshotId,
+    frozenAt,
+    entityRefs,
+    rawEvidence: frozenEvidenceList,
+  });
+}
+
+function formatOverviewLine(row: Pick<LiveOverviewRow, "id" | "kind" | "status" | "title">): string {
+  return `[${row.kind}] ${row.id} | ${row.status} | ${row.title}`;
+}
+
+/**
+ * Pure SQL paginated `live_overview` directory, strictly capped at <= 9,000 chars.
+ * Zero LLM summarization.
+ */
+export function buildLiveOverviewSlice(
+  db: Database,
+  opts: { page?: number; pageSize?: number; maxChars?: number; workId?: string; nowTs?: number } = {},
+): LiveOverviewSlice {
+  const page = Number.isSafeInteger(opts.page) && (opts.page ?? 1) >= 1 ? opts.page! : 1;
+  const maxChars = Math.max(
+    128,
+    Math.min(opts.maxChars ?? DEFAULT_LIVE_OVERVIEW_MAX_CHARS, MAX_LIVE_OVERVIEW_CHARS),
+  );
+  const generatedAt = opts.nowTs ?? Date.now();
+  const { rows: fetched, hasMore } = queryLiveOverviewRows(db, {
+    page,
+    pageSize: opts.pageSize ?? 50,
+    workId: opts.workId,
+  });
+
+  const kept: LiveOverviewRow[] = [];
+  let charBudgetUsed = 0;
+  let truncated = hasMore;
+
+  for (const row of fetched) {
+    const lineCost = formatOverviewLine(row).length + 1;
+    if (charBudgetUsed + lineCost > maxChars) {
+      truncated = true;
+      break;
+    }
+    kept.push(row);
+    charBudgetUsed += lineCost;
+  }
+
+  return Object.freeze({
+    generatedAt,
+    maxChars,
+    page,
+    rows: Object.freeze(kept),
+    truncated,
+  });
+}
+
+/** Renders a LiveOverviewSlice into compact text guaranteed <= slice.maxChars (<= 9,000). */
+export function formatLiveOverview(slice: LiveOverviewSlice): string {
+  const limit = Math.min(slice.maxChars, MAX_LIVE_OVERVIEW_CHARS);
+  const text = slice.rows.map((r) => formatOverviewLine(r as LiveOverviewRow)).join("\n");
+  return text.length <= limit ? text : text.slice(0, limit);
 }
 
 // ========== 辅助函数 ==========

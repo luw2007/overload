@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
+  buildFrozenEvidencePack,
+  formatLiveOverview,
   getContextPackage,
   type AgentTaskPackage,
   type AssemblyResult,
@@ -51,11 +53,37 @@ function factMatchesScope(
 
 function filterFactsByScope(pkg: AgentTaskPackage, scope: AgentTaskContextInput["scope_filter"]): AgentTaskPackage {
   if (!scope) return pkg;
+  const relevant_facts = pkg.relevant_facts.filter((f) =>
+    factMatchesScope({ reference: f.reference, summary: f.summary }, scope),
+  );
+  const frozen_evidence = pkg.frozen_evidence
+    ? buildFrozenEvidencePack({
+        frozenAt: pkg.frozen_evidence.frozenAt,
+        rawEvidence: [
+          ...relevant_facts.map((f) => ({
+            source: f.reference,
+            excerpt: f.summary,
+          })),
+          ...pkg.artifacts.map((a) => ({
+            source: a.reference,
+            excerpt: `artifact:${a.object_id}`,
+            sha256: a.content_hash,
+          })),
+        ],
+        associations: {
+          work_id: pkg.work_id,
+          consumer_id: pkg.consumer_id,
+          ...(pkg.problem_id ? { problem_id: pkg.problem_id } : {}),
+          fact_object_ids: relevant_facts.map((f) => f.object_id),
+          decision_object_ids: pkg.prior_decisions.map((d) => d.object_id),
+          artifact_object_ids: pkg.artifacts.map((a) => a.object_id),
+        },
+      })
+    : undefined;
   return {
     ...pkg,
-    relevant_facts: pkg.relevant_facts.filter((f) =>
-      factMatchesScope({ reference: f.reference, summary: f.summary }, scope),
-    ),
+    relevant_facts,
+    ...(frozen_evidence ? { frozen_evidence } : {}),
   };
 }
 
@@ -93,6 +121,18 @@ function buildSystemPromptInjection(pkg: AgentTaskPackage): string {
       .join("\n") || "(none)"}`,
   );
   lines.push(`Checkpoint: ${pkg.scene_checkpoint?.reference || "none"}`);
+  if (pkg.frozen_evidence && (pkg.frozen_evidence.rawEvidence.length > 0 || pkg.frozen_evidence.entityRefs.length > 0)) {
+    const entityRefs = pkg.frozen_evidence.entityRefs.map((r) => `${r.kind}:${r.id}`).join(", ");
+    lines.push(`Frozen evidence (${pkg.frozen_evidence.snapshotId}):${entityRefs ? ` refs=[${entityRefs}]` : ""}`);
+    for (const ev of pkg.frozen_evidence.rawEvidence) {
+      lines.push(`- [${ev.source}] ${ev.excerpt} (sha256:${ev.sha256.slice(0, 12)})`);
+    }
+  }
+  if (pkg.live_overview && pkg.live_overview.rows.length > 0) {
+    lines.push(
+      `Live overview (page ${pkg.live_overview.page}${pkg.live_overview.truncated ? ", truncated" : ""}):\n${formatLiveOverview(pkg.live_overview)}`,
+    );
+  }
   lines.push("=== END OVERLOAD CONTEXT ===");
   return lines.join("\n");
 }
