@@ -101,6 +101,7 @@ export interface SourceHealthRecord {
   error: string | null;
   coverage: string | null;
   details: string | null;
+  sourceStale?: boolean;
 }
 
 export type TaskStatus =

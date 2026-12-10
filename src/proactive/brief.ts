@@ -46,6 +46,7 @@ import { filterSignalsForInitiative, loadProactivePolicy, type InitiativeLevel }
 import { ProactiveStore } from "./store";
 import { defaultProactiveStateDir, loadProactiveConfig } from "./types";
 import { materializeSoulFile } from "../personal-agent/memory";
+import { sanitizeOutboundJsonValue } from "./privacy-strip";
 
 const OVERLOAD_DIR = join(homedir(), ".overload");
 const PROFILE_PATH = join(OVERLOAD_DIR, "USER_PROFILE.md");
@@ -551,7 +552,7 @@ export async function runDailyBrief(
     }), store);
     const { signals } = filterSignalsForInitiative(rawSignals, initiativeLevel);
     const sourceLine = signals.sources
-      .map(s => `${s.source}:${s.ok ? s.count : "ERR"}${s.filteredOut ? `(已滤${s.filteredOut})` : ""}`)
+      .map(s => `${s.source}:${s.ok ? s.count : "ERR"}${s.sourceStale ? "(stale)" : ""}${s.heldCount ? `(暂留${s.heldCount})` : ""}${s.filteredOut ? `(已滤${s.filteredOut})` : ""}`)
       .join(" · ");
 
     const domains = loadDomains(cfg.stateDir, cfg.sources.repositories);
@@ -620,7 +621,7 @@ export async function runDailyBrief(
       }
     }
 
-    brief = attachMessageEvidence(brief, signals, store);
+    brief = sanitizeOutboundJsonValue(attachMessageEvidence(brief, signals, store));
     const dateLabel = now.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit", weekday: "short" });
     const title = `Overload 主动工作台 · ${dateLabel}`;
     const card = buildInteractiveBriefCard(title, brief, sourceLine, "blue");
@@ -743,8 +744,11 @@ export async function runWatch(
         };
       }),
     }, signals, store);
-    const sourceLine = signals.sources.map(s => `${s.source}:${s.ok ? s.count : "ERR"}`).join(" · ");
-    const card = buildInteractiveBriefCard("Overload 外部强信号提醒", brief, sourceLine, "orange");
+    const sanitizedBrief = sanitizeOutboundJsonValue(brief);
+    const sourceLine = signals.sources
+      .map(s => `${s.source}:${s.ok ? s.count : "ERR"}${s.sourceStale ? "(stale)" : ""}${s.heldCount ? `(暂留${s.heldCount})` : ""}`)
+      .join(" · ");
+    const card = buildInteractiveBriefCard("Overload 外部强信号提醒", sanitizedBrief, sourceLine, "orange");
 
     if (options?.dryRun) {
       return { pushed: false, count: freshUrgent.length, reason: "dry_run", signals };

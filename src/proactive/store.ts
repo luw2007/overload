@@ -277,7 +277,8 @@ export class ProactiveStore {
   sourceHealth(): SourceHealthRecord[] {
     return this.db
       .query<SourceHealthRecord, []>("SELECT source,status,last_success_at AS lastSuccessAt,error,coverage,details FROM proactive_source_health ORDER BY source")
-      .all();
+      .all()
+      .map(row => ({ ...row, sourceStale: row.status === "error" }));
   }
 
   createTask(input: Partial<Task> & { title: string; description: string }): Task {

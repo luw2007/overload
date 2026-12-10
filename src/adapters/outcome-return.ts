@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { runImmediate } from "../shared/sqlite-helpers";
 import { buildOutcomeReturnCardV2, type FeishuCardV2 } from "./cards-v2";
+import { sanitizeOutboundCardPayload, stripPrivateLinesForOutbound } from "../proactive/privacy-strip";
 import { ensureAdapterSchema, recordOutboundMessage, type OutboundCardKind } from "./store";
 
 export type ChannelDeliveryState = "pending" | "sending" | "sent" | "retryable" | "failed" | "unknown";
@@ -129,6 +130,19 @@ export async function dispatchChannelDelivery(
   const chatId = input.chatId.trim();
   if (!businessKey || !chatId) throw new Error("businessKey and chatId are required");
 
+  const sanitizedCard = sanitizeOutboundCardPayload(input.card as unknown as Record<string, unknown>);
+  if (!sanitizedCard.ok) {
+    return {
+      ok: false,
+      deduplicated: false,
+      state: "failed",
+      deliveryId: `blocked:${businessKey}`,
+      businessKey,
+      reason: sanitizedCard.error,
+    };
+  }
+  const safeCard = sanitizedCard.card as FeishuCardV2;
+
   const nowMs = input.nowMs ?? Date.now();
   ensureAdapterSchema(deps.db);
 
@@ -156,7 +170,7 @@ export async function dispatchChannelDelivery(
     const payloadJson = JSON.stringify({
       chatId, rootMessageId: input.rootMessageId ?? null, threadId: input.threadId ?? null,
       cardKind: input.cardKind, workId: input.workId ?? null, itemId: input.itemId ?? null,
-      card: input.card, metadata: input.metadata ?? null,
+      card: safeCard, metadata: input.metadata ?? null,
     });
 
     if (existing) {
@@ -183,7 +197,7 @@ export async function dispatchChannelDelivery(
   let receipt: CardDispatchReceipt;
   try {
     const baseReq: SendCardPortRequest = {
-      chatId, card: input.card, businessKey, deliveryId: claim.deliveryId, metadata: input.metadata,
+      chatId, card: safeCard, businessKey, deliveryId: claim.deliveryId, metadata: input.metadata,
     };
     receipt = input.rootMessageId && deps.transport.replyCard
       ? await deps.transport.replyCard({
@@ -257,8 +271,11 @@ export async function deliverOutcomeReturnPath(
   }
   const outcomeId = input.outcomeId?.trim() || outcomeKey;
   const conversationId = input.conversationId?.trim() || `topic:${input.topicId.trim()}`;
+  const safeTitle = stripPrivateLinesForOutbound(input.title) || input.topicId;
+  const safeConclusions = input.conclusionLines.map(stripPrivateLinesForOutbound).filter(Boolean);
+  const safeQuestions = input.openQuestions?.map(stripPrivateLinesForOutbound).filter(Boolean);
   const baseCard = {
-    outcomeId, topicId: input.topicId, workId: input.workId, title: input.title, status,
+    outcomeId, topicId: input.topicId, workId: input.workId, title: safeTitle, status,
     threadUrl: input.threadUrl, webDeepLinkUrl: input.webDeepLinkUrl,
   };
 
@@ -268,8 +285,8 @@ export async function deliverOutcomeReturnPath(
       businessKey: threadKey, conversationId, chatId: input.sourceChatId,
       rootMessageId: input.rootMessageId, threadId: input.threadId, replyInThread: true,
       card: buildOutcomeReturnCardV2({
-        ...baseCard, cardId: threadKey, conclusionLines: input.conclusionLines,
-        openQuestions: input.openQuestions, includeAckButton: input.includeAckButton ?? false,
+        ...baseCard, cardId: threadKey, conclusionLines: safeConclusions,
+        openQuestions: safeQuestions, includeAckButton: input.includeAckButton ?? false,
       }),
       cardKind: "turn_reply", workId: input.workId, itemId: outcomeId,
       metadata: { leg: "thread", topicId: input.topicId, runId: input.runId, status },
@@ -291,8 +308,8 @@ export async function deliverOutcomeReturnPath(
       {
         businessKey: p2pKey, conversationId: `owner_p2p:${ownerP2pChatId}`, chatId: ownerP2pChatId,
         card: buildOutcomeReturnCardV2({
-          ...baseCard, cardId: p2pKey, conclusionLines: input.conclusionLines.slice(0, 2),
-          openQuestions: input.openQuestions?.slice(0, 2), includeAckButton: input.includeAckButton ?? true,
+          ...baseCard, cardId: p2pKey, conclusionLines: safeConclusions.slice(0, 2),
+          openQuestions: safeQuestions?.slice(0, 2), includeAckButton: input.includeAckButton ?? true,
         }),
         cardKind: "action_message", workId: input.workId, itemId: outcomeId,
         metadata: { leg: "owner_p2p", topicId: input.topicId, runId: input.runId, sourceChatId: input.sourceChatId, status },

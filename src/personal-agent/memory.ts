@@ -38,6 +38,7 @@ import { ensurePersonalAgentSchema } from "./schema";
 
 export * from "./memory-markdown";
 export * from "./memory-revisions";
+export { hasPrivateLineMarker, stripPrivateLinesForOutbound } from "../proactive/privacy-strip";
 
 export interface PatchMemoryDocInput {
   readonly docKey: string;

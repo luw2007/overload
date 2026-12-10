@@ -8,8 +8,10 @@ import { recordOutboundMessage } from "../adapters/store";
 import { createFeishuTask, sendFeishuBotMessage } from "./feishu-open-api";
 import { computeScopeFingerprint, getTarget } from "../decision-bot/mailbox";
 import { executePluginAction } from "../plugins/runtime";
+import { isWeakSignalId } from "../plugins/collector-guard";
 import { executeGithubPullRequest, readGithubPolicy, validateGithubAction, type ActionExecutionResult } from "./github-action";
 import { submitAndReconcileOutboxDecision } from "./outbox-bridge";
+import { stripPrivateLinesForOutbound } from "./privacy-strip";
 import { payloadDigest, type ProactiveStore } from "./store";
 import { isRecord, type Approval, type ProactiveConfig } from "./types";
 
@@ -125,6 +127,10 @@ async function githubComment(
   data: Record<string, unknown>,
 ): Promise<ActionExecutionResult> {
   if (!existsSync(GH)) return failed(`GitHub CLI unavailable at ${GH}`);
+  const outboundBody = stripPrivateLinesForOutbound(String(data.body ?? ""));
+  if (!outboundBody.trim()) {
+    return failed("GitHub comment blocked: empty after stripping [private]/[inference] lines");
+  }
   const endpoint = `repos/${encodeURIComponent(String(data.owner))}/${encodeURIComponent(String(data.repo))}/issues/${data.issueNumber}/comments`;
   try {
     const policy = readGithubPolicy(config);
@@ -132,7 +138,7 @@ async function githubComment(
     if (identity.code !== 0 || identity.stdout.trim().toLowerCase() !== policy.account.toLowerCase()) {
       return failed(`Authenticated GitHub account must be ${policy.account}`);
     }
-    const sent = await runCommand(GH, ["api", "--method", "POST", endpoint, "--input", "-"], JSON.stringify({ body: data.body }));
+    const sent = await runCommand(GH, ["api", "--method", "POST", endpoint, "--input", "-"], JSON.stringify({ body: outboundBody }));
     if (sent.code !== 0) return uncertain(`GitHub comment dispatch outcome is unknown: ${sent.stderr.slice(0, 1500)}`);
     const receipt = JSON.parse(sent.stdout) as unknown;
     if (!isRecord(receipt) || typeof receipt.id !== "number" || typeof receipt.url !== "string") {
@@ -144,7 +150,7 @@ async function githubComment(
       "",
     );
     const comment = readback.code === 0 ? (JSON.parse(readback.stdout) as unknown) : null;
-    if (!isRecord(comment) || comment.id !== receipt.id || comment.body !== data.body) {
+    if (!isRecord(comment) || comment.id !== receipt.id || comment.body !== outboundBody) {
       return uncertain("GitHub comment readback did not match exact approved body; do not retry.");
     }
     store.addEvent("github_comment", "GitHub comment verified by API readback.", approval.id, { id: receipt.id, url: receipt.url });
@@ -171,13 +177,17 @@ async function larkMessage(
   ) {
     return failed("lark_message requires exactly receiveId, receiveIdType (chat_id|open_id), content, and identity=bot");
   }
+  const outboundContent = stripPrivateLinesForOutbound(data.content);
+  if (!outboundContent.trim()) {
+    return failed("Feishu message blocked: empty after stripping [private]/[inference] lines");
+  }
   const key = approval.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 50);
   try {
     const sent = await sendFeishuBotMessage({
       stateDir: config.stateDir,
       receiveId: data.receiveId,
       receiveIdType: data.receiveIdType as "chat_id" | "open_id",
-      content: data.content,
+      content: outboundContent,
       uuid: key,
     });
     if (!sent.ok) {
@@ -219,11 +229,16 @@ async function larkTask(
   ) {
     return failed("lark_task requires exactly summary, description, and identity (user|bot)");
   }
+  const outboundSummary = stripPrivateLinesForOutbound(data.summary);
+  const outboundDescription = stripPrivateLinesForOutbound(data.description);
+  if (!outboundSummary.trim()) {
+    return failed("Feishu task blocked: summary empty after stripping [private]/[inference] lines");
+  }
   try {
     const sent = await createFeishuTask({
       stateDir: config.stateDir,
-      summary: data.summary,
-      description: data.description,
+      summary: outboundSummary,
+      description: outboundDescription,
       identity: data.identity as "bot" | "user",
     });
     if (!sent.ok) {
@@ -279,6 +294,14 @@ export async function executeProactiveAction(
   }
   const data = isRecord(approval.action.payload) ? approval.action.payload : undefined;
   if (!data) return failed("Action payload must be an object");
+  const refSourceId = typeof data.expectedSourceId === "string"
+    ? data.expectedSourceId
+    : typeof data.sourceId === "string"
+      ? data.sourceId
+      : undefined;
+  if (refSourceId && isWeakSignalId(refSourceId)) {
+    return failed("Blocked: weak-ID collector item cannot be used as an external reply target");
+  }
   if (approval.action.kind === "github_comment" || approval.action.kind === "github_pull_request") {
     try {
       validateGithubAction(approval.action, config);

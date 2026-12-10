@@ -1,11 +1,9 @@
-import type { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { immediateTx, isSchemaEnsured, markSchemaEnsured, openSqliteDb } from "../shared/sqlite";
+import { openSqliteDb } from "../shared/sqlite";
 import { collectInvestSignals, collectLocalInbox } from "./collect-invest";
-import { collectUrgentMentionPatterns, findInvestDomain, loadDomains, matchDomainForSignal } from "./domains";
+import { collectUrgentMentionPatterns, findInvestDomain, loadDomains } from "./domains";
 import {
   fetchFeishuCalendarAgenda,
   fetchFeishuDriveFiles,
@@ -15,12 +13,29 @@ import {
 } from "./feishu-open-api";
 import { MessageFilterStore, matchesMessageFilter, type MessageContext, type MessageFilter } from "./message-filters";
 import type { ProactiveStore } from "./store";
-import { SignalTriageRuleStore } from "./triage-rules";
 import { loadPlugins } from "../plugins/registry";
 import { collectPluginSignals } from "../plugins/runtime";
+import {
+  applyPreAdmissionTriage,
+  ensureSignalCursorSchema,
+  filterCollectedMessages,
+  getSignalCursor,
+  ingestSignalsToStore,
+  SIGNAL_CURSORS_SCHEMA,
+  type HeldSourceStats,
+  type PreAdmissionOptions,
+} from "./pre-admission";
 import type { ProactiveConfig } from "./types";
 
-export { collectInvestSignals, collectLocalInbox };
+export {
+  collectInvestSignals,
+  collectLocalInbox,
+  ensureSignalCursorSchema,
+  filterCollectedMessages,
+  getSignalCursor,
+  ingestSignalsToStore,
+  SIGNAL_CURSORS_SCHEMA,
+};
 
 export interface SignalItem {
   id: string;
@@ -32,6 +47,9 @@ export interface SignalItem {
   urgent?: boolean;
   domainId?: string;
   message?: MessageContext;
+  weakId?: boolean;
+  replyable?: boolean;
+  triageTier?: "rule" | "model" | "fallback";
 }
 
 export interface SourceSummary {
@@ -39,6 +57,10 @@ export interface SourceSummary {
   ok: boolean;
   count: number;
   filteredOut?: number;
+  heldCount?: number;
+  heldReason?: string;
+  sourceStale?: boolean;
+  lastSuccessAt?: string;
   error?: string;
 }
 
@@ -47,6 +69,9 @@ export interface CollectedSignals {
   windowHours: number;
   sources: SourceSummary[];
   items: SignalItem[];
+  heldCount?: number;
+  heldReason?: string;
+  heldBySource?: Record<string, HeldSourceStats>;
 }
 
 export interface SignalCursor {
@@ -54,49 +79,6 @@ export interface SignalCursor {
   watermark: string;
   lastFingerprint: string;
   updatedAt: number;
-}
-
-export const SIGNAL_CURSORS_SCHEMA = `
-  CREATE TABLE IF NOT EXISTS signal_cursors(
-    source TEXT PRIMARY KEY,
-    watermark TEXT NOT NULL,
-    last_fingerprint TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-  );
-`;
-
-export function ensureSignalCursorSchema(db: Database): void {
-  if (
-    isSchemaEnsured(db, "signal_cursors") &&
-    db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='signal_cursors'").get()
-  ) {
-    return;
-  }
-  db.exec(SIGNAL_CURSORS_SCHEMA);
-  markSchemaEnsured(db, "signal_cursors");
-}
-
-export function getSignalCursor(db: Database, source: string): SignalCursor | undefined {
-  ensureSignalCursorSchema(db);
-  const row = db
-    .query("SELECT source, watermark, last_fingerprint, updated_at FROM signal_cursors WHERE source = ?")
-    .get(source) as { source: string; watermark: string; last_fingerprint: string; updated_at: number } | null;
-  return row
-    ? {
-        source: row.source,
-        watermark: row.watermark,
-        lastFingerprint: row.last_fingerprint,
-        updatedAt: row.updated_at,
-      }
-    : undefined;
-}
-
-function sourceItemsFingerprint(items: SignalItem[]): string {
-  const normalized = items
-    .map(i => `${i.id}|${i.title}|${i.summary}|${i.urgent ? 1 : 0}`)
-    .sort()
-    .join("\n");
-  return createHash("sha256").update(normalized).digest("hex");
 }
 
 const LOCAL_BIN_DIR = join(homedir(), ".local", "bin");
@@ -538,115 +520,6 @@ export async function collectDocuments(now: Date, windowHours = 48): Promise<{ s
 
 
 
-export function ingestSignalsToStore(
-  signals: CollectedSignals,
-  store: ProactiveStore,
-): { inserted: number; sourcesRecorded: number; changedSources: number; zeroDelta: boolean } {
-  ensureSignalCursorSchema(store.database);
-  let inserted = 0;
-  let sourcesRecorded = 0;
-  let changedSources = 0;
-  const nowMs = Date.parse(signals.collectedAt) || Date.now();
-  for (const s of signals.sources) {
-    sourcesRecorded++;
-    if (!s.ok) {
-      store.recordSourceError(s.source, s.error || "collection failed");
-      continue;
-    }
-    const sourceItems = signals.items.filter(it => it.source === s.source);
-    const nextFingerprint = sourceItemsFingerprint(sourceItems);
-    const prevCursor = getSignalCursor(store.database, s.source);
-    const fingerprintUnchanged = Boolean(prevCursor && prevCursor.lastFingerprint === nextFingerprint);
-    if (!fingerprintUnchanged && sourceItems.length > 0) {
-      changedSources++;
-    }
-    if (fingerprintUnchanged) {
-      store.ingest({
-        source: s.source,
-        observations: [],
-        coverage: "complete",
-        details: `${s.count} item(s) (unchanged cursor)${s.filteredOut ? ` (${s.filteredOut} filtered)` : ""}`,
-      });
-    } else {
-      const obs = sourceItems.map((it, idx) => {
-        const externalId = it.id.trim() || `${s.source}:${idx}`;
-        const title = it.title.trim() || "(无标题)";
-        const existingObs = !it.occurredAt ? store.getObservationByExternalId(s.source, externalId) : undefined;
-        const stableOccurredAt =
-          it.occurredAt ??
-          (existingObs && existingObs.title === title && existingObs.body === it.summary ? existingObs.occurredAt : signals.collectedAt);
-        return {
-          id: externalId,
-          source: s.source,
-          externalId,
-          title,
-          body: it.summary,
-          url: it.url,
-          occurredAt: stableOccurredAt,
-          metadata: {
-            trust: s.source === "overload" || s.source === "invest" ? "local-ledger" : "untrusted-external",
-            urgent: Boolean(it.urgent),
-            ...(it.message ? { chatId: it.message.chatId, chatName: it.message.chatName, chatType: it.message.chatType, messageText: it.message.text } : {}),
-          },
-        };
-      });
-      const res = store.ingest({
-        source: s.source,
-        observations: obs,
-        coverage: "complete",
-        details: `${s.count} item(s)${s.filteredOut ? ` (${s.filteredOut} filtered)` : ""}`,
-      });
-      inserted += res.inserted;
-    }
-    immediateTx(store.database, () => {
-      store.database
-        .query(
-          "INSERT INTO signal_cursors(source, watermark, last_fingerprint, updated_at) VALUES(?, ?, ?, ?) ON CONFLICT(source) DO UPDATE SET watermark=excluded.watermark, last_fingerprint=excluded.last_fingerprint, updated_at=excluded.updated_at",
-        )
-        .run(s.source, signals.collectedAt, nextFingerprint, nowMs);
-    });
-  }
-  return { inserted, sourcesRecorded, changedSources, zeroDelta: inserted === 0 && changedSources === 0 };
-}
-
-export function filterCollectedMessages(signals: CollectedSignals, store?: ProactiveStore): CollectedSignals {
-  if (!store) return signals;
-  const filters = new MessageFilterStore(store.database).list();
-  let msgFilteredOut = 0;
-  const afterMessageFilters = signals.items.filter(item => {
-    if (item.source !== "messages" || !matchesMessageFilter(item.message ?? { text: item.summary }, filters)) return true;
-    msgFilteredOut++;
-    return false;
-  });
-  const triage = new SignalTriageRuleStore(store.database).applyToSignals(afterMessageFilters);
-  const domains = loadDomains(store.stateDir);
-  const enriched = triage.items.map(it => {
-    if (it.domainId) return it;
-    const matched = matchDomainForSignal(it, domains);
-    return matched ? { ...it, domainId: matched.id } : it;
-  });
-  const mutedBySource = new Map<string, number>();
-  const keptIds = new Set(enriched.map(i => i.id));
-  for (const item of afterMessageFilters) {
-    if (!keptIds.has(item.id)) {
-      mutedBySource.set(item.source, (mutedBySource.get(item.source) ?? 0) + 1);
-    }
-  }
-  return {
-    ...signals,
-    items: enriched,
-    sources: signals.sources.map(source => {
-      const extraMuted = (source.source === "messages" ? msgFilteredOut : 0) + (mutedBySource.get(source.source) ?? 0);
-      if (!extraMuted) return source;
-      return {
-        ...source,
-        count: enriched.filter(item => item.source === source.source).length,
-        filteredOut: (source.filteredOut ?? 0) + extraMuted,
-      };
-    }),
-  };
-}
-
 export interface CollectHighSignalOptions {
   store?: ProactiveStore;
   localInboxDir?: string;
@@ -656,6 +529,7 @@ export interface CollectHighSignalOptions {
   includeOverloadContext?: boolean;
   sources?: Partial<ProactiveConfig["sources"]>;
   now?: Date;
+  preAdmit?: PreAdmissionOptions;
 }
 
 export function filterExternalUrgentSignals(
@@ -719,12 +593,13 @@ export async function collectHighSignal(
 
   const externalResults = await Promise.all(asyncTasks);
   const results = [...syncResults, ...externalResults];
-  const collected = filterCollectedMessages({
+  const filtered = filterCollectedMessages({
     collectedAt: now.toISOString(),
     windowHours,
     sources: results.map(r => r.summary),
     items: results.flatMap(r => r.items),
   }, options?.store);
+  const { signals: collected } = await applyPreAdmissionTriage(filtered, options?.preAdmit, options?.store);
   if (options?.store) {
     ingestSignalsToStore(collected, options.store);
   }

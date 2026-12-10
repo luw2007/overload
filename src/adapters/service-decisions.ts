@@ -4,6 +4,7 @@ import { createWork, getAttention, getAttentionMaterial, getWork, upsertAttentio
 import { consumeDecision, getTarget, registerTarget } from "../decision-bot/mailbox";
 import { reconcileProactiveOutbox } from "../proactive/outbox-bridge";
 import { ProactiveStore } from "../proactive/store";
+import { sanitizeOutboundCardPayload, stripPrivateLinesForOutbound } from "../proactive/privacy-strip";
 import { loadProactiveConfig } from "../proactive/types";
 import { GRANT_ITEM_PREFIX } from "./grant-cards";
 import { replyAnchor } from "./feishu";
@@ -330,6 +331,19 @@ export async function flushDeliveriesOp(
   for (const row of rows) {
     if (isStopping()) break;
     const message = JSON.parse(row.payload) as ChannelMessage;
+    message.text = stripPrivateLinesForOutbound(message.text);
+    const rawCard = (message as ChannelMessage & { card?: Record<string, unknown> }).card;
+    if (rawCard && typeof rawCard === "object") {
+      const sc = sanitizeOutboundCardPayload(rawCard);
+      if (!sc.ok) {
+        db.run("UPDATE channel_deliveries SET state='failed',reason=? WHERE id=?", [sc.error, row.id]);
+        continue;
+      }
+      (message as ChannelMessage & { card?: Record<string, unknown> }).card = sc.card;
+    } else if (!message.decision && !message.text.trim()) {
+      db.run("UPDATE channel_deliveries SET state='failed',reason=? WHERE id=?", ["empty_after_privacy_strip", row.id]);
+      continue;
+    }
     message.deliveryUuid = "overload-" + row.id.replaceAll("-", "").slice(0, 32);
     const channel = channels.find((c) => c.instanceId === message.address.instanceId);
     if (!channel) continue;

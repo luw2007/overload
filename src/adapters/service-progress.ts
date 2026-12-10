@@ -19,6 +19,7 @@ import {
   type ProgressView,
 } from "./progress";
 import { enqueueDelivery, recordOutboundMessage } from "./store";
+import { stripPrivateLinesForOutbound } from "../proactive/privacy-strip";
 import type { ChannelAdapter, ChannelAddress, ProgressMessage } from "./types";
 
 const PROGRESS_TRANSITION_GAP_MS = 1000;
@@ -111,8 +112,8 @@ function progressMessage(
   const turn = streamingProgress
     ? (db.query("SELECT output FROM conversation_turns WHERE id=?").get(row.turn_id) as { output: string | null } | null)
     : null;
-  const outputText = streamingProgress ? (turn?.output ?? undefined) : undefined;
-  const lines = view.summary.split("；").map((part) => "- " + part);
+  const outputText = streamingProgress && turn?.output ? stripPrivateLinesForOutbound(turn.output) : (streamingProgress ? undefined : undefined);
+  const lines = view.summary.split("；").map((part) => "- " + stripPrivateLinesForOutbound(part));
   const next = NEXT_STEP[view.state];
   if (next && !(streamingProgress && view.terminal && outputText)) lines.push("- 下一步：" + next);
   const reviewUrl =
@@ -122,7 +123,7 @@ function progressMessage(
   return {
     deliveryUuid: row.create_uuid,
     address: JSON.parse(conversation.address) as ChannelAddress,
-    title: view.title,
+    title: stripPrivateLinesForOutbound(view.title),
     text: lines.join("\n"),
     ...(reviewUrl ? { reviewUrl } : {}),
     ...(streamingProgress

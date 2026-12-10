@@ -36,6 +36,7 @@ import {
   type FeishuTransport,
   type FeishuTransportFactory,
 } from "./feishu-helpers";
+import { sanitizeOutboundCardPayload, stripPrivateLinesForOutbound } from "../proactive/privacy-strip";
 import { FORM_SUBMIT_ANSWER, decodeFormAnswer, extractFormValue, stripSubmitButtonEcho } from "./feishu-forms";
 import {
   buildFormAskCardV2,
@@ -280,6 +281,10 @@ export class FeishuChannel implements ChannelAdapter {
     fallbackText: string,
     uuid: string | undefined,
   ): Promise<{ messageId: string; cardId?: string }> {
+    const sanitized = sanitizeOutboundCardPayload(card);
+    if (!sanitized.ok) throw new Error(sanitized.error);
+    card = sanitized.card;
+    fallbackText = stripPrivateLinesForOutbound(fallbackText) || "Overload 通知";
     try {
       return await this.sendCardEntity(address, replyTo, card, uuid);
     } catch (error) {
@@ -699,6 +704,10 @@ export class FeishuChannel implements ChannelAdapter {
 
   async send(message: ChannelMessage): Promise<DeliveryReceipt> {
     const client = this.transport.client;
+    message = { ...message, text: stripPrivateLinesForOutbound(message.text) };
+    if (!message.decision && !(message as ChannelMessage & { card?: unknown }).card && !message.text.trim()) {
+      return { state: "failed", reason: "empty_after_privacy_strip" };
+    }
     try {
       assertValidFeishuReplyTo(message.replyTo);
       const structuredCard = message.decision ? null : resolveStructuredOutboundCard(message);

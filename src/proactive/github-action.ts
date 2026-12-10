@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import type { ProactiveStore } from "./store";
+import { stripPrivateLinesForOutbound } from "./privacy-strip";
 import { isRecord, type Action, type Approval, type ProactiveConfig } from "./types";
 
 const GH = "/opt/homebrew/bin/gh";
@@ -269,6 +270,11 @@ export async function executeGithubPullRequest(
     }
     const policy = readGithubPolicy(config);
     const payload = approval.action.payload as PullRequestPayload;
+    const outboundTitle = stripPrivateLinesForOutbound(payload.title);
+    const outboundBody = stripPrivateLinesForOutbound(payload.body);
+    if (!outboundTitle.trim()) {
+      return { status: "failed", result: { error: "GitHub PR blocked: title empty after stripping [private]/[inference] lines" } };
+    }
     const [owner, repo] = policy.repository.split("/");
     const root = `repos/${endpointPart(owner)}/${endpointPart(repo)}`;
 
@@ -315,7 +321,7 @@ export async function executeGithubPullRequest(
     receipts.treeSha = treeSha;
 
     const commit = asObj(
-      await githubApi("POST", `${root}/git/commits`, { message: payload.title, tree: treeSha, parents: [payload.baseSha] }),
+      await githubApi("POST", `${root}/git/commits`, { message: outboundTitle, tree: treeSha, parents: [payload.baseSha] }),
       "New commit",
     );
     const commitSha = strField(commit, "sha", "New commit");
@@ -326,7 +332,7 @@ export async function executeGithubPullRequest(
     receipts.headSha = commitSha;
 
     const pull = asObj(
-      await githubApi("POST", `${root}/pulls`, { title: payload.title, head: payload.head, base: payload.base, body: payload.body, draft: true }),
+      await githubApi("POST", `${root}/pulls`, { title: outboundTitle, head: payload.head, base: payload.base, body: outboundBody, draft: true }),
       "Pull request",
     );
     const number = pull.number;
@@ -339,8 +345,8 @@ export async function executeGithubPullRequest(
     const checkedBase = asObj(checked.base, "Pull request base");
     if (
       checked.draft !== true
-      || checked.title !== payload.title
-      || checked.body !== payload.body
+      || checked.title !== outboundTitle
+      || checked.body !== outboundBody
       || checkedHead.ref !== payload.head
       || checkedHead.sha !== commitSha
       || checkedBase.ref !== payload.base

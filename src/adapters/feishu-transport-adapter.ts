@@ -29,6 +29,7 @@ import {
   type FeishuRouteDecision,
 } from "./feishu-router";
 import { createFeishuMessageRecallTransport, type RecallMessageTransport } from "./message-recaller";
+import { sanitizeOutboundCardPayload } from "../proactive/privacy-strip";
 import type { OutboundLedgerRow } from "./store";
 import type {
   CardDispatchReceipt,
@@ -191,12 +192,14 @@ export function createFeishuTransportPortFromClient(client: FeishuRawClientLike)
   return {
     async sendCard(req) {
       if (!msgApi) throw new Error("feishu_message_api_unavailable");
+      const sanitized = sanitizeOutboundCardPayload(req.card as unknown as Record<string, unknown>);
+      if (!sanitized.ok) throw new Error(sanitized.error);
       const res = await msgApi.create({
         params: { receive_id_type: req.receiveIdType ?? "chat_id" },
         data: {
           receive_id: req.chatId,
           msg_type: "interactive",
-          content: JSON.stringify(req.card),
+          content: JSON.stringify(sanitized.card),
           ...(req.uuid ? { uuid: req.uuid } : {}),
         },
       });
@@ -205,11 +208,13 @@ export function createFeishuTransportPortFromClient(client: FeishuRawClientLike)
     async replyCard(req) {
       if (!msgApi) throw new Error("feishu_message_api_unavailable");
       const anchor = assertFeishuReplyAnchorId(req.replyToMessageId);
+      const sanitized = sanitizeOutboundCardPayload(req.card as unknown as Record<string, unknown>);
+      if (!sanitized.ok) throw new Error(sanitized.error);
       const res = await msgApi.reply({
         path: { message_id: anchor },
         data: {
           msg_type: "interactive",
-          content: JSON.stringify(req.card),
+          content: JSON.stringify(sanitized.card),
           reply_in_thread: req.replyInThread ?? true,
           ...(req.uuid ? { uuid: req.uuid } : {}),
         },
@@ -218,9 +223,11 @@ export function createFeishuTransportPortFromClient(client: FeishuRawClientLike)
     },
     async patchCard(req) {
       if (!msgApi) throw new Error("feishu_message_api_unavailable");
+      const sanitized = sanitizeOutboundCardPayload(req.card as unknown as Record<string, unknown>);
+      if (!sanitized.ok) throw new Error(sanitized.error);
       const res = await msgApi.patch({
         path: { message_id: req.messageId },
-        data: { content: JSON.stringify(req.card) },
+        data: { content: JSON.stringify(sanitized.card) },
       });
       assertFeishuApiOk(res);
     },

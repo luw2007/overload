@@ -6,6 +6,7 @@ import {
   refreshFeishuUserAccessToken,
   type FeishuConfig,
 } from "../adapters/feishu-config";
+import { sanitizeOutboundCardPayload, stripPrivateLinesForOutbound } from "./privacy-strip";
 
 const FEISHU_OPEN_API_BASE = "https://open.feishu.cn/open-apis";
 const TENANT_TOKEN_EXPIRY_BUFFER_MS = 5 * 60_000;
@@ -312,6 +313,10 @@ export async function sendFeishuBotMessage(params: {
   if (!cfg?.appId || !cfg.appSecret) {
     return { ok: false, error: "Feishu bot credentials missing; configure feishu.json or feishu-app.json." };
   }
+  const outboundContent = stripPrivateLinesForOutbound(params.content);
+  if (!outboundContent.trim()) {
+    return { ok: false, error: "Feishu message blocked: empty after stripping [private]/[inference] lines." };
+  }
   const timeoutMs = params.timeoutMs ?? 20_000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -328,7 +333,7 @@ export async function sendFeishuBotMessage(params: {
         data: {
           receive_id: params.receiveId,
           msg_type: "text",
-          content: JSON.stringify({ text: params.content }),
+          content: JSON.stringify({ text: outboundContent }),
           ...(params.uuid ? { uuid: params.uuid } : {}),
         },
       }),
@@ -370,6 +375,10 @@ export async function sendFeishuBotCard(params: {
   if (!cfg?.appId || !cfg.appSecret) {
     return { ok: false, error: "Feishu bot credentials missing; configure feishu.json or feishu-app.json." };
   }
+  const sanitizedCard = sanitizeOutboundCardPayload(params.card);
+  if (!sanitizedCard.ok) {
+    return { ok: false, error: sanitizedCard.error };
+  }
   const timeoutMs = params.timeoutMs ?? 20_000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -386,7 +395,7 @@ export async function sendFeishuBotCard(params: {
         data: {
           receive_id: params.receiveId,
           msg_type: "interactive",
-          content: JSON.stringify(params.card),
+          content: JSON.stringify(sanitizedCard.card),
           ...(params.uuid ? { uuid: params.uuid } : {}),
         },
       }),
@@ -426,6 +435,11 @@ export async function createFeishuTask(params: {
   fetchImpl?: typeof fetch;
   nowMs?: number;
 }): Promise<FeishuApiResult<{ task?: { guid?: string }; guid?: string }>> {
+  const outboundSummary = stripPrivateLinesForOutbound(params.summary);
+  const outboundDescription = stripPrivateLinesForOutbound(params.description);
+  if (!outboundSummary.trim()) {
+    return { ok: false, error: "Feishu task blocked: summary empty after stripping [private]/[inference] lines." };
+  }
   const auth = await resolveBearerToken(params.stateDir, params.identity, {
     signal: params.signal,
     fetchImpl: params.fetchImpl,
@@ -435,7 +449,7 @@ export async function createFeishuTask(params: {
   return openApiJson<{ task?: { guid?: string }; guid?: string }>("/task/v2/tasks", {
     method: "POST",
     token: auth.token,
-    body: { summary: params.summary, description: params.description },
+    body: { summary: outboundSummary, description: outboundDescription },
     timeoutMs: params.timeoutMs ?? 20_000,
     signal: params.signal,
     fetchImpl: params.fetchImpl,

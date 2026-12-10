@@ -8,6 +8,13 @@ import type { SignalItem, SourceSummary } from "../proactive/collect";
 import type { ActionExecutionResult } from "../proactive/github-action";
 import type { ProactiveStore } from "../proactive/store";
 import { isRecord, type Approval, type ProactiveConfig } from "../proactive/types";
+import { sanitizeOutboundJsonValue } from "../proactive/privacy-strip";
+import {
+  assertReadOnlyMcpToolName,
+  isWeakSignalId,
+  normalizePluginCollectorItem,
+  validateReadOnlyCollectorCommand,
+} from "./collector-guard";
 import { findPluginBySlashPrefix, getPlugin } from "./registry";
 import type {
   PluginActionReceipt,
@@ -126,6 +133,7 @@ export async function runPluginPreCollect(
 ): Promise<void> {
   if (!plugin.collector?.preCollect) return;
   if (!options?.force && plugin.tasksEnabled === false) return;
+  if (!validateReadOnlyCollectorCommand(plugin.collector.preCollect.command, "collector.preCollect.command").ok) return;
   try {
     await runPluginSubprocess(plugin, plugin.collector.preCollect, {
       extraArgs: options?.dryRun ? ["--dry-run"] : undefined,
@@ -146,6 +154,10 @@ export async function collectPluginSignals(
   }
   if (!options?.force && plugin.tasksEnabled === false) {
     return { summary: { source, ok: true, count: 0, details: "tasks paused" }, items: [] };
+  }
+  const guard = validateReadOnlyCollectorCommand(plugin.collector.command, "collector.command");
+  if (!guard.ok) {
+    return { summary: { source, ok: false, count: 0, error: clip(guard.reason, 160) }, items: [] };
   }
   const now = options?.now ?? new Date();
   const windowHours = options?.windowHours ?? 24;
@@ -177,23 +189,12 @@ export async function collectPluginSignals(
         ? parsed.items
         : [];
     const items: SignalItem[] = [];
+    const readOnly = plugin.readOnlyByDefault !== false;
     for (let idx = 0; idx < rawItems.length; idx++) {
       const row = rawItems[idx];
       if (!isRecord(row)) continue;
-      const title = clip(row.title ?? "", 90);
-      if (!title) continue;
-      const rawId = typeof row.id === "string" && row.id.trim() ? row.id.trim() : `${idx}`;
-      const id = rawId.startsWith(`${plugin.id}:`) ? rawId : `${plugin.id}:${rawId}`;
-      const url = typeof row.url === "string" && /^https?:\/\//i.test(row.url) ? row.url : undefined;
-      items.push({
-        id,
-        source,
-        title,
-        summary: clip(row.summary ?? "", 220),
-        occurredAt: typeof row.occurredAt === "string" ? row.occurredAt : undefined,
-        url,
-        urgent: row.urgent === true,
-      });
+      const item = normalizePluginCollectorItem(plugin.id, source, row, readOnly);
+      if (item) items.push(item);
     }
     return {
       summary: {
@@ -258,6 +259,9 @@ export async function callPluginMcp(
   args: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<unknown> {
+  if (mode === "readonly") {
+    assertReadOnlyMcpToolName(tool);
+  }
   const result = await sendPluginMcpRpc(plugin, mode, "tools/call", { name: tool, arguments: args }, signal);
   if (!isRecord(result)) return result;
   const content = Array.isArray(result.content) ? result.content : [];
@@ -281,10 +285,15 @@ export async function executePluginAction(
 ): Promise<ActionExecutionResult> {
   const pluginId = typeof data.pluginId === "string" ? data.pluginId.trim() : "";
   const actionName = typeof data.actionName === "string" ? data.actionName.trim() : "";
-  const args = isRecord(data.args) ? data.args : undefined;
-  if (!pluginId || !actionName || !args) {
+  const rawArgs = isRecord(data.args) ? data.args : undefined;
+  if (!pluginId || !actionName || !rawArgs) {
     return { status: "failed", result: { error: "plugin_action payload requires pluginId, actionName, and args object" } };
   }
+  const expectedSourceId = typeof data.expectedSourceId === "string" ? data.expectedSourceId : undefined;
+  if (expectedSourceId && isWeakSignalId(expectedSourceId)) {
+    return { status: "failed", result: { error: "Blocked: weak-ID collector item cannot be used as an external reply target" } };
+  }
+  const args = sanitizeOutboundJsonValue(rawArgs);
 
   const loaded = getPlugin(pluginId, config.stateDir);
   if (!loaded) {

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFile
 import { homedir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { isRecord } from "../proactive/types";
+import { validateReadOnlyCollectorCommand } from "./collector-guard";
 import {
   RESERVED_PLUGIN_IDS,
   RESERVED_SLASH_PREFIXES,
@@ -126,6 +127,8 @@ export function validatePluginManifest(
   if (raw.collector !== undefined) {
     const base = parseCommandSpec(raw.collector, "collector");
     if (!base.ok) return base;
+    const collectorGuard = validateReadOnlyCollectorCommand(base.value.command, "collector.command");
+    if (!collectorGuard.ok) return { ok: false, error: collectorGuard.reason };
     const rec = raw.collector as Record<string, unknown>;
     const collector: PluginCollectorSlot = {
       ...base.value,
@@ -134,6 +137,8 @@ export function validatePluginManifest(
     if (rec.preCollect !== undefined) {
       const pre = parseCommandSpec(rec.preCollect, "collector.preCollect");
       if (!pre.ok) return pre;
+      const preGuard = validateReadOnlyCollectorCommand(pre.value.command, "collector.preCollect.command");
+      if (!preGuard.ok) return { ok: false, error: preGuard.reason };
       collector.preCollect = pre.value;
     }
     manifest.collector = collector;
@@ -143,6 +148,8 @@ export function validatePluginManifest(
     if (!isRecord(raw.mcp)) return { ok: false, error: "mcp must be an object" };
     const readonlyCommand = asStringArray(raw.mcp.readonlyCommand);
     if (!readonlyCommand) return { ok: false, error: "mcp.readonlyCommand must be a non-empty string array" };
+    const mcpRoGuard = validateReadOnlyCollectorCommand(readonlyCommand, "mcp.readonlyCommand");
+    if (!mcpRoGuard.ok) return { ok: false, error: mcpRoGuard.reason };
     let writeCommand: string[] | undefined;
     if (raw.mcp.writeCommand !== undefined) {
       const parsed = asStringArray(raw.mcp.writeCommand);
