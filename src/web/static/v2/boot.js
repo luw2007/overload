@@ -1,10 +1,4 @@
-/**
- * Overload 2.0 Workbench browser boot glue (preact-lite VDOM edition).
- * Wires shell.js + api-client.js + 4 views (Focus / Topics / Memory / Governance),
- * incremental VDOM diffing (preserves form inputs, scroll & text selection on SSE updates),
- * unified top Toast error reporting, floating selection popover, ⌘K fuzzy search + keyboard nav,
- * tab badge reset, and 6s boot watchdog.
- */
+/** Workbench browser entry point. */
 import { createSelectionChipBus, createV2ApiClient } from "./api-client.js";
 import {
   createWorkbenchShellState,
@@ -17,6 +11,8 @@ import { isRealDomElement, render as vdomRender, renderToString } from "./vendor
 import { createFocusState, FocusViewVNode, handleFocusKey } from "./views/focus.js";
 import { GovernanceViewVNode } from "./views/governance.js";
 import { MemoryViewVNode } from "./views/memory.js";
+import { PluginsViewVNode } from "./views/plugins.js";
+import { createPluginsController } from "./plugins-controller.js";
 import { captureTopicSelectionChip, TopicsViewVNode } from "./views/topics.js";
 
 function mapServerChip(c) {
@@ -37,14 +33,9 @@ function errorText(err, fallback) {
   return fallback;
 }
 
-function mapCategoryToTab(category) {
-  if (category === "topic") return "topics";
-  return category;
-}
-
 export function bootWorkbench({
-  root = typeof document !== "undefined" ? document.getElementById("workbench-root") : null,
-  search = typeof location !== "undefined" ? location.search : "",
+  root = globalThis.document?.getElementById("workbench-root"),
+  search = globalThis.location?.search ?? "",
   fetchImpl = globalThis.fetch,
   eventSourceCtor = globalThis.EventSource,
 } = {}) {
@@ -65,6 +56,7 @@ export function bootWorkbench({
   let lastRetryFn = null;
   let cachedSelection = { text: "", topicId: null };
   let bootWatchdog = null;
+  let sseSub = null;
   const themeRoot = globalThis.document?.documentElement;
   try {
     const saved = localStorage.getItem("workbench-theme");
@@ -77,17 +69,39 @@ export function bootWorkbench({
     evidence: null,
     selectionPopover: null,
     memory: { resource: "profile", docKey: "profile/owner", revision: 1, documents: [] },
-    governance: { pluginBusyIds: [], pluginLastResults: {} },
+    governance: {},
+    plugins: {
+      plugins: [],
+      pluginsDir: "",
+      pluginErrors: [],
+      selectedPluginId: shellState.activeTab === "plugins" ? deepLink.targetId : null,
+      activeSubtab: "pages",
+      activePageIds: {},
+      pageMarkets: {},
+      pagePayloads: {},
+      pageErrors: {},
+      pageLoadingKey: null,
+      procLogs: {},
+      pluginBusyIds: [],
+      pluginLastResults: {},
+      pluginSlashOutputs: {},
+    },
   };
 
   function updateShell(patch = {}) {
     shellState = createWorkbenchShellState(patch.activeTab ?? shellState.activeTab, {
       ...shellState, ...patch, chips: chipBus.getChips(),
-      paletteSources: { topics: paneData.topics, focusItems: focusState.items, memoryDocs: paneData.memory.documents },
+      paletteSources: {
+        topics: paneData.topics,
+        focusItems: focusState.items,
+        memoryDocs: paneData.memory.documents,
+        plugins: paneData.plugins.plugins,
+      },
     });
   }
 
   function showToast(message, { tone = "error", retry = null } = {}) {
+    if (shellState.authRequired) return;
     lastRetryFn = typeof retry === "function" ? retry : null;
     updateShell({
       toast: { tone, message: String(message || "操作失败"), canRetry: Boolean(lastRetryFn) },
@@ -116,10 +130,16 @@ export function bootWorkbench({
     return false;
   }
 
+  function isEditingPluginConfigForm() {
+    if (!liveDom || shellState.activeTab !== "plugins") return false;
+    const form = root.querySelector?.('[data-form="plugin-config"]');
+    if (!form) return false;
+    return Boolean(typeof document !== "undefined" && document.activeElement && form.contains(document.activeElement));
+  }
+
   function hasActiveTopicsSelection() {
     if (!liveDom || shellState.activeTab !== "topics") return false;
-    const sel = typeof window !== "undefined" ? String(window.getSelection?.()?.toString?.() ?? "").trim() : "";
-    return sel.length > 0 || Boolean(paneData.selectionPopover?.visible);
+    return Boolean(globalThis.window?.getSelection?.()?.toString().trim() || paneData.selectionPopover?.visible);
   }
 
   function renderActivePaneVNode() {
@@ -141,6 +161,8 @@ export function bootWorkbench({
         });
       case "governance":
         return GovernanceViewVNode(paneData.governance);
+      case "plugins":
+        return PluginsViewVNode(paneData.plugins);
       case "focus":
       default:
         return FocusViewVNode(focusState);
@@ -149,7 +171,7 @@ export function bootWorkbench({
 
   function render() {
     if (!root) return "";
-    const vnode = WorkbenchShellVNode(shellState, renderActivePaneVNode());
+    const vnode = WorkbenchShellVNode(shellState, shellState.authRequired ? null : renderActivePaneVNode());
     if (liveDom) {
       vdomRender(vnode, root);
       if (shellState.paletteOpen) {
@@ -165,6 +187,20 @@ export function bootWorkbench({
     return html;
   }
 
+  function enterAuthGate() {
+    clearTimeout(bootWatchdog);
+    sseSub?.close?.();
+    sseSub = null;
+    if (shellState.authRequired) return;
+    updateShell({ authRequired: true, authError: null, sseStatus: "locked", toast: null, paletteOpen: false });
+    render();
+  }
+
+  function refreshError(err, label, retry) {
+    if (err?.status === 401) return enterAuthGate();
+    showToast(`${label}：${errorText(err, "请求异常")}`, { retry });
+  }
+
   async function refreshSelectionChips() {
     if (typeof fetchImpl !== "function") return;
     try {
@@ -173,9 +209,7 @@ export function bootWorkbench({
         chipBus.syncFromServer(res.chips.map(mapServerChip));
       }
     } catch (err) {
-      showToast(`同步选区芯片失败：${errorText(err, "网络异常")}`, {
-        retry: () => void refreshSelectionChips(),
-      });
+      refreshError(err, "同步选区芯片失败", refreshSelectionChips);
     }
   }
 
@@ -198,16 +232,21 @@ export function bootWorkbench({
         render();
       }
     } catch (err) {
-      showToast(`检测记忆文档版本失败：${errorText(err, "网络异常")}`, {
-        retry: () => void checkMemoryPreConflict(),
-      });
+      refreshError(err, "检测记忆文档版本失败", checkMemoryPreConflict);
     }
   }
 
-  async function refreshPlugins() {
-    const res = await api.listPlugins();
-    if (Array.isArray(res?.plugins)) paneData.governance.plugins = res.plugins;
-  }
+  const pluginsCtrl = createPluginsController({
+    api,
+    pluginsState: paneData.plugins,
+    getShellState: () => shellState,
+    updateShell,
+    render,
+    showToast,
+    enterAuthGate,
+    errorText,
+  });
+  const refreshPlugins = (opts) => pluginsCtrl.refresh(opts);
 
   async function refreshPane(tab = shellState.activeTab) {
     if (typeof fetchImpl !== "function") return;
@@ -254,14 +293,10 @@ export function bootWorkbench({
           render();
         }
       } else if (tab === "governance") {
-        const [res, pluginsRes] = await Promise.all([
-          api.getGovernance(),
-          api.listPlugins().catch(() => null),
-        ]);
+        const res = await api.getGovernance();
         if (res && typeof res === "object") {
           paneData.governance = {
             ...paneData.governance,
-            plugins: Array.isArray(pluginsRes?.plugins) ? pluginsRes.plugins : paneData.governance.plugins,
             receipts: Array.isArray(res.receipts) ? res.receipts : [],
             breaker: res.breaker ?? {},
             takeoverSessions: Array.isArray(res.takeoverSessions) ? res.takeoverSessions : [],
@@ -270,9 +305,11 @@ export function bootWorkbench({
           updateShell();
           render();
         }
+      } else if (tab === "plugins") {
+        await refreshPlugins({ reloadPage: false });
       }
     } catch (err) {
-      showToast(`加载 ${tab} 视图失败：${errorText(err, "请求异常")}`, { retry: () => void refreshPane(tab) });
+      refreshError(err, `加载 ${tab} 视图失败`, () => refreshPane(tab));
     } finally {
       if (tab === shellState.activeTab) clearTimeout(bootWatchdog);
     }
@@ -297,7 +334,7 @@ export function bootWorkbench({
       paletteSelectedIndex: 0,
     });
     render();
-    void refreshPane(tab);
+    if (!shellState.authRequired) void refreshPane(tab);
   }
 
   async function submitFocusDecision(itemId, action) {
@@ -366,7 +403,7 @@ export function bootWorkbench({
       showToast(`选区芯片已达上限（最多 ${MAX_SELECTION_CHIPS} 枚），请先移除或清空后再捕获`, { tone: "warn" });
       return;
     }
-    const liveSel = typeof window !== "undefined" ? String(window.getSelection?.()?.toString?.() ?? "").trim() : "";
+    const liveSel = globalThis.window?.getSelection?.()?.toString().trim();
     const activeTopic = paneData.topics.find((t) => t.id === (topicId || cachedSelection.topicId || shellState.activeTargetId)) || paneData.topics[0];
     const fallbackText = liveSel || cachedSelection.text || activeTopic?.summary || activeTopic?.title || `Selected from ${shellState.activeTab}`;
     if (!fallbackText) return;
@@ -458,6 +495,9 @@ export function bootWorkbench({
       }
     } else if (cmd.action === "palette-go-memory" && cmd.targetId) {
       openMemory(cmd.targetId);
+    } else if (cmd.action === "palette-go-plugins") {
+      if (cmd.targetId) paneData.plugins.selectedPluginId = cmd.targetId;
+      setTab("plugins", cmd.targetId || null);
     } else {
       updateShell({ paletteOpen: false, paletteQuery: "", paletteSelectedIndex: 0 });
       render();
@@ -473,7 +513,7 @@ export function bootWorkbench({
 
   function updateFloatingSelectionPopover() {
     if (!liveDom || shellState.activeTab !== "topics") return;
-    const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+    const sel = globalThis.window?.getSelection?.();
     const text = String(sel?.toString?.() ?? "").trim();
     if (!text || !sel || sel.rangeCount === 0) {
       if (paneData.selectionPopover?.visible) {
@@ -488,7 +528,7 @@ export function bootWorkbench({
     const range = sel.getRangeAt(0);
     const rect = range.getBoundingClientRect?.();
     if (!rect || (rect.width === 0 && rect.height === 0)) return;
-    const vw = typeof window !== "undefined" ? window.innerWidth || 1200 : 1200;
+    const vw = globalThis.window?.innerWidth || 1200;
     const x = Math.min(Math.max(110, rect.left + rect.width / 2), vw - 110);
     const y = Math.max(70, rect.top);
     cachedSelection = { text, topicId: shellState.activeTargetId || paneData.topics[0]?.id || null };
@@ -501,9 +541,7 @@ export function bootWorkbench({
     updateFloatingSelectionPopover();
   };
 
-  if (liveDom && typeof document !== "undefined" && typeof document.addEventListener === "function") {
-    document.addEventListener("mouseup", onDocumentMouseUp);
-  }
+  if (liveDom) globalThis.document?.addEventListener?.("mouseup", onDocumentMouseUp);
 
   if (root && typeof root.addEventListener === "function") {
     root.addEventListener("input", (ev) => {
@@ -519,8 +557,30 @@ export function bootWorkbench({
         render();
       }
     });
-    root.addEventListener("submit", (ev) => {
+    root.addEventListener("submit", async (ev) => {
       const form = ev.target;
+      if (shellState.authRequired && form?.dataset?.form === "operator-auth") {
+        ev.preventDefault();
+        const input = form.elements?.token;
+        const token = String(input?.value ?? "").trim();
+        if (!token) {
+          updateShell({ authError: "请输入操作员凭证" });
+          return render();
+        }
+        try {
+          await api.createSession({ token });
+        } catch (err) {
+          const msg = err?.status === 401
+            ? "凭证无效，请核对 ~/.overload/web.token 后重试"
+            : `解锁失败：${errorText(err, "请检查本地服务状态")}`;
+          updateShell({ authError: msg });
+          return render();
+        }
+        if (input) input.value = "";
+        updateShell({ authRequired: false, authError: null, toast: null });
+        startSession();
+        return render();
+      }
       if (form?.dataset?.form === "memory-patch") {
         ev.preventDefault();
         const docKey = form.dataset.docKey || paneData.memory.docKey || "profile/owner";
@@ -549,6 +609,7 @@ export function bootWorkbench({
           }
         });
       }
+      if (await pluginsCtrl.handleSubmit(form, ev)) return;
     });
 
     root.addEventListener("click", async (ev) => {
@@ -653,56 +714,8 @@ export function bootWorkbench({
               retry: () => void api.rollbackMemory(payload).then(() => refreshPane("memory")),
             });
           });
-      } else if (action === "refresh-plugins") {
-        try {
-          await refreshPlugins();
-          showToast("已刷新插件状态", { tone: "ok" });
-        } catch (err) { showToast(`刷新插件失败：${errorText(err, "请求异常")}`); }
-      } else if (action?.startsWith("plugin-") && target.dataset.pluginId) {
-        const { pluginId: id, nextEnabled, nextTasksEnabled } = target.dataset;
-        if (paneData.governance.pluginBusyIds.includes(id)) return;
-        paneData.governance.pluginBusyIds.push(id);
-        render();
-        try {
-          let toastMsg = `插件 ${id} 操作已完成`;
-          switch (action) {
-            case "plugin-toggle": {
-              const on = nextEnabled === "true";
-              await api.togglePlugin(id, on);
-              toastMsg = on ? `已启用插件 ${id}` : `已停用插件 ${id}（并停止其工作台）`;
-              break;
-            }
-            case "plugin-tasks-toggle": {
-              const on = nextTasksEnabled === "true";
-              await api.togglePluginTasks(id, on);
-              toastMsg = on ? `已开启插件 ${id} 的后台定时任务` : `已关闭插件 ${id} 的后台定时任务`;
-              break;
-            }
-            case "plugin-sidecar-start": {
-              const scRes = await api.startPluginSidecar(id);
-              toastMsg = `已启动 ${id} 工作台（端口 ${scRes?.sidecar?.port ?? "就绪"}）`;
-              break;
-            }
-            case "plugin-sidecar-stop":
-              await api.stopPluginSidecar(id);
-              toastMsg = `已关闭 ${id} 工作台进程`;
-              break;
-            case "plugin-run": {
-              const { summary } = await api.runPluginTasks(id);
-              const detail = summary?.details ? `${summary.details}（信号 ${summary.count ?? 0} 条）` : `信号 ${summary?.count ?? 0} 条`;
-              paneData.governance.pluginLastResults[id] = `最近手动执行：${detail}`;
-              toastMsg = `插件 ${id} 任务已执行：${detail}`;
-              break;
-            }
-            default: return;
-          }
-          await refreshPlugins();
-          showToast(toastMsg, { tone: "ok" });
-        } catch (err) { showToast(`插件操作失败：${errorText(err, "请求异常")}`); }
-        finally {
-          paneData.governance.pluginBusyIds = paneData.governance.pluginBusyIds.filter((v) => v !== id);
-          render();
-        }
+      } else if (await pluginsCtrl.handleClick(action, target)) {
+        return;
       } else if (action === "recall-message" && target.dataset.externalMessageId) {
         const extId = target.dataset.externalMessageId;
         api.recallMessage({ externalMessageId: extId })
@@ -744,6 +757,7 @@ export function bootWorkbench({
   }
 
   const onWindowKeyDown = (ev) => {
+    if (shellState.authRequired) return;
     if ((ev.metaKey || ev.ctrlKey) && String(ev.key).toLowerCase() === "k") {
       ev.preventDefault?.();
       updateShell({ paletteOpen: !shellState.paletteOpen, paletteQuery: "", paletteSelectedIndex: 0 });
@@ -796,16 +810,17 @@ export function bootWorkbench({
     }
   };
 
-  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-    window.addEventListener("keydown", onWindowKeyDown);
-  }
+  globalThis.window?.addEventListener?.("keydown", onWindowKeyDown);
 
-  let sseSub = null;
-  if (typeof eventSourceCtor === "function") {
+  function connectSse() {
+    sseSub?.close?.();
+    if (shellState.sseStatus !== "connected") updateShell({ sseStatus: "connecting" });
+    if (typeof eventSourceCtor !== "function") return;
     sseSub = api.subscribeEvents({
-      onOpen: () => { updateShell({ sseStatus: "connected" }); render(); },
+      onOpen: () => { if (shellState.authRequired) return; updateShell({ sseStatus: "connected" }); render(); },
       onEvent: (category) => {
-        const badgeTab = mapCategoryToTab(category);
+        if (shellState.authRequired) return;
+        const badgeTab = category === "topic" ? "topics" : category;
         const isCurrentTab = badgeTab === shellState.activeTab;
         const nextBadges = isCurrentTab || badgeTab === "focus"
           ? shellState.badges
@@ -824,9 +839,13 @@ export function bootWorkbench({
         if (badgeTab === "topics" && hasActiveTopicsSelection()) {
           return;
         }
+        if (badgeTab === "plugins" && isEditingPluginConfigForm()) {
+          return;
+        }
         void refreshPane(shellState.activeTab);
       },
       onError: () => {
+        if (shellState.authRequired) return;
         updateShell({ sseStatus: "reconnecting" });
         render();
       },
@@ -835,6 +854,7 @@ export function bootWorkbench({
 
   if (liveDom && typeof setTimeout === "function") {
     bootWatchdog = setTimeout(() => {
+      if (shellState.authRequired) return;
       showToast("首屏数据加载超时（>6s），请检查本地服务或点击重试", {
         tone: "warn",
         retry: () => void refreshPane(shellState.activeTab),
@@ -842,10 +862,14 @@ export function bootWorkbench({
     }, 6000);
   }
 
+  function startSession() {
+    connectSse();
+    void refreshSelectionChips();
+    if (shellState.activeTab !== "focus") void refreshPane("focus");
+    void refreshPane(shellState.activeTab);
+  }
+  startSession();
   render();
-  void refreshSelectionChips();
-  if (shellState.activeTab !== "focus") void refreshPane("focus");
-  void refreshPane(shellState.activeTab);
   return {
     api,
     chipBus,
@@ -854,12 +878,8 @@ export function bootWorkbench({
     refreshPane,
     destroy: () => {
       if (bootWatchdog) clearTimeout(bootWatchdog);
-      if (liveDom && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
-        document.removeEventListener("mouseup", onDocumentMouseUp);
-      }
-      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
-        window.removeEventListener("keydown", onWindowKeyDown);
-      }
+      if (liveDom) globalThis.document?.removeEventListener?.("mouseup", onDocumentMouseUp);
+      globalThis.window?.removeEventListener?.("keydown", onWindowKeyDown);
       sseSub?.close?.();
     },
   };

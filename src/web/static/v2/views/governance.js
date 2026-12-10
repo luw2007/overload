@@ -365,176 +365,7 @@ function renderHealthMetricsSectionVNode(metrics) {
   );
 }
 
-function renderPluginsSectionVNode(plugins = [], pluginBusyIds = [], pluginLastResults = {}) {
-  const list = Array.isArray(plugins) ? plugins : [];
-  const busySet = new Set(Array.isArray(pluginBusyIds) ? pluginBusyIds : []);
-  const enabledCount = list.filter((p) => p?.manifest?.enabled !== false).length;
-
-  const header = h(
-    "header",
-    { class: "v2-gov-section__head" },
-    h("h3", null, "插件与定时任务控制台"),
-    h("span", { class: "v2-count-pill" }, `${enabledCount}/${list.length} 启用`),
-    h(
-      "button",
-      { type: "button", class: "v2-btn-inline", "data-action": "refresh-plugins" },
-      "刷新状态",
-    ),
-  );
-
-  if (list.length === 0) {
-    return h(
-      "section",
-      { class: "v2-gov-section", "data-section": "plugins" },
-      header,
-      h("p", { class: "v2-empty" }, "暂无已安装插件（可将清单放入 ~/.overload/plugins/）"),
-    );
-  }
-
-  const rows = list.map((entry, idx) => {
-    const manifest = entry?.manifest && typeof entry.manifest === "object" ? entry.manifest : {};
-    const health = entry?.health && typeof entry.health === "object" ? entry.health : {};
-    const sidecar = entry?.sidecar && typeof entry.sidecar === "object" ? entry.sidecar : null;
-    const id = String(manifest.id || `plugin-${idx}`);
-    const name = String(manifest.name || id);
-    const version = manifest.version ? `v${manifest.version}` : "";
-    const enabled = manifest.enabled !== false;
-    const tasksEnabled = enabled && manifest.tasksEnabled !== false;
-    const hasCollector = Boolean(manifest.collector);
-    const hasSidecar = Boolean(manifest.sidecar);
-    const sidecarRunning = Boolean(sidecar?.running);
-    const sidecarUrl = `/plugins/${encodeURIComponent(id)}/sidecar/`;
-    const isBusy = busySet.has(id);
-    const issues = Array.isArray(health.issues) ? health.issues : [];
-    const slots = Array.isArray(health.slots) ? health.slots : [];
-    const lastResult = pluginLastResults && typeof pluginLastResults === "object" ? pluginLastResults[id] : null;
-
-    return h(
-      "li",
-      {
-        key: id,
-        class: `v2-plugin-row${enabled ? "" : " is-disabled"}`,
-        "data-plugin-id": id,
-        "data-plugin-enabled": String(enabled),
-        "data-plugin-tasks-enabled": String(tasksEnabled),
-      },
-      h(
-        "div",
-        { class: "v2-plugin-row__head" },
-        h("strong", null, name),
-        h("code", { class: "v2-mono" }, id),
-        version ? h("span", { class: "v2-badge v2-badge--muted" }, version) : null,
-        manifest.category ? h("span", { class: "v2-badge" }, String(manifest.category)) : null,
-        h("span", { class: `v2-badge v2-badge--${enabled ? "ok" : "muted"}` }, enabled ? "✓ 插件已启用" : "已停用"),
-        hasCollector
-          ? h(
-              "span",
-              { class: `v2-badge v2-badge--${tasksEnabled ? "ok" : "warning"}` },
-              tasksEnabled ? "● 定时任务开启" : "❚❚ 定时任务关闭",
-            )
-          : null,
-        hasSidecar
-          ? h(
-              "span",
-              { class: `v2-badge v2-badge--${sidecarRunning ? "ok" : "muted"}` },
-              sidecarRunning ? `工作台运行中 :${sidecar.port || ""}` : "工作台休眠",
-            )
-          : null,
-        health.ok === false
-          ? h("span", { class: "v2-badge v2-badge--danger" }, `⚠ 异常 (${issues.length})`)
-          : null,
-      ),
-      manifest.description ? h("p", { class: "v2-plugin-row__desc" }, String(manifest.description)) : null,
-      slots.length > 0
-        ? h(
-            "div",
-            { class: "v2-plugin-row__meta" },
-            h("span", { class: "v2-mono" }, `槽位：${slots.join(" · ")}`),
-            manifest.slashCommand?.prefix ? h("span", { class: "v2-mono" }, `指令：/${manifest.slashCommand.prefix}`) : null,
-          )
-        : null,
-      issues.length > 0
-        ? h("div", { class: "v2-alert v2-alert--warning" }, `健康检查问题：${issues.join("；")}`)
-        : null,
-      lastResult
-        ? h("p", { class: "v2-plugin-row__result" }, String(lastResult))
-        : null,
-      h(
-        "div",
-        { class: "v2-plugin-row__actions" },
-        h(
-          "button",
-          {
-            type: "button",
-            "data-action": "plugin-toggle",
-            "data-plugin-id": id,
-            "data-next-enabled": enabled ? "false" : "true",
-            disabled: isBusy,
-          },
-          enabled ? "停用插件（关闭全部能力）" : "启用插件",
-        ),
-        hasCollector
-          ? h(
-              "button",
-              {
-                type: "button",
-                "data-action": "plugin-tasks-toggle",
-                "data-plugin-id": id,
-                "data-next-tasks-enabled": tasksEnabled ? "false" : "true",
-                disabled: isBusy || !enabled,
-              },
-              tasksEnabled ? "一键关闭定时任务" : "一键开启定时任务",
-            )
-          : null,
-        hasCollector
-          ? h(
-              "button",
-              {
-                type: "button",
-                "data-action": "plugin-run",
-                "data-plugin-id": id,
-                disabled: isBusy || !enabled,
-              },
-              isBusy ? "执行中…" : "立即执行一次任务",
-            )
-          : null,
-        hasSidecar && enabled
-          ? h(
-              "a",
-              {
-                class: "v2-btn-link",
-                href: sidecarUrl,
-                target: "_blank",
-                rel: "noopener noreferrer",
-              },
-              "打开插件工作台",
-            )
-          : null,
-        hasSidecar
-          ? h(
-              "button",
-              {
-                type: "button",
-                "data-action": sidecarRunning ? "plugin-sidecar-stop" : "plugin-sidecar-start",
-                "data-plugin-id": id,
-                disabled: isBusy || (!sidecarRunning && !enabled),
-              },
-              sidecarRunning ? "关闭工作台进程" : "启动工作台进程",
-            )
-          : null,
-      ),
-    );
-  });
-
-  return h(
-    "section",
-    { class: "v2-gov-section", "data-section": "plugins" },
-    header,
-    h("ul", { class: "v2-plugin-list" }, rows),
-  );
-}
-
-/** Builds the Governance VNode tree: plugins control, health metrics, outbound recall, 5-stage breaker, and inline noVNC takeover. */
+/** Builds the Governance VNode tree: health metrics, outbound recall, 5-stage breaker, and inline noVNC takeover. */
 export function GovernanceViewVNode(state = {}) {
   const filter = state.filter || "all";
   const show = (group) => filter === "all" || filter === group;
@@ -546,11 +377,15 @@ export function GovernanceViewVNode(state = {}) {
       { class: "v2-gov-header" },
       h("h2", null, "Governance 治理与安全接管台"),
       h("nav", { class: "v2-gov-filters", "aria-label": "治理分组" },
-        Object.entries({ all: "全部", plugins: "插件", health: "健康与熔断", sessions: "回执与接管" }).map(([id, label]) =>
-          h("button", { key: id, type: "button", "data-action": "filter-governance", "data-filter": id, "aria-pressed": String(filter === id) }, label))),
+        Object.entries({
+          all: "全部",
+          health: "健康与熔断",
+          sessions: "回执与接管",
+        }).map(([id, label]) =>
+          h("button", { key: id, type: "button", "data-action": "filter-governance", "data-filter": id, "aria-pressed": String(filter === id) }, label)),
+        h("button", { type: "button", class: "v2-btn-inline", "data-tab": "plugins" }, "打开 Plugins 平台 →")),
     ),
     show("health") ? h("div", { class: "v2-health-layout" }, renderHealthMetricsSectionVNode(state.metrics), renderBreakerSectionVNode(state.breaker)) : null,
-    show("plugins") ? renderPluginsSectionVNode(state.plugins, state.pluginBusyIds, state.pluginLastResults) : null,
     show("sessions") ? renderReceiptsSectionVNode(state.receipts) : null,
     show("sessions") ? renderTakeoverSectionVNode(state.takeoverSessions, state.expandedTakeoverId ?? null) : null,
   );

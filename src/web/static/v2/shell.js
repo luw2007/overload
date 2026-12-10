@@ -8,8 +8,8 @@ import { escapeHtml, h, rawHtml, renderToString } from "./vendor/preact-lite.js"
 
 export { escapeHtml };
 
-/** Strictly 4 workbench tabs replacing the legacy 9-tab layout. */
-export const WORKBENCH_TABS = Object.freeze(["focus", "topics", "memory", "governance"]);
+/** 5 workbench tabs: Focus, Topics, Memory, Governance, and unified Plugins platform. */
+export const WORKBENCH_TABS = Object.freeze(["focus", "topics", "memory", "governance", "plugins"]);
 export const MAX_SELECTION_CHIPS = 8;
 export const CHIP_LABEL_MAX_CHARS = 16;
 
@@ -18,11 +18,13 @@ export const WORKBENCH_TAB_META = Object.freeze({
   topics: Object.freeze({ id: "topics", label: "Topics", subtitle: "三栏专题现场" }),
   memory: Object.freeze({ id: "memory", label: "Memory", subtitle: "版本对比与回滚" }),
   governance: Object.freeze({ id: "governance", label: "Governance", subtitle: "撤回·熔断·接管" }),
+  plugins: Object.freeze({ id: "plugins", label: "Plugins", subtitle: "页面·进程·任务·配置" }),
 });
 
 const SSE_STATUS_SYMBOLS = Object.freeze({
   connected: "●",
   connecting: "◌",
+  locked: "⊘",
   reconnecting: "⚠",
 });
 
@@ -47,6 +49,8 @@ const FOCUS_ALIASES = Object.freeze({
   breaker: "governance",
   takeover: "governance",
   novnc: "governance",
+  plugins: "plugins",
+  plugin: "plugins",
 });
 
 function truncateLabel(text, maxChars = CHIP_LABEL_MAX_CHARS) {
@@ -180,6 +184,27 @@ export function getPaletteCommands(state) {
       };
     }),
     {
+      id: "plugins:center",
+      group: "插件",
+      action: "palette-go-plugins",
+      tab: "plugins",
+      label: "打开 Plugins 统一插件平台（页面·进程·任务·配置）",
+      searchText: "plugins plugin config settings pages processes tasks 插件 展示 配置 股票 量化",
+    },
+    ...(Array.isArray(sources.plugins) ? sources.plugins : []).map((entry) => {
+      const m = entry?.manifest || {};
+      const pid = String(m.id || "");
+      return {
+        id: `plugin:${pid}`,
+        group: m.enabled === false ? "插件 · 已停用" : "插件 · 工作台",
+        action: "palette-go-plugins",
+        tab: "plugins",
+        targetId: pid,
+        label: `${m.enabled === false ? "○" : "●"} ${String(m.name || pid)} (${pid})`,
+        searchText: `plugin ${pid} ${m.name || ""} ${m.category || ""} ${(m.keywords || []).join(" ")}`,
+      };
+    }),
+    {
       id: "capture",
       group: "快捷操作",
       action: "capture-selection-chip",
@@ -225,6 +250,8 @@ export function createWorkbenchShellState(initialTabOrLink = "focus", options = 
     chips: Object.freeze(Array.isArray(options.chips) ? [...options.chips] : []),
     badges: Object.freeze({ ...(options.badges || {}) }),
     sseStatus: String(options.sseStatus || "connected"),
+    authRequired: Boolean(options.authRequired),
+    authError: options.authError ? String(options.authError) : null,
     paletteOpen: Boolean(options.paletteOpen),
     paletteQuery: String(options.paletteQuery || ""),
     paletteSelectedIndex: Number.isInteger(options.paletteSelectedIndex) ? Math.max(0, options.paletteSelectedIndex) : 0,
@@ -392,6 +419,17 @@ export function renderCommandPalette(state) {
   return renderToString(CommandPaletteVNode(state));
 }
 
+export function AuthGateVNode(state) {
+  return h("section", { class: "v2-auth-gate", "data-component": "auth-gate" },
+    h("h2", null, "需要操作员身份验证"),
+    h("p", null, "运行 ", h("code", null, "cat ~/.overload/web.token"), " 获取凭证，或使用飞书 /manager 链接进入。"),
+    h("form", { class: "v2-auth-gate__form", "data-form": "operator-auth", method: "post", novalidate: true },
+      h("input", { type: "password", name: "token", "data-field": "operator-token", autocomplete: "off",
+        required: true, "aria-label": "操作员凭证", placeholder: "输入 ~/.overload/web.token 凭证" }),
+      h("button", { type: "submit", class: "v2-btn--primary", "data-action": "submit-auth" }, "解锁工作台")),
+    state?.authError && h("p", { role: "alert", class: "v2-auth-gate__error", "data-auth-error": "true" }, state.authError));
+}
+
 /** VNode for the 4-tab Workbench Shell wrapping the active pane VNode or HTML string. */
 export function WorkbenchShellVNode(state, activeContent = "") {
   const safeState =
@@ -444,6 +482,7 @@ export function WorkbenchShellVNode(state, activeContent = "") {
         {
           type: "button",
           class: "v2-palette-trigger",
+          disabled: safeState.authRequired,
           "data-action": "toggle-palette",
           title: "Command Palette (⌘K / Ctrl+K)",
         },
@@ -456,11 +495,11 @@ export function WorkbenchShellVNode(state, activeContent = "") {
       ),
     ),
     ToastBarVNode(safeState.toast),
-    SelectionChipTrayVNode(safeState.chips),
+    !safeState.authRequired && SelectionChipTrayVNode(safeState.chips),
     h(
       "main",
       { class: "v2-shell-main", "data-pane-host": safeState.activeTab },
-      mainChild,
+      safeState.authRequired ? AuthGateVNode(safeState) : mainChild,
     ),
     CommandPaletteVNode(safeState),
   );

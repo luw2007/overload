@@ -82,6 +82,40 @@ export interface PluginConfigFileSlot {
   editableKeys?: string[];
 }
 
+export interface PluginPageSpec {
+  id: string;
+  title: string;
+  kind: "native" | "embed";
+  command?: string[];
+  path?: string;
+  timeoutMs?: number;
+  env?: Record<string, string>;
+  description?: string;
+}
+
+export interface PluginProcessSpec {
+  id: string;
+  name: string;
+  command: string[];
+  port?: number;
+  healthPath?: string;
+  startupTimeoutMs?: number;
+  idleSleepMinutes?: number;
+  env?: Record<string, string>;
+  description?: string;
+}
+
+export interface PluginTaskSpec {
+  id: string;
+  name: string;
+  schedule: string;
+  command: string[];
+  enabled?: boolean;
+  timeoutMs?: number;
+  env?: Record<string, string>;
+  description?: string;
+}
+
 export interface PluginManifest {
   id: string;
   name: string;
@@ -99,6 +133,9 @@ export interface PluginManifest {
   slashCommand?: PluginSlashCommandSlot;
   sidecar?: PluginSidecarSlot;
   configFile?: PluginConfigFileSlot;
+  pages?: PluginPageSpec[];
+  processes?: PluginProcessSpec[];
+  tasks?: PluginTaskSpec[];
 }
 
 export interface LoadedPlugin {

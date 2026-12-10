@@ -19,10 +19,10 @@ import {
   WORKBENCH_TABS,
 } from "../src/web/static/v2/shell.js";
 
-describe("v2/shell: 4-tab workbench shell & ?focus= deep-link routing", () => {
-  test("defines strictly 4 tabs replacing the legacy 9-tab layout", () => {
-    expect(WORKBENCH_TABS).toEqual(["focus", "topics", "memory", "governance"]);
-    expect(WORKBENCH_TABS.length).toBe(4);
+describe("v2/shell: 5-tab workbench shell & ?focus= deep-link routing", () => {
+  test("defines strictly 5 tabs (focus, topics, memory, governance, plugins)", () => {
+    expect(WORKBENCH_TABS).toEqual(["focus", "topics", "memory", "governance", "plugins"]);
+    expect(WORKBENCH_TABS.length).toBe(5);
     expect(Object.isFrozen(WORKBENCH_TABS)).toBe(true);
   });
 
@@ -80,12 +80,13 @@ describe("v2/shell: 4-tab workbench shell & ?focus= deep-link routing", () => {
     expect(state.activeTab).toBe("governance");
 
     const html = renderWorkbenchShell(state, `<div data-stub="gov-body">ok</div>`);
-    expect(html).toContain('data-tab-count="4"');
+    expect(html).toContain('data-tab-count="5"');
     expect(html).toContain('data-active-tab="governance"');
     expect(html).toContain('data-tab="focus"');
     expect(html).toContain('data-tab="topics"');
     expect(html).toContain('data-tab="memory"');
     expect(html).toContain('data-tab="governance" aria-selected="true"');
+    expect(html).toContain('data-tab="plugins"');
     expect(html).toContain('data-component="selection-chip-tray" data-chip-count="1"');
     expect(html).toContain('data-stub="gov-body"');
     expect(html).not.toContain("<script>1</script>");

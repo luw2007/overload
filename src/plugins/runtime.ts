@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { acceptCommand, enqueueDelivery } from "../adapters/store";
 import type { ChannelEvent } from "../adapters/types";
 import type { SignalItem, SourceSummary } from "../proactive/collect";
@@ -9,7 +9,13 @@ import type { ActionExecutionResult } from "../proactive/github-action";
 import type { ProactiveStore } from "../proactive/store";
 import { isRecord, type Approval, type ProactiveConfig } from "../proactive/types";
 import { findPluginBySlashPrefix, getPlugin } from "./registry";
-import type { PluginActionReceipt, PluginCommandSpec, PluginManifest } from "./types";
+import type {
+  PluginActionReceipt,
+  PluginCommandSpec,
+  PluginManifest,
+  PluginPageSpec,
+  PluginTaskSpec,
+} from "./types";
 
 const SEARCH_PATHS = [
   join(homedir(), ".local", "bin"),
@@ -413,18 +419,200 @@ export async function executePluginChannelCommand(
   return true;
 }
 
-export function readPluginConfigFile(plugin: PluginManifest): { exists: boolean; path?: string; data?: Record<string, unknown> } {
+export function readPluginConfigFile(plugin: PluginManifest): {
+  exists: boolean;
+  path?: string;
+  editableKeys?: string[];
+  data?: Record<string, unknown>;
+} {
   if (!plugin.configFile) return { exists: false };
-  const path = plugin.configFile.path;
-  if (!existsSync(path)) return { exists: false, path };
+  const path = expandHome(plugin.configFile.path);
+  const editableKeys = Array.isArray(plugin.configFile.editableKeys)
+    ? [...plugin.configFile.editableKeys]
+    : undefined;
+  if (!existsSync(path)) return { exists: false, path, editableKeys };
   try {
     const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
     return {
       exists: true,
       path,
+      editableKeys,
       data: isRecord(raw) ? raw : undefined,
     };
   } catch {
-    return { exists: false, path };
+    return { exists: false, path, editableKeys };
   }
+}
+
+export function writePluginConfigFile(
+  plugin: PluginManifest,
+  patch: Record<string, unknown>,
+):
+  | { ok: true; path: string; updatedKeys: string[]; data: Record<string, unknown> }
+  | { ok: false; status: number; error: string } {
+  if (!plugin.configFile) {
+    return { ok: false, status: 404, error: `Plugin '${plugin.id}' does not declare a configFile slot` };
+  }
+  const patchKeys = Object.keys(patch);
+  if (patchKeys.length === 0) {
+    return { ok: false, status: 400, error: "patch must include at least one key" };
+  }
+  const allow = plugin.configFile.editableKeys;
+  if (Array.isArray(allow) && allow.length > 0) {
+    const allowedSet = new Set(allow);
+    const forbidden = patchKeys.filter((k) => !allowedSet.has(k));
+    if (forbidden.length > 0) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Non-editable config keys rejected: ${forbidden.join(", ")}`,
+      };
+    }
+  }
+
+  const targetPath = expandHome(plugin.configFile.path);
+  let baseData: Record<string, unknown> = {};
+  if (existsSync(targetPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(targetPath, "utf8")) as unknown;
+      if (isRecord(parsed)) baseData = { ...parsed };
+    } catch {
+      return { ok: false, status: 500, error: `Existing config file is not valid JSON: ${targetPath}` };
+    }
+  }
+
+  const nextData: Record<string, unknown> = { ...baseData };
+  for (const key of patchKeys) {
+    const val = patch[key];
+    if (typeof val === "number" && !Number.isFinite(val)) {
+      return { ok: false, status: 400, error: `Config key '${key}' must be a finite number` };
+    }
+    nextData[key] = val;
+  }
+
+  mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(nextData, null, 2) + "\n", { mode: 0o600 });
+  chmodSync(tmpPath, 0o600);
+  renameSync(tmpPath, targetPath);
+  chmodSync(targetPath, 0o600);
+
+  return {
+    ok: true,
+    path: targetPath,
+    updatedKeys: patchKeys,
+    data: nextData,
+  };
+}
+
+export interface PluginTaskRunRecord {
+  lastRunAt: string;
+  lastStatus: "ok" | "failed" | "timeout";
+  lastExitCode: number | null;
+  lastDurationMs: number;
+  lastOutputPreview: string;
+}
+
+function resolveTasksStatePath(stateDir?: string): string {
+  const root = stateDir?.trim() ? resolve(expandHome(stateDir)) : join(homedir(), ".overload");
+  return join(root, "plugin-tasks-state.json");
+}
+
+export function readPluginTasksState(stateDir?: string): Record<string, PluginTaskRunRecord> {
+  const path = resolveTasksStatePath(stateDir);
+  if (!existsSync(path)) return {};
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    return isRecord(raw) ? (raw as Record<string, PluginTaskRunRecord>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePluginTaskRunRecord(
+  pluginId: string,
+  taskId: string,
+  record: PluginTaskRunRecord,
+  stateDir?: string,
+): void {
+  const path = resolveTasksStatePath(stateDir);
+  const current = readPluginTasksState(stateDir);
+  current[`${pluginId}:${taskId}`] = record;
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const tmpPath = `${path}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(current, null, 2) + "\n", { mode: 0o600 });
+  chmodSync(tmpPath, 0o600);
+  renameSync(tmpPath, path);
+  chmodSync(path, 0o600);
+}
+
+export function listPluginTasksWithState(
+  plugin: PluginManifest,
+  stateDir?: string,
+): Array<PluginTaskSpec & { state: PluginTaskRunRecord | null }> {
+  const tasks = Array.isArray(plugin.tasks) ? plugin.tasks : [];
+  const allState = readPluginTasksState(stateDir);
+  return tasks.map((task) => ({
+    ...task,
+    enabled: task.enabled !== false,
+    state: allState[`${plugin.id}:${task.id}`] ?? null,
+  }));
+}
+
+export async function runPluginDeclaredTask(
+  plugin: PluginManifest,
+  task: PluginTaskSpec,
+  options?: { stateDir?: string; signal?: AbortSignal },
+): Promise<{ ok: boolean; record: PluginTaskRunRecord; output: string }> {
+  const started = Date.now();
+  const res = await runPluginSubprocess(
+    plugin,
+    { command: task.command, timeoutMs: task.timeoutMs ?? 60_000, env: task.env },
+    {
+      stdin: JSON.stringify({ pluginId: plugin.id, taskId: task.id, triggeredBy: "operator" }),
+      signal: options?.signal,
+    },
+  );
+  const durationMs = Date.now() - started;
+  const combined = (res.stdout || res.stderr || "").trim();
+  const record: PluginTaskRunRecord = {
+    lastRunAt: new Date().toISOString(),
+    lastStatus: res.timedOut ? "timeout" : res.ok ? "ok" : "failed",
+    lastExitCode: res.code,
+    lastDurationMs: durationMs,
+    lastOutputPreview: clip(combined || (res.ok ? "completed" : `exit ${res.code}`), 320),
+  };
+  savePluginTaskRunRecord(plugin.id, task.id, record, options?.stateDir);
+  return { ok: res.ok && !res.timedOut, record, output: combined };
+}
+
+export async function fetchPluginNativePage(
+  plugin: PluginManifest,
+  page: PluginPageSpec,
+  query: Record<string, string> = {},
+  options?: { signal?: AbortSignal },
+): Promise<Record<string, unknown>> {
+  if (page.kind !== "native" || !page.command) {
+    throw new Error(`Page '${page.id}' in plugin '${plugin.id}' is not a native command page`);
+  }
+  const res = await runPluginSubprocess(
+    plugin,
+    { command: page.command, timeoutMs: page.timeoutMs ?? 20_000, env: page.env },
+    {
+      stdin: JSON.stringify({ pluginId: plugin.id, pageId: page.id, query }),
+      signal: options?.signal,
+    },
+  );
+  if (res.timedOut) throw new Error(`Plugin '${plugin.id}' page '${page.id}' timed out`);
+  if (!res.ok) throw new Error(`Plugin '${plugin.id}' page '${page.id}' failed (${res.code}): ${clip(res.stderr || res.stdout, 200)}`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(res.stdout.trim());
+  } catch {
+    throw new Error(`Plugin '${plugin.id}' page '${page.id}' returned non-JSON output`);
+  }
+  if (!isRecord(parsed)) {
+    throw new Error(`Plugin '${plugin.id}' page '${page.id}' must return a JSON object`);
+  }
+  return parsed;
 }

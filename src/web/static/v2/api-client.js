@@ -145,6 +145,7 @@ export function createV2ApiClient(fetchImpl = globalThis.fetch, options = {}) {
   }
 
   return Object.freeze({
+    createSession: (payload) => request("POST", "/auth/session", { body: payload }),
     // Workbench pane state
     getFocus: () => request("GET", "/api/v2/focus"),
     decideFocusItem: (payload) => request("POST", "/api/v2/focus/decide", { body: payload }),
@@ -186,8 +187,23 @@ export function createV2ApiClient(fetchImpl = globalThis.fetch, options = {}) {
     },
     sendTakeoverInput: (payload) => request("POST", "/api/v2/takeover/input", { body: payload }),
 
-    // Plugins & background tasks control
+    // Plugins: unified pages, processes, tasks, config & slash console
     listPlugins: () => request("GET", "/api/plugins"),
+    getPlugin: (pluginId) => request("GET", `/api/plugins/${encodeURIComponent(String(pluginId))}`),
+    getPluginPage: (pluginId, pageId, query) =>
+      request("GET", `/api/plugins/${encodeURIComponent(String(pluginId))}/pages/${encodeURIComponent(String(pageId))}`, { query }),
+    controlPluginProcess: (pluginId, processId, op) =>
+      request("POST", `/api/plugins/${encodeURIComponent(String(pluginId))}/processes/${encodeURIComponent(String(processId))}/${encodeURIComponent(String(op))}`, { body: {} }),
+    getPluginProcessLogs: (pluginId, processId, limit = 80) =>
+      request("GET", `/api/plugins/${encodeURIComponent(String(pluginId))}/processes/${encodeURIComponent(String(processId))}/logs`, { query: { limit } }),
+    togglePluginTask: (pluginId, taskId, enabled) =>
+      request("POST", `/api/plugins/${encodeURIComponent(String(pluginId))}/tasks/${encodeURIComponent(String(taskId))}/toggle`, { body: { enabled: Boolean(enabled) } }),
+    runPluginTask: (pluginId, taskId) =>
+      request("POST", `/api/plugins/${encodeURIComponent(String(pluginId))}/tasks/${encodeURIComponent(String(taskId))}/run`, { body: {} }),
+    updatePluginConfig: (pluginId, patch) =>
+      request("POST", `/api/plugins/${encodeURIComponent(String(pluginId))}/config`, { body: { patch } }),
+    runPluginSlash: (pluginId, argsText) =>
+      request("POST", `/api/plugins/${encodeURIComponent(String(pluginId))}/slash`, { body: { argsText: String(argsText ?? "") } }),
     togglePlugin: (pluginId, enabled) =>
       request("POST", `/api/plugins/${encodeURIComponent(String(pluginId))}/toggle`, { body: { enabled: Boolean(enabled) } }),
     togglePluginTasks: (pluginId, tasksEnabled) =>

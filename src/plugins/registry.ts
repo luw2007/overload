@@ -14,11 +14,15 @@ import {
   type PluginLoadError,
   type PluginManifest,
   type PluginMcpSlot,
+  type PluginPageSpec,
+  type PluginProcessSpec,
   type PluginSidecarSlot,
   type PluginSlashCommandSlot,
+  type PluginTaskSpec,
 } from "./types";
 
 const PLUGIN_ID_RE = /^[a-z][a-z0-9_-]{1,31}$/;
+const SUB_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
 const SLASH_PREFIX_RE = /^[a-z][a-z0-9_-]{1,24}$/;
 const ACTION_NAME_RE = /^[a-zA-Z0-9._:-]{1,80}$/;
 
@@ -70,7 +74,7 @@ function parseCommandSpec(raw: unknown, label: string): { ok: true; value: Plugi
     ok: true,
     value: {
       command,
-      timeoutMs: clampInt(raw.timeoutMs, 1_000, 60_000, 20_000),
+      timeoutMs: clampInt(raw.timeoutMs, 1_000, 180_000, 20_000),
       env: asStringMap(raw.env),
     },
   };
@@ -242,6 +246,113 @@ export function validatePluginManifest(
     manifest.configFile = configFile;
   }
 
+  if (raw.pages !== undefined) {
+    if (!Array.isArray(raw.pages)) return { ok: false, error: "pages must be an array" };
+    const pages: PluginPageSpec[] = [];
+    const seenPageIds = new Set<string>();
+    for (let i = 0; i < raw.pages.length; i += 1) {
+      const item = raw.pages[i];
+      if (!isRecord(item)) return { ok: false, error: `pages[${i}] must be an object` };
+      const pid = typeof item.id === "string" ? item.id.trim() : "";
+      if (!SUB_ID_RE.test(pid) || seenPageIds.has(pid)) {
+        return { ok: false, error: `Invalid or duplicate pages[${i}].id '${pid}'` };
+      }
+      seenPageIds.add(pid);
+      const title = typeof item.title === "string" && item.title.trim() ? item.title.trim() : pid;
+      const kind = item.kind === "embed" ? "embed" : item.kind === "native" ? "native" : null;
+      if (!kind) return { ok: false, error: `pages[${i}].kind must be 'native' or 'embed'` };
+      let command: string[] | undefined;
+      let pagePath: string | undefined;
+      if (kind === "native") {
+        const parsedCmd = asStringArray(item.command);
+        if (!parsedCmd) return { ok: false, error: `pages[${i}].command is required for kind 'native'` };
+        command = parsedCmd;
+      } else {
+        pagePath = typeof item.path === "string" && item.path.trim() ? item.path.trim() : "";
+        if (!pagePath.startsWith("/")) return { ok: false, error: `pages[${i}].path must start with '/' for kind 'embed'` };
+      }
+      pages.push({
+        id: pid,
+        title,
+        kind,
+        command,
+        path: pagePath,
+        timeoutMs: clampInt(item.timeoutMs, 1_000, 60_000, 20_000),
+        env: asStringMap(item.env),
+        description: typeof item.description === "string" && item.description.trim() ? item.description.trim() : undefined,
+      });
+    }
+    manifest.pages = pages;
+  }
+
+  if (raw.processes !== undefined) {
+    if (!Array.isArray(raw.processes)) return { ok: false, error: "processes must be an array" };
+    const processes: PluginProcessSpec[] = [];
+    const seenProcIds = new Set<string>();
+    for (let i = 0; i < raw.processes.length; i += 1) {
+      const item = raw.processes[i];
+      if (!isRecord(item)) return { ok: false, error: `processes[${i}] must be an object` };
+      const pid = typeof item.id === "string" ? item.id.trim() : "";
+      if (!SUB_ID_RE.test(pid) || seenProcIds.has(pid)) {
+        return { ok: false, error: `Invalid or duplicate processes[${i}].id '${pid}'` };
+      }
+      seenProcIds.add(pid);
+      const parsedCmd = asStringArray(item.command);
+      if (!parsedCmd) return { ok: false, error: `processes[${i}].command must be a non-empty string array` };
+      let port: number | undefined;
+      if (item.port !== undefined) {
+        if (typeof item.port !== "number" || !Number.isInteger(item.port) || item.port < 1024 || item.port > 65535) {
+          return { ok: false, error: `processes[${i}].port must be an integer in 1024..65535` };
+        }
+        port = item.port;
+      }
+      const healthPath = typeof item.healthPath === "string" && item.healthPath.trim() ? item.healthPath.trim() : undefined;
+      if (healthPath && !healthPath.startsWith("/")) {
+        return { ok: false, error: `processes[${i}].healthPath must start with '/'` };
+      }
+      processes.push({
+        id: pid,
+        name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : pid,
+        command: parsedCmd,
+        port,
+        healthPath,
+        startupTimeoutMs: clampInt(item.startupTimeoutMs, 1_000, 60_000, 15_000),
+        idleSleepMinutes: clampInt(item.idleSleepMinutes, 1, 1440, 15),
+        env: asStringMap(item.env),
+        description: typeof item.description === "string" && item.description.trim() ? item.description.trim() : undefined,
+      });
+    }
+    manifest.processes = processes;
+  }
+
+  if (raw.tasks !== undefined) {
+    if (!Array.isArray(raw.tasks)) return { ok: false, error: "tasks must be an array" };
+    const tasks: PluginTaskSpec[] = [];
+    const seenTaskIds = new Set<string>();
+    for (let i = 0; i < raw.tasks.length; i += 1) {
+      const item = raw.tasks[i];
+      if (!isRecord(item)) return { ok: false, error: `tasks[${i}] must be an object` };
+      const tid = typeof item.id === "string" ? item.id.trim() : "";
+      if (!SUB_ID_RE.test(tid) || seenTaskIds.has(tid)) {
+        return { ok: false, error: `Invalid or duplicate tasks[${i}].id '${tid}'` };
+      }
+      seenTaskIds.add(tid);
+      const parsedCmd = asStringArray(item.command);
+      if (!parsedCmd) return { ok: false, error: `tasks[${i}].command must be a non-empty string array` };
+      tasks.push({
+        id: tid,
+        name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : tid,
+        schedule: typeof item.schedule === "string" && item.schedule.trim() ? item.schedule.trim() : "按需 / Pulse 驱动",
+        command: parsedCmd,
+        enabled: item.enabled === undefined ? true : Boolean(item.enabled),
+        timeoutMs: clampInt(item.timeoutMs, 1_000, 180_000, 60_000),
+        env: asStringMap(item.env),
+        description: typeof item.description === "string" && item.description.trim() ? item.description.trim() : undefined,
+      });
+    }
+    manifest.tasks = tasks;
+  }
+
   return { ok: true, manifest };
 }
 
@@ -378,6 +489,32 @@ export function setPluginTasksEnabled(
   return { ok: true, loaded: { manifest: validated.manifest, manifestPath: existing.manifestPath } };
 }
 
+export function setPluginTaskEnabled(
+  id: string,
+  taskId: string,
+  enabled: boolean,
+  stateDir?: string,
+  options?: { pluginsDir?: string },
+): { ok: true; loaded: LoadedPlugin } | { ok: false; error: string } {
+  const existing = getPlugin(id, stateDir, { pluginsDir: options?.pluginsDir, includeDisabled: true });
+  if (!existing) return { ok: false, error: `Plugin '${id}' not found` };
+  const raw = JSON.parse(readFileSync(existing.manifestPath, "utf8")) as Record<string, unknown>;
+  if (!Array.isArray(raw.tasks)) return { ok: false, error: `Plugin '${id}' declares no tasks` };
+  let matched = false;
+  raw.tasks = raw.tasks.map((item) => {
+    if (isRecord(item) && String(item.id || "").trim() === taskId) {
+      matched = true;
+      return { ...item, enabled };
+    }
+    return item;
+  });
+  if (!matched) return { ok: false, error: `Task '${taskId}' not found in plugin '${id}'` };
+  const validated = validatePluginManifest(raw, existing.manifest.id);
+  if (!validated.ok) return validated;
+  writeFileSync(existing.manifestPath, JSON.stringify(raw, null, 2) + "\n", { mode: 0o600 });
+  return { ok: true, loaded: { manifest: validated.manifest, manifestPath: existing.manifestPath } };
+}
+
 export function removePlugin(
   id: string,
   stateDir?: string,
@@ -434,6 +571,24 @@ export function inspectPluginHealth(loaded: LoadedPlugin): PluginHealth {
   }
   if (m.configFile) {
     slots.push("configFile");
+  }
+  if (m.pages && m.pages.length > 0) {
+    slots.push("pages");
+    for (const p of m.pages) {
+      if (p.kind === "native" && p.command?.[0]) execChecks.push([`pages.${p.id}`, p.command[0]]);
+    }
+  }
+  if (m.processes && m.processes.length > 0) {
+    slots.push("processes");
+    for (const proc of m.processes) {
+      execChecks.push([`processes.${proc.id}`, proc.command[0]]);
+    }
+  }
+  if (m.tasks && m.tasks.length > 0) {
+    slots.push("tasks");
+    for (const t of m.tasks) {
+      execChecks.push([`tasks.${t.id}`, t.command[0]]);
+    }
   }
 
   for (const [label, bin] of execChecks) {
